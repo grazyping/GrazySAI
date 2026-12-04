@@ -101,6 +101,22 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Light, style);
 }
 
+/// egui убирает фоновые рамки у всех пунктов меню, включая флажки и радиокнопки.
+/// Возвращаем контур только этим двум элементам, не обрамляя текстовые команды.
+pub fn menu_checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<egui::WidgetText>) -> Response {
+    let response = ui.checkbox(checked, text);
+    let (_, icon) = ui.spacing().icon_rectangles(response.rect);
+    ui.painter().rect_stroke(icon, 0.0, Stroke::new(1.25_f32, gray(105)));
+    response
+}
+
+pub fn menu_radio(ui: &mut Ui, selected: bool, text: impl Into<egui::WidgetText>) -> Response {
+    let response = ui.radio(selected, text);
+    let (_, icon) = ui.spacing().icon_rectangles(response.rect);
+    ui.painter().circle_stroke(icon.center(), icon.width() / 2.0, Stroke::new(1.25_f32, gray(105)));
+    response
+}
+
 /// Числовое поле-полоска, как «Плотн.» и «Непроз.» у образца: рамка, заливка по значению, число
 /// справа. Тянуть мышью, крутить колесом.
 pub fn bar(

@@ -7666,7 +7666,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.checkbox(&mut self.always_viewer, tr("Всегда использовать обозреватель файлов")).changed() {
+                if sai_ui::menu_checkbox(ui, &mut self.always_viewer, tr("Всегда использовать обозреватель файлов")).changed() {
                     self.save_settings();
                 }
                 if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
@@ -7825,7 +7825,7 @@ app.open_canvas_dialog(d == "resolution")
                         (0x11, "Чёрный"),
                         (0x01, "Белый"),
                     ] {
-                        if ui.radio(self.doc.bg_code == code, tr(name)).clicked() {
+                        if sai_ui::menu_radio(ui, self.doc.bg_code == code, tr(name)).clicked() {
                             let color = self.doc.bg_color;
                             self.doc.set_background(code, color);
                             self.invalidate_all();
@@ -7843,7 +7843,7 @@ app.open_canvas_dialog(d == "resolution")
                         (1, "Яркий"),
                         (0, "Обычный"),
                     ] {
-                        if ui.radio(self.doc.fx() == fx, name).clicked() {
+                        if sai_ui::menu_radio(ui, self.doc.fx() == fx, name).clicked() {
                             self.doc.effect_color = paint_core::paper::fx_tag(fx);
                             self.invalidate_all();
                             self.dirty = true;
@@ -7920,7 +7920,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 let mut alone = self.solo.is_some();
-                if ui.checkbox(&mut alone, tr("Показать только этот слой")).clicked() {
+                if sai_ui::menu_checkbox(ui, &mut alone, tr("Показать только этот слой")).clicked() {
                     self.show_alone();
                     ui.close_menu();
                 }
@@ -8068,13 +8068,13 @@ app.open_canvas_dialog(d == "resolution")
             });
             ui.menu_button(keys::hint(tr("Линейка(R)")), |ui| {
                 let mut shown = self.ruler.visible;
-                if ui.checkbox(&mut shown, tr("Показать линейку")).on_hover_text("Ctrl+R").clicked() {
+                if sai_ui::menu_checkbox(ui, &mut shown, tr("Показать линейку")).on_hover_text("Ctrl+R").clicked() {
                     self.toggle_ruler();
                     ui.close_menu();
                 }
                 ui.menu_button(menu_icons::label("Симметрия"), |ui| {
                     for (v, name) in [(0u8, "Выключена"), (1, "Лево ↔ право"), (2, "Верх ↔ низ"), (3, "Обе оси"), (4, "По кругу")] {
-                        if ui.radio(self.symmetry == v, tr(name)).clicked() {
+                        if sai_ui::menu_radio(ui, self.symmetry == v, tr(name)).clicked() {
                             self.symmetry = v;
                             self.save_settings();
                             if v != 4 {
@@ -8089,7 +8089,7 @@ app.open_canvas_dialog(d == "resolution")
                             ui.label(tr("Частей"));
                             changed |= ui.add(egui::DragValue::new(&mut self.sym_n).range(1..=20)).changed();
                         });
-                        changed |= ui.checkbox(&mut self.sym_mirror, tr("С отражением")).on_hover_text(tr("С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра")).changed();
+                        changed |= sai_ui::menu_checkbox(ui, &mut self.sym_mirror, tr("С отражением")).on_hover_text(tr("С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра")).changed();
                         ui.horizontal(|ui| {
                             ui.label(tr("Угол"));
                             changed |= ui.add(egui::DragValue::new(&mut self.sym_angle).speed(0.5).range(-180.0..=180.0).suffix("°")).changed();
@@ -8123,7 +8123,7 @@ app.open_canvas_dialog(d == "resolution")
                     (ruler::Kind::Concentric, "Концентрические эллипсы"),
                     (ruler::Kind::Radial, "Точка схода (лучи)"),
                 ] {
-                    if ui.radio(self.ruler.kind == kind, tr(label)).clicked() {
+                    if sai_ui::menu_radio(ui, self.ruler.kind == kind, tr(label)).clicked() {
                         let was = self.ruler.kind;
                         self.ruler.kind = kind;
                         // точки схода — заново посреди вида, если сменилось их число
@@ -8138,9 +8138,9 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
                 ui.separator();
-                ui.checkbox(&mut self.ruler.ignore, tr("Не замечать линейку"));
+                sai_ui::menu_checkbox(ui, &mut self.ruler.ignore, tr("Не замечать линейку"));
                 ui.add_enabled_ui(matches!(self.ruler.kind, ruler::Kind::Straight | ruler::Kind::Parallel), |ui| {
-                    ui.checkbox(&mut self.ruler.lock_pivot, tr("Закрепить ось"))
+                    sai_ui::menu_checkbox(ui, &mut self.ruler.lock_pivot, tr("Закрепить ось"))
                         .on_hover_text(tr("Ctrl + перетаскивание полосы поворачивает линейку вокруг оси"));
                 });
                 if ui.add_enabled(self.ruler.visible, menu_icons::button("Сбросить линейку")).clicked() {
@@ -8249,10 +8249,10 @@ app.open_canvas_dialog(d == "resolution")
                     self.fit_pending = true;
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
+                if sai_ui::menu_checkbox(ui, &mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
+                if sai_ui::menu_checkbox(ui, &mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
                     ui.close_menu();
                 }
                 ui.separator();
@@ -8295,7 +8295,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 ui.separator();
                 let mut flip = self.view_flip;
-                if ui.checkbox(&mut flip, tr("Зеркало вида")).on_hover_text("H").clicked() {
+                if sai_ui::menu_checkbox(ui, &mut flip, tr("Зеркало вида")).on_hover_text("H").clicked() {
                     self.view_flip = flip;
                     ui.close_menu();
                 }
@@ -8308,7 +8308,7 @@ app.open_canvas_dialog(d == "resolution")
                     })
                     .collect();
                 for (i, n) in names.iter().enumerate() {
-                    if ui.radio(i == self.active_tab, n).clicked() {
+                    if sai_ui::menu_radio(ui, i == self.active_tab, n).clicked() {
                         self.switch_tab(i);
                         ui.close_menu();
                     }
@@ -8328,7 +8328,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.custom.palette = Some((String::new(), 0, false));
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.custom.show_quick, tr("Быстрый доступ")).changed() {
+                if sai_ui::menu_checkbox(ui, &mut self.custom.show_quick, tr("Быстрый доступ")).changed() {
                     self.save_settings();
                     ui.close_menu();
                 }
@@ -8339,7 +8339,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 ui.menu_button(menu_icons::label("Показать"), |ui| {
                     for (i, name) in SHOW_NAMES.iter().enumerate() {
-                        if ui.checkbox(&mut self.win.show[i], tr(name)).changed() {
+                        if sai_ui::menu_checkbox(ui, &mut self.win.show[i], tr(name)).changed() {
                             self.save_settings();
                         }
                     }
@@ -8347,14 +8347,14 @@ app.open_canvas_dialog(d == "resolution")
                 // как Separate User Interface Panel в SAI: панель — в своём окне
                 ui.menu_button(menu_icons::label("Отдельные панели"), |ui| {
                     for i in [3, 2, 1, 0] {
-                        if ui.checkbox(&mut self.win.separate[i], tr(SHOW_NAMES[i])).changed() {
+                        if sai_ui::menu_checkbox(ui, &mut self.win.separate[i], tr(SHOW_NAMES[i])).changed() {
                             self.save_settings();
                         }
                     }
                 });
                 ui.menu_button(menu_icons::label("Язык (Language)"), |ui| {
                     for (code, native, _) in i18n::LANGS {
-                        if ui.radio(i18n::code() == code, native).clicked() {
+                        if sai_ui::menu_radio(ui, i18n::code() == code, native).clicked() {
                             i18n::set(code);
                             i18n::install_fonts(ui.ctx());
                             let mut s = settings::Settings::load();
@@ -8377,7 +8377,7 @@ app.open_canvas_dialog(d == "resolution")
                     s.save();
                 }
                 ui.separator();
-                if ui.checkbox(&mut self.show_history, tr("История")).clicked() {
+                if sai_ui::menu_checkbox(ui, &mut self.show_history, tr("История")).clicked() {
                     ui.close_menu();
                 }
                 if ui.add(menu_icons::button("Опорная картинка…")).on_hover_text(tr("Или перетащите картинку в окно с Ctrl")).clicked() {
@@ -8387,7 +8387,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.dark_theme, tr("Тёмная тема")).changed() {
+                if sai_ui::menu_checkbox(ui, &mut self.dark_theme, tr("Тёмная тема")).changed() {
                     sai_ui::set_dark(self.dark_theme);
                     sai_ui::apply_style(ui.ctx());
                     let mut st = settings::Settings::load();
@@ -8398,7 +8398,7 @@ app.open_canvas_dialog(d == "resolution")
                 let w = &mut self.win;
                 ui.menu_button(menu_icons::label("Масштаб интерфейса"), |ui| {
                     for z in [1.0_f32, 1.25, 1.5, 2.0] {
-                        if ui.radio((w.ui_scale - z).abs() < 0.01, format!("{:.0}%", z * 100.0)).clicked() {
+                        if sai_ui::menu_radio(ui, (w.ui_scale - z).abs() < 0.01, format!("{:.0}%", z * 100.0)).clicked() {
                             w.ui_scale = z;
                             ui.close_menu();
                         }
@@ -8410,7 +8410,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 ui.menu_button(menu_icons::label("Режим ползунков HSV"), |ui| {
                     for (m, name) in [(2u8, "HSV"), (1, "HSL"), (0, "V-HSV")] {
-                        if ui.radio(w.hsv_mode == m, tr(name)).clicked() {
+                        if sai_ui::menu_radio(ui, w.hsv_mode == m, tr(name)).clicked() {
                             w.hsv_mode = m;
                             ui.close_menu();
                         }
@@ -8418,18 +8418,18 @@ app.open_canvas_dialog(d == "resolution")
                 });
                 ui.menu_button(menu_icons::label("Размер образцов"), |ui| {
                     for (m, name) in [(0u8, "Маленький"), (1, "Средний"), (2, "Большой")] {
-                        if ui.radio(w.swatch_size == m, tr(name)).clicked() {
+                        if sai_ui::menu_radio(ui, w.swatch_size == m, tr(name)).clicked() {
                             w.swatch_size = m;
                             ui.close_menu();
                         }
                     }
                 });
-                let sides = ui.checkbox(&mut w.tools_right, tr("Панель цвета и инструментов справа")).changed() | ui.checkbox(&mut w.layers_right, tr("Панель навигатора и слоёв справа")).changed();
+                let sides = sai_ui::menu_checkbox(ui, &mut w.tools_right, tr("Панель цвета и инструментов справа")).changed() | sai_ui::menu_checkbox(ui, &mut w.layers_right, tr("Панель навигатора и слоёв справа")).changed();
                 // у стыкуемых панелей сторона — в дереве вкладок: собрать его заново
                 if sides && w.dock {
                     self.dock = dock::default_layout(w.tools_right, w.layers_right);
                 }
-                ui.checkbox(&mut w.dock, tr("Стыкуемые панели")).on_hover_text(tr("Панель можно схватить за вкладку, оторвать в окно и пристыковать к любому краю"));
+                sai_ui::menu_checkbox(ui, &mut w.dock, tr("Стыкуемые панели")).on_hover_text(tr("Панель можно схватить за вкладку, оторвать в окно и пристыковать к любому краю"));
                 if w.dock && ui.button(tr("Сбросить раскладку панелей")).clicked() {
                     self.dock = dock::default_layout(w.tools_right, w.layers_right);
                     ui.close_menu();
@@ -8439,13 +8439,13 @@ app.open_canvas_dialog(d == "resolution")
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(w.fullscreen));
                 }
                 let mut shown = !w.panels_hidden;
-                if ui.checkbox(&mut shown, tr("Показывать все панели")).on_hover_text("Tab").changed() {
+                if sai_ui::menu_checkbox(ui, &mut shown, tr("Показывать все панели")).on_hover_text("Tab").changed() {
                     w.panels_hidden = !shown;
                 }
-                ui.checkbox(&mut w.dot_cursor, tr("Курсор-точка у кистей"));
-                ui.checkbox(&mut w.brush_circle, tr("Кружок размера кисти"));
-                ui.checkbox(&mut w.size_numbers, tr("Список размеров — только числа"));
-                ui.checkbox(&mut w.size_list_top, tr("Список размеров — над настройками кисти"));
+                sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
+                sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
+                sai_ui::menu_checkbox(ui, &mut w.size_numbers, tr("Список размеров — только числа"));
+                sai_ui::menu_checkbox(ui, &mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
             ui.menu_button(keys::hint(tr("Помощь(H)")), |ui| {
                 if running_as_sosai() {
@@ -8473,7 +8473,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.show_update = true;
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.check_updates, tr("Проверять обновления при запуске")).changed() {
+                if sai_ui::menu_checkbox(ui, &mut self.check_updates, tr("Проверять обновления при запуске")).changed() {
                     let mut s = settings::Settings::load();
                     s.set("check_updates", self.check_updates as u8);
                     s.save();
