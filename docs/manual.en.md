@@ -2,7 +2,7 @@
 
 **English** | [Русский](manual.md)
 
-GrazySAI is a painting program modelled on PaintTool SAI 2: brushes that mix paint with the canvas, layers, selections, rulers, graphics-tablet pens. It also does more: animation, puppet deformation, 3D layers, and panels that dock like in Clip Studio. It runs on Windows and Linux (FreeBSD builds exist too) and opens and saves `.sai2` files.
+GrazySAI is a painting program modelled on PaintTool SAI 2: brushes that mix paint with the canvas, layers, selections, rulers, graphics-tablet pens. It also does more: animation, puppet deformation, 3D layers, and panels that dock like in Clip Studio. It runs on Windows and Linux (FreeBSD builds exist too), opens and saves `.sai2` files, and reads PaintTool SAI 1 `.sai` files.
 
 If you have painted in SAI, most of what you know is in place: “as in SAI” in the text means exactly that. If you haven't, no problem: “The first ten minutes” leads from an empty canvas to a saved picture.
 
@@ -898,6 +898,7 @@ own dialog on Linux (KDE, GNOME). Without one, a simple window with the file pat
 
 | Format | Open | Save |
 |---|---|---|
+| `.sai` (PaintTool SAI 1) | Yes: raster layers, folders, opacity and blend modes; linework layers and masks are skipped | “Save As” to `.sai2`, PSD or OpenRaster; the original `.sai` is not overwritten |
 | `.sai2` | Yes (Ctrl+O) | Ctrl+S, Shift+Ctrl+S (in the same format as SAI 2) |
 | `.psd` | Yes (RGB and grayscale, 8 and 16 bit, layer masks) | “Save As” or “Export → PSD”: with layers, folders, modes |
 | `.psb` | Yes (same as `.psd`) | “Save As” or “Export → PSB”: Photoshop large document, sides up to 300,000 px |

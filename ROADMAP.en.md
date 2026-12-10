@@ -323,7 +323,9 @@ Anyone may write them, so plugin code runs in a sandbox. Details and measurement
 - [x] System “Open”, “Save As” and “Export” windows (File Explorer on Windows, the desktop dialog on Linux), Ctrl+O
 - [x] Shortcut keys in menus and tooltips can be hidden (“Window → Show shortcut keys”)
 
-### 1.4 — from Clip Studio Paint and After Effects (current version 1.4.7; research — `docs/44-plan-1.4.en.md`)
+### 1.4 — from Clip Studio Paint and After Effects (current version 1.4.10; research — `docs/44-plan-1.4.en.md`)
+
+- [x] Open PaintTool SAI 1 `.sai` files and older SAI 2 files (1.4.10)
 
 - [x] Auto Actions: record steps and replay them with one button, action sets (1.4.0)
 - [x] Layer styles (stroke, shadow, glow, colour overlay) and correction layers: gradient map, levels, hue/saturation, brightness/contrast, invert, posterize, threshold (1.4.0)

@@ -4,7 +4,7 @@
 
 **A free painting program for drawing and animation, with a feel and a brush engine modelled
 on PaintTool SAI 2.** It runs on Windows and Linux (and FreeBSD), works with graphics tablets and opens
-`.sai2` files. Version 1.4.9.
+`.sai2` files and reads PaintTool SAI 1 `.sai` files. Version 1.4.10.
 
 ![GrazySAI: the painting window with the navigator, color wheel, layers and tools](docs/screenshot.png)
 
@@ -49,7 +49,7 @@ The interface speaks 10 languages and picks yours automatically.
   auto actions (record a sequence of commands and replay it with one button).
 
 **Exchange files**
-- Reads and writes `.sai2` (SAI 2 opens these files too), PSD and PSB with layers,
+- Reads PaintTool SAI 1 `.sai` files; reads and writes `.sai2` (including older SAI 2 files), PSD and PSB with layers,
   OpenRaster, PNG, JPEG, WebP, TIFF, BMP, TGA and QOI.
 - Opens Clip Studio Paint `.clip` files: raster layers and folders remain editable;
   embedded 3D models become hidden editable 3D layers; other objects without a decoded raster
