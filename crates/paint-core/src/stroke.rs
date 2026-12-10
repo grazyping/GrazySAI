@@ -1684,6 +1684,10 @@ fn water_blur(
 fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
     let Some((inner, edge, a)) = shape.mask() else { return };
     let reach = inner + edge + 1.0;
+    // В середине большого отпечатка покрытие точно равно максимуму. Небольшой запас у
+    // границы сохраняет прежний результат округления при вычислении корня.
+    let flat = (inner - 0.01).max(0.0);
+    let flat2 = flat * flat;
     let (x0, x1) = ((px - reach).floor() as i32, (px + reach).ceil() as i32);
     let (y0, y1) = ((py - reach).floor() as i32, (py + reach).ceil() as i32);
     // по плиткам: плитка берётся из таблицы один раз, строка — только в пределах круга (с
@@ -1701,12 +1705,21 @@ fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
             let (ra, rb) = (x0.max(bx).max((px - w).floor() as i32), x1.min(bx + TILE - 1).min((px + w).ceil() as i32));
             let row = ((y - by) * TILE) as usize;
             for x in ra..=rb {
+                let i = row + (x - bx) as usize;
+                if t.0[i] == 16384 {
+                    hit = true;
+                    continue;
+                }
                 let cx = x as f32 + 0.5 - px;
-                let e = ((cx * cx + cy * cy).sqrt() - inner).max(0.0);
-                let f = (1.0 - e / edge).max(0.0);
-                let v = (((f * f * f - f) * a + f) * 16384.0) as i32;
+                let d2 = cx * cx + cy * cy;
+                let v = if d2 <= flat2 {
+                    16384
+                } else {
+                    let e = (d2.sqrt() - inner).max(0.0);
+                    let f = (1.0 - e / edge).max(0.0);
+                    (((f * f * f - f) * a + f) * 16384.0) as i32
+                };
                 if v > 0 {
-                    let i = row + (x - bx) as usize;
                     t.0[i] = t.0[i].max(v as u16);
                     hit = true;
                 }

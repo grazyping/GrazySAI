@@ -628,6 +628,12 @@ struct FilterJob {
     refine: bool,
 }
 
+/// Последний запрошенный предпросмотр градиента считается вне потока интерфейса.
+struct GradientJob {
+    g: paint_core::filters::Gradient,
+    rx: std::sync::mpsc::Receiver<paint_core::tile::ColorMap>,
+}
+
 /// «Помощь → Настройки…», как Options в SAI 2017, плюс память истории и копия для восстановления.
 #[derive(Clone, Copy, PartialEq)]
 struct Options {
@@ -833,8 +839,9 @@ struct GradientOpts {
 /// Градиент до OK: концы можно двигать, настройки — менять (как в SAI).
 struct GradientEdit {
     path: Vec<usize>,
-    original: paint_core::tile::ColorMap,
+    original: Arc<paint_core::tile::ColorMap>,
     g: paint_core::filters::Gradient,
+    shown: Option<paint_core::filters::Gradient>,
     /// Какой конец тянут: 0 — начало, 1 — конец.
     drag: Option<u8>,
     dirty: bool,
@@ -1154,6 +1161,9 @@ struct MoveDrag {
     orig_mask: Option<paint_core::tile::MaskMap>,
     orig_sel: paint_core::selection::Selection,
     offset: (i32, i32),
+    /// Один обычный слой на белом холсте: во время перетаскивания сдвигаем готовые текстуры.
+    /// Пиксели документа пересчитываются один раз, при отпускании кнопки.
+    fast: bool,
 }
 
 /// Выделение, которое сейчас тянут мышью или пером.
@@ -1560,6 +1570,7 @@ struct PaintApp {
     grow_last: u32,
     canvas_last: (bool, paint_core::resample::Mode, (u8, u8)),
     gradient: Option<GradientEdit>,
+    gradient_job: Option<GradientJob>,
     grad_opts: GradientOpts,
     transform_kind: TransformKind,
     /// Плавающий вид, если открыт.
@@ -1881,6 +1892,7 @@ impl PaintApp {
             grow_last: 1,
             canvas_last: (true, paint_core::resample::Mode::Bicubic, (1, 1)),
             gradient: None,
+            gradient_job: None,
             grad_opts: GradientOpts::default(),
             transform_kind: TransformKind::Free,
             tool_props: None,
@@ -4856,6 +4868,8 @@ app.open_canvas_dialog(d == "resolution")
                     self.prepare_tab();
                     self.stop_recording();
                     self.doc = doc;
+                    self.nav = None;
+                    self.nav_dirty.clear();
                     self.had_vectors = false;
                     self.notes = warnings;
                     self.status = trf(
@@ -4886,6 +4900,8 @@ app.open_canvas_dialog(d == "resolution")
                 self.had_vectors = false;
                 self.stop_recording();
                 self.doc = loaded.document;
+                self.nav = None;
+                self.nav_dirty.clear();
                 self.notes = loaded.warnings;
                 self.status = trf(
                     "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
@@ -4930,6 +4946,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Сделать вкладку активной: её поля — в `PaintApp`.
     fn put_tab(&mut self, t: Tab) {
         self.doc = t.doc;
+        self.nav = None;
+        self.nav_dirty.clear();
         self.file = t.file;
         self.ruler = t.ruler;
         self.notes = t.notes;
@@ -5055,11 +5073,11 @@ app.open_canvas_dialog(d == "resolution")
     /// Перед новым холстом или открытием: если текущий холст уже в деле — новая вкладка
     /// (как в SAI каждый холст — своя вкладка), иначе — на месте пустого.
     fn prepare_tab(&mut self) {
+        self.settle();
         let pristine = self.file.is_none() && !self.dirty && !self.doc.can_undo();
         if pristine {
             return;
         }
-        self.settle();
         self.views[self.active_view].view = self.cur_view();
         let cur = self.take_tab();
         self.tabs[self.active_tab] = Some(cur);
@@ -5143,6 +5161,8 @@ app.open_canvas_dialog(d == "resolution")
     fn new_canvas_in_place(&mut self, w: u32, h: u32) {
         self.stop_recording();
         self.doc = new_document(w, h);
+        self.nav = None;
+        self.nav_dirty.clear();
         self.had_vectors = false;
         self.file = None;
         self.notes.clear();
@@ -5548,10 +5568,20 @@ app.open_canvas_dialog(d == "resolution")
         loop {
             // пачка плиток — по нескольку на поток; свежие правки стоят в начале очереди
             let mut batch = Vec::new();
+            // Во время большого мазка не тратить бюджет кадра на скрытые плитки. Они остаются
+            // в очереди и обновятся после подъёма пера; видимые изменения не ждут их.
+            let defer_offscreen = self.live.is_some() && self.view_tiles.is_some()
+                && self.queue.iter().any(|&key| !self.near_view(key));
             let use_gpu = self.gpu_race.wanted(self.queue.len());
-            let want = if use_gpu { gpu_composite::BATCH } else if self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
-            while batch.len() < want {
+            let want = if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
+            let mut scanned = self.queue.len();
+            while batch.len() < want && scanned > 0 {
                 let Some(key) = self.queue.pop_front() else { break };
+                scanned -= 1;
+                if defer_offscreen && !self.near_view(key) {
+                    self.queue.push_back(key);
+                    continue;
+                }
                 self.queued.remove(&key);
                 if key.0 < 0 || key.1 < 0 || key.0 * TILE >= w || key.1 * TILE >= h {
                     continue;
@@ -5686,6 +5716,13 @@ app.open_canvas_dialog(d == "resolution")
         let up = ((l - 0.15).floor().max(0.0) as u32).min(6);
         let down = ((l + 0.15).floor().max(0.0) as u32).min(6);
         let next = if self.disp_level < up { up } else if self.disp_level > down { down } else { return };
+        // Если масштаб сменился посреди быстрого переноса, перевести предпросмотр в обычные
+        // пиксели до замены текстур. Иначе следующий уровень потеряет текущий сдвиг.
+        if let Some(d) = self.move_drag.as_mut().filter(|d| d.fast) {
+            d.fast = false;
+            let keys = self.doc.move_preview(&d.path, &d.original, None, &d.orig_sel, d.offset.0, d.offset.1);
+            self.invalidate_move(keys);
+        }
         // прежние плитки — растянутой заменой, пока новые не готовы
         let old = std::mem::take(&mut self.display);
         if self.disp_fallback.is_none() {
@@ -6905,6 +6942,17 @@ app.open_canvas_dialog(d == "resolution")
             self.status = String::from(tr("Для перемещения текста сначала снимите выделение"));
             return;
         }
+        let span = (DT << self.disp_level) as u32;
+        let full_display = self.display.len() == (self.doc.width.div_ceil(span) * self.doc.height.div_ceil(span)) as usize
+            && self.display.values().all(|tile| tile.texture.is_some());
+        let fast = self.selected == [0] && self.doc.layers.len() == 1
+            && self.doc.background == Some([255, 255, 255]) && self.doc.selection.is_empty()
+            && layer.mode == BlendMode::Normal && layer.opacity == 1.0 && !layer.clipping
+            && layer.mask.is_none() && layer.paper.is_none() && layer.effect.is_none()
+            && layer.styles.is_none() && layer.adjust.is_none() && layer.anim.is_none()
+            && layer.puppet.is_none() && layer.vector.is_none() && layer.scene3d.is_none()
+            && !self.wrap_around && self.disp_fallback.is_none() && self.queue.is_empty()
+            && full_display;
         self.move_drag = Some(MoveDrag {
             path: self.selected.clone(),
             start: at,
@@ -6913,6 +6961,7 @@ app.open_canvas_dialog(d == "resolution")
             orig_mask: self.doc.mask_snapshot(&self.selected),
             orig_sel: self.doc.selection.clone(),
             offset: (0, 0),
+            fast,
         });
     }
 
@@ -6929,6 +6978,10 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         d.offset = off;
+        if d.fast {
+            self.status = trf("Сдвиг: {0}, {1}", &[&off.0, &off.1]);
+            return;
+        }
         let keys = self.doc.move_preview(&d.path, &d.original, d.orig_mask.as_ref(), &d.orig_sel, off.0, off.1);
         if let Some(vector) = moved_vector {
             if let Some(layer) = self.doc.layer_mut(&d.path) {
@@ -6942,6 +6995,10 @@ app.open_canvas_dialog(d == "resolution")
 
     fn end_move(&mut self) {
         let Some(d) = self.move_drag.take() else { return };
+        if d.fast && d.offset != (0, 0) {
+            let keys = self.doc.move_preview(&d.path, &d.original, None, &d.orig_sel, d.offset.0, d.offset.1);
+            self.invalidate_move(keys);
+        }
         if let Some(vector) = d.original_vector {
             self.doc.move_commit_vector(&d.path, d.original, d.orig_mask, d.orig_sel, vector);
         } else {
@@ -7305,8 +7362,9 @@ app.open_canvas_dialog(d == "resolution")
         let Some(layer) = self.doc.layer(&self.selected) else { return };
         self.gradient = Some(GradientEdit {
             path: self.selected.clone(),
-            original: layer.pixels.clone(),
+            original: Arc::new(layer.pixels.clone()),
             g: self.make_gradient(p, p),
+            shown: None,
             drag: Some(1),
             dirty: true,
         });
@@ -7315,7 +7373,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Слой с градиентом (пока концы совпадают — без градиента).
     fn gradient_result(&self, e: &GradientEdit) -> paint_core::tile::ColorMap {
         if e.g.from == e.g.to {
-            return e.original.clone();
+            return (*e.original).clone();
         }
         let sel = &self.doc.selection;
         let preserve = self.doc.layer(&e.path).is_some_and(|l| l.preserve_opacity);
@@ -7323,33 +7381,79 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Обновить предпросмотр градиента (настройки и цвета могли поменяться).
-    fn update_gradient(&mut self) {
+    fn update_gradient(&mut self, ctx: &egui::Context) {
         let Some(e) = self.gradient.as_ref() else { return };
         let g = self.make_gradient(e.g.from, e.g.to);
-        let e = self.gradient.as_mut().unwrap();
         if g != e.g {
+            let e = self.gradient.as_mut().unwrap();
             e.g = g;
             e.dirty = true;
         }
+        if let Some(job) = &self.gradient_job {
+            match job.rx.try_recv() {
+                Ok(pixels) => {
+                    let current = self.gradient.as_ref().is_some_and(|e| job.g == e.g && !e.dirty);
+                    self.gradient_job = None;
+                    if current {
+                        let e = self.gradient.as_mut().unwrap();
+                        e.shown = Some(e.g);
+                        let path = e.path.clone();
+                        let keys = self.doc.set_layer_pixels(&path, pixels);
+                        self.invalidate(keys);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.gradient_job = None,
+            }
+        }
+        let e = self.gradient.as_mut().unwrap();
         if !e.dirty {
             return;
         }
         e.dirty = false;
-        let e = self.gradient.as_ref().unwrap();
-        let (path, pixels) = (e.path.clone(), self.gradient_result(e));
-        let keys = self.doc.set_layer_pixels(&path, pixels);
-        self.invalidate(keys);
+        if e.g.from == e.g.to {
+            let restore = e.shown.is_some_and(|shown| shown.from != shown.to);
+            e.shown = Some(e.g);
+            if restore {
+                let (path, pixels) = (e.path.clone(), (*e.original).clone());
+                let keys = self.doc.set_layer_pixels(&path, pixels);
+                self.invalidate(keys);
+            }
+            return;
+        }
+        let (original, g, sel, w, h, preserve, ctx) = (
+            Arc::clone(&e.original), e.g, self.doc.selection.clone(), self.doc.width,
+            self.doc.height, self.doc.layer(&e.path).is_some_and(|l| l.preserve_opacity), ctx.clone(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pixels = paint_core::filters::gradient(&original, w, h, &g, &|x, y| sel.amount(x, y), preserve);
+            let _ = tx.send(pixels);
+            ctx.request_repaint();
+        });
+        self.gradient_job = Some(GradientJob { g: e.g, rx });
     }
 
     fn finish_gradient(&mut self, apply: bool) {
         let Some(e) = self.gradient.take() else { return };
+        let job = self.gradient_job.take();
         let apply = apply && e.g.from != e.g.to;
-        let pixels = if apply { self.gradient_result(&e) } else { e.original.clone() };
-        let keys = self.doc.set_layer_pixels(&e.path, pixels);
-        self.invalidate(keys);
+        if !apply || e.dirty || e.shown.as_ref() != Some(&e.g) {
+            let pixels = if apply {
+                match job {
+                    Some(j) if j.g == e.g && !e.dirty => j.rx.recv().unwrap_or_else(|_| self.gradient_result(&e)),
+                    _ => self.gradient_result(&e),
+                }
+            } else {
+                (*e.original).clone()
+            };
+            let keys = self.doc.set_layer_pixels(&e.path, pixels);
+            self.invalidate(keys);
+        }
         if apply {
             let sel = self.doc.selection.clone();
-            self.doc.move_commit(&e.path, e.original, None, sel);
+            let original = Arc::try_unwrap(e.original).unwrap_or_else(|a| (*a).clone());
+            self.doc.move_commit(&e.path, original, None, sel);
             self.dirty = true;
             self.thumbs.clear();
         }
@@ -11277,14 +11381,9 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             egui::TextureOptions::LINEAR
         };
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         // уровень детализации — по главному виду (плавающий показывает те же плитки)
         if self.drawing_view == 0 {
             self.pick_level(shown);
-        }
-        // прежний уровень больше не нужен, когда видимое нового готово
-        if self.disp_fallback.is_some() && !self.visible_pending() {
-            self.disp_fallback = None;
         }
         // Выброшенные или ещё не построенные плитки, попавшие в окно, пересчитать.
         self.mark_missing_visible_tiles();
@@ -11299,6 +11398,11 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate(keys);
                 }
             }
+        }
+        // pick_level только отмечает отсутствующие плитки. Сначала поставить их в очередь,
+        // затем убирать старый уровень: иначе при масштабировании виден пустой кадр.
+        if self.disp_fallback.is_some() && !self.visible_pending() {
+            self.disp_fallback = None;
         }
         // больше нормы экранных плиток — выбросить далёкие от вида
         if self.display.len() > DISPLAY_BUDGET && self.view_tiles.is_some() {
@@ -11321,6 +11425,27 @@ app.open_canvas_dialog(d == "resolution")
                 Color32::WHITE,
                 egui::Stroke::NONE,
             ));
+        }
+        // При быстрой смене масштаба старый набор экранных плиток может быть неполным.
+        // Миниатюра навигатора уже содержит весь прежний вид и закрывает белые квадраты,
+        // пока новые плитки считаются. Она находится под точными плитками обоих уровней.
+        if self.disp_fallback.is_some() {
+            if let Some((_, _, _, tex)) = &self.nav {
+                for &(ox, oy) in &copies {
+                    let quad = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+                        .map(|(x, y)| xf.to_screen(Vec2::new(x + ox, y + oy)));
+                    if !Rect::from_points(&quad).intersects(rect) {
+                        continue;
+                    }
+                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    for (i, uv) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+                        mesh.vertices.push(egui::epaint::Vertex { pos: quad[i], uv: Pos2::new(uv.0, uv.1), color: Color32::WHITE });
+                    }
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+            }
         }
         // прежний уровень — растянутой подложкой (текстуры уже загружены)
         if let Some((fl, fb)) = &self.disp_fallback {
@@ -11346,14 +11471,24 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         let span = (DT << self.disp_level) as f32;
+        let move_offset = self.move_drag.as_ref().filter(|d| d.fast)
+            .map_or(Vec2::ZERO, |d| Vec2::new(d.offset.0 as f32, d.offset.1 as f32));
         for (&(dx, dy), tile) in self.display.iter_mut() {
             let (tx, ty) = (dx as f32 * span, dy as f32 * span);
+            let part = Vec2::new((w - tx).min(span), (h - ty).min(span));
+            let (left, top) = ((tx + move_offset.x).max(0.0), (ty + move_offset.y).max(0.0));
+            let (right, bottom) = ((tx + move_offset.x + part.x).min(w), (ty + move_offset.y + part.y).min(h));
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let (u0, v0) = ((left - tx - move_offset.x) / span, (top - ty - move_offset.y) / span);
+            let (u1, v1) = ((right - tx - move_offset.x) / span, (bottom - ty - move_offset.y) / span);
             let shown_at: Vec<(f32, f32)> = copies
                 .iter()
                 .copied()
                 .filter(|&(ox, oy)| {
-                    let quad = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-                        .map(|(a, b): (f32, f32)| xf.to_screen(Vec2::new(tx + ox + a * span, ty + oy + b * span)));
+                    let quad = [(left, top), (right, top), (right, bottom), (left, bottom)]
+                        .map(|(x, y)| xf.to_screen(Vec2::new(x + ox, y + oy)));
                     Rect::from_points(&quad).intersects(rect)
                 })
                 .collect();
@@ -11395,16 +11530,14 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             if let Some(t) = &tile.texture {
-                // Край холста внутри плитки: показываем только часть до границы.
-                let part = Vec2::new((w - tx).min(span), (h - ty).min(span));
-                let (u, v) = (part.x / span, part.y / span);
-                for &(x0, y0) in &shown_at {
-                    let (x0, y0) = (tx + x0, ty + y0);
+                // Край холста и сдвиг быстрого переноса: отрезаем за пределами документа,
+                // изменяя и вершины, и UV, чтобы слой не вылезал на серое поле.
+                for &(ox, oy) in &shown_at {
                     let mut mesh = egui::Mesh::with_texture(t.id());
-                    for (a, b) in [(0.0, 0.0), (u, 0.0), (u, v), (0.0, v)] {
+                    for (x, y, u, v) in [(left, top, u0, v0), (right, top, u1, v0), (right, bottom, u1, v1), (left, bottom, u0, v1)] {
                         mesh.vertices.push(egui::epaint::Vertex {
-                            pos: xf.to_screen(Vec2::new(x0 + a * span, y0 + b * span)),
-                            uv: Pos2::new(uv.min.x + a, uv.min.y + b),
+                            pos: xf.to_screen(Vec2::new(x + ox, y + oy)),
+                            uv: Pos2::new(u, v),
                             color: Color32::WHITE,
                         });
                     }
@@ -11701,6 +11834,8 @@ impl PaintApp {
                         Ok(loaded) => {
                             self.stop_recording();
                             self.doc = loaded.document;
+                            self.nav = None;
+                            self.nav_dirty.clear();
                             self.file = (!original.is_empty()).then(|| PathBuf::from(&original));
                             self.dirty = true;
                             self.selected = first_raster(&self.doc.layers).unwrap_or_default();
@@ -11721,7 +11856,7 @@ impl PaintApp {
         if self.gradient.as_ref().is_some_and(|e| self.tool != Tool::Brush || self.kind() != ToolKind::Gradient || e.path != self.selected) {
             self.finish_gradient(true);
         }
-        self.update_gradient();
+        self.update_gradient(ctx);
         // брошенные точки «Линии» и «Кривой»: сменили слой или инструмент
         let plotting = self.tool == Tool::Brush && self.doc.layer(&self.selected).and_then(|l| l.vector.as_ref()).is_some_and(|v| if &v.kind == b"shap" { self.shape_tool == ShapeTool::Curve } else { matches!(self.line_tool, LineTool::Line | LineTool::Curve) });
         if self.line_plot.as_ref().is_some_and(|(path, _)| !plotting || *path != self.selected) {
@@ -14162,7 +14297,7 @@ impl eframe::App for PaintApp {
         if let Some(s) = &self.frame_stats {
             s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
         }
-        if rendered || !self.queue.is_empty() {
+        if rendered || (!self.queue.is_empty() && (self.live.is_none() || self.visible_pending())) {
             ctx.request_repaint();
         }
     }
@@ -14563,6 +14698,80 @@ mod input_tests {
     use super::*;
 
     #[test]
+    fn gradient_preview_ignores_outdated_job_and_undoes_latest() {
+        use paint_core::pixel::from_rgba8;
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        let mut layer = Layer::new("gradient");
+        layer.pixels.set(0, 0, from_rgba8([12, 34, 56, 255]));
+        app.doc.layers = vec![layer];
+        app.selected = vec![0];
+        let original = app.doc.layer(&[0]).unwrap().pixels.clone();
+        app.gradient_press(Vec2::ZERO);
+        let old = {
+            let e = app.gradient.as_mut().unwrap();
+            e.g.to = [16.0, 0.0];
+            e.dirty = true;
+            e.g
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(original.clone()).unwrap();
+        app.gradient_job = Some(GradientJob { g: old, rx });
+        {
+            let e = app.gradient.as_mut().unwrap();
+            e.g.to = [64.0, 0.0];
+            e.dirty = true;
+        }
+        let ctx = egui::Context::default();
+        app.update_gradient(&ctx);
+        assert_eq!(app.doc.layer(&[0]).unwrap().pixels, original, "old job must not be shown");
+        for _ in 0..100 {
+            if app.gradient.as_ref().unwrap().shown == app.gradient.as_ref().map(|e| e.g) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            app.update_gradient(&ctx);
+        }
+        assert_eq!(app.gradient.as_ref().unwrap().shown, app.gradient.as_ref().map(|e| e.g));
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels, original);
+        app.finish_gradient(true);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layer(&[0]).unwrap().pixels, original);
+    }
+
+    #[test]
+    fn gradient_press_does_not_rebuild_unchanged_canvas() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = new_document(2480, 3508);
+        app.selected = vec![0];
+        app.queue.clear();
+        app.queued.clear();
+        app.gradient_press(Vec2::new(100.0, 100.0));
+        app.update_gradient(&egui::Context::default());
+        assert!(app.queue.is_empty());
+        assert!(app.gradient_job.is_none());
+    }
+
+    #[test]
+    fn opening_another_document_finishes_gradient_on_pristine_canvas() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = new_document(64, 64);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        {
+            let e = app.gradient.as_mut().unwrap();
+            e.g.to = [64.0, 0.0];
+            e.dirty = true;
+        }
+        app.prepare_tab();
+        assert!(app.gradient.is_none());
+        assert!(app.gradient_job.is_none());
+        assert_eq!(app.tabs.len(), 2, "edited canvas must remain open in its own tab");
+        assert!(app.tabs[0].as_ref().unwrap().doc.can_undo());
+    }
+
+    #[test]
     fn move_tool_keeps_text_editable_and_undoes_in_one_step() {
         use paint_formats::sai2_text::{self, TextLayer, TextRun};
         let mut app = PaintApp::new(None, pen::new_feed());
@@ -14619,6 +14828,73 @@ mod input_tests {
         assert!(!app.queued.contains(&(4, 0)));
         assert!(!app.display.contains_key(&(1, 0)));
         assert!(app.disp_evicted.contains(&(1, 0)));
+    }
+
+    #[test]
+    fn single_layer_move_uses_texture_preview_then_commits_pixels() {
+        use paint_core::pixel::from_rgba8;
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 128);
+        app.doc.layers[0].pixels.set(10, 10, from_rgba8([255, 0, 0, 255]));
+        app.selected = vec![0];
+        app.queue.clear();
+        app.queued.clear();
+        let ctx = egui::Context::default();
+        let pixels = vec![Color32::WHITE; (DT * DT) as usize];
+        let texture = ctx.load_texture("move-preview-test", egui::ColorImage { size: [DT as usize, DT as usize], pixels: pixels.clone() }, egui::TextureOptions::LINEAR);
+        app.display.insert((0, 0), DisplayTile { pixels, texture: Some(texture), dirty: 0, options: Some(egui::TextureOptions::LINEAR) });
+        app.begin_move(Vec2::ZERO);
+        assert!(app.move_drag.as_ref().unwrap().fast);
+        app.update_move(Vec2::new(5.0, 7.0));
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels.get(10, 10), [0; 4]);
+        assert_eq!(app.doc.layer(&[0]).unwrap().pixels.get(15, 17), [0; 4]);
+        app.end_move();
+        assert_eq!(app.doc.layer(&[0]).unwrap().pixels.get(10, 10), [0; 4]);
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels.get(15, 17), [0; 4]);
+        app.doc.undo().unwrap();
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels.get(10, 10), [0; 4]);
+    }
+
+    #[test]
+    fn zoom_during_fast_move_keeps_the_shifted_layer() {
+        use paint_core::pixel::from_rgba8;
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 128);
+        app.doc.layers[0].pixels.set(10, 10, from_rgba8([255, 0, 0, 255]));
+        app.selected = vec![0];
+        app.queue.clear();
+        app.queued.clear();
+        app.view_tiles = Some([0, 0, 1, 1]);
+        let ctx = egui::Context::default();
+        let pixels = vec![Color32::WHITE; (DT * DT) as usize];
+        let texture = ctx.load_texture("move-zoom-test", egui::ColorImage { size: [DT as usize, DT as usize], pixels: pixels.clone() }, egui::TextureOptions::LINEAR);
+        app.display.insert((0, 0), DisplayTile { pixels, texture: Some(texture), dirty: 0, options: Some(egui::TextureOptions::LINEAR) });
+        app.begin_move(Vec2::ZERO);
+        app.update_move(Vec2::new(5.0, 7.0));
+        app.pick_level(0.2);
+        assert!(!app.move_drag.as_ref().unwrap().fast);
+        app.end_move();
+        assert_eq!(app.doc.layer(&[0]).unwrap().pixels.get(10, 10), [0; 4]);
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels.get(15, 17), [0; 4]);
+        app.doc.undo().unwrap();
+        assert_ne!(app.doc.layer(&[0]).unwrap().pixels.get(10, 10), [0; 4]);
+    }
+
+    #[test]
+    fn large_stroke_renders_visible_tiles_before_offscreen_work() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(1024, 1024);
+        app.doc.layers = vec![Layer::new("paint")];
+        app.view_tiles = Some([0, 0, 3, 3]);
+        app.queue = VecDeque::from([(10, 10), (0, 0)]);
+        app.queued = HashSet::from([(10, 10), (0, 0)]);
+        app.live = Some(LiveStroke::new(vec![0], Stroke::new(BrushParams::default()), [0, 0, 0]));
+        assert!(app.render_pending(Duration::from_millis(12)));
+        assert!(!app.queued.contains(&(0, 0)));
+        assert!(app.queued.contains(&(10, 10)), "offscreen tile stays queued until pen release");
+        app.live = None;
+        assert!(app.render_pending(Duration::from_millis(12)));
+        assert!(app.queue.is_empty());
     }
 
     #[test]

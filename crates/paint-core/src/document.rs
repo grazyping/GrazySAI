@@ -1817,6 +1817,30 @@ impl Document {
 
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
     pub fn render_tile(&self, key: Key) -> Vec<u8> {
+        // Частый случай большого мазка: один обычный слой на белом холсте. Предумноженный
+        // цвет слоя + (1 - alpha) белого фона точно даёт тот же результат, что и float-сведение,
+        // но не требует буфера f32 и прохода через дерево слоёв на каждую плитку.
+        if self.background == Some([255, 255, 255]) && self.layers.len() == 1 {
+            let layer = &self.layers[0];
+            if layer.visible && layer.opacity == 1.0 && layer.mode == crate::blend::BlendMode::Normal
+                && !layer.clipping && layer.children.is_none() && layer.mask.is_none()
+                && layer.paper.is_none() && layer.effect.is_none() && layer.styles.is_none()
+                && layer.adjust.is_none() && layer.anim.is_none() && layer.puppet.is_none()
+                && layer.vector.is_none() && layer.scene3d.is_none()
+            {
+                let mut out = vec![255u8; TILE_LEN * 4];
+                if let Some(tile) = layer.pixels.tiles.get(&key) {
+                    for (src, dst) in tile.0.iter().zip(out.as_chunks_mut::<4>().0) {
+                        let white = ONE.saturating_sub(u32::from(src[3]));
+                        for c in 0..3 {
+                            let v = (u32::from(src[c]) + white).min(ONE);
+                            dst[c] = ((v * 255 + ONE / 2) / ONE) as u8;
+                        }
+                    }
+                }
+                return out;
+            }
+        }
         let cx = self.rcx_display();
         let mut buf = vec![self.background_f32(); TILE_LEN];
         if self.background.is_none() {
