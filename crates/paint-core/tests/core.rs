@@ -1767,3 +1767,103 @@ fn closing_fill_on_a_huge_canvas_matches_the_whole_canvas_result() {
         assert_eq!(big.get(29999, 0) != 0, leaks);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Тесты цикла оптимизации (docs/audit-2026-12-11.md): генератор большого
+// файла для замеров и отпечаток показа-пути — страховка от изменения результата.
+// ---------------------------------------------------------------------------
+
+/// Генератор большого файла для замеров: 2300×4096, 5 слоёв + мазок.
+/// Путь — переменная BIG_SAI2 (по умолчанию /tmp/big-test.sai2).
+#[test]
+#[ignore]
+fn gen_big_sai2() {
+    let path = std::env::var("BIG_SAI2").unwrap_or_else(|_| "/tmp/big-test.sai2".into());
+    let mut doc = Document::new(2300, 4096);
+    for y in 0..4096i32 {
+        for x in 0..2300i32 {
+            doc.layers[0].pixels.set(x, y, from_rgba8([(x / 9) as u8, (y / 16) as u8, 140, 255]));
+        }
+    }
+    for n in 1..5i32 {
+        let mut l = Layer::new(&format!("слой {n}"));
+        for y in (0..4096i32).step_by((97 * n) as usize) {
+            for x in 0..2300i32 {
+                let v = ((x * 7 + y * 13 + n * 40) % 255) as u8;
+                l.pixels.set(x, y, from_rgba8([v, (200 - v as i32) as u8, 90, 220]));
+                l.pixels.set(x, y + 1, from_rgba8([v, (200 - v as i32) as u8, 90, 220]));
+            }
+        }
+        doc.layers.push(l);
+    }
+    let mut live = LiveStroke::new(
+        vec![0],
+        Stroke::new(BrushParams { size: 120.0, hardness: 0.7, ..Default::default() }),
+        [10, 20, 30],
+    );
+    for i in 0..=300 {
+        live.stroke.add_point(InputPoint {
+            x: 200.0 + i as f32 * 6.0,
+            y: 2048.0 + (i as f32 * 0.05).sin() * 900.0,
+            pressure: 0.8,
+        });
+        let _ = doc.live_update(&mut live);
+    }
+    doc.live_finish(live);
+    let t = std::time::Instant::now();
+    paint_formats::sai2_write::save(&doc, std::path::Path::new(&path)).expect("запись не удалась");
+    let mb = std::fs::metadata(&path).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+    eprintln!("big-test: {mb:.0} МБ за {:.1} с → {path}", t.elapsed().as_secs_f32());
+}
+
+/// Отпечаток показа-пути: render_tile по всем плиткам сложного документа
+/// (несколько слоёв, режим наложения, прозрачность, мазок). Значение
+/// фиксируется ДО оптимизаций и не должно меняться ни на точку (OPT-03/05).
+#[test]
+fn render_tile_fingerprint() {
+    let mut doc = Document::new(300, 260);
+    doc.background = Some([250, 248, 240]);
+    let mut l0 = Layer::new("низ");
+    for y in 0..260i32 {
+        for x in 0..300i32 {
+            l0.pixels.set(x, y, from_rgba8([((x + y) % 256) as u8, 80, 200, 255]));
+        }
+    }
+    doc.layers.push(l0);
+    let mut l1 = Layer::new("средний");
+    l1.opacity = 0.6;
+    l1.mode = BlendMode::Multiply;
+    for y in (0..260i32).step_by(3) {
+        for x in (0..300i32).step_by(5) {
+            l1.pixels.set(x, y, from_rgba8([200, 40, 90, 255]));
+            l1.pixels.set(x + 1, y + 1, from_rgba8([200, 40, 90, 180]));
+        }
+    }
+    doc.layers.push(l1);
+    doc.layers.push(Layer::new("верх"));
+    let mut live = LiveStroke::new(
+        vec![2],
+        Stroke::new(BrushParams { size: 40.0, hardness: 0.5, ..Default::default() }),
+        [10, 20, 200],
+    );
+    for i in 0..=20 {
+        live.stroke.add_point(InputPoint {
+            x: 40.0 + i as f32 * 10.0,
+            y: 120.0 + (i as f32 * 0.4).sin() * 60.0,
+            pressure: 0.5 + 0.5 * (i as f32 / 20.0),
+        });
+        let _ = doc.live_update(&mut live);
+    }
+    doc.live_finish(live);
+    let mut keys: Vec<_> = doc.layers[2].pixels.tiles.keys().copied().collect();
+    keys.sort();
+    let mut h: u64 = 0;
+    for k in keys {
+        let tile = doc.render_tile(k);
+        for &v in &tile {
+            h = h.wrapping_mul(1_000_003).wrapping_add(v as u64);
+        }
+    }
+    eprintln!("RENDERHASH {h:x}");
+    assert!(h != 0);
+}

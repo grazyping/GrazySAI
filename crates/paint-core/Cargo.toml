@@ -12,5 +12,9 @@ tiff = "0.9"
 zune-core = "0.4"
 zune-jpeg = "0.4"
 
+[dev-dependencies]
+# только для тестов-замеров: генератор большого .sai2 (цикл оптимизации, аудит 11.12.2026)
+paint-formats = { path = "../paint-formats" }
+
 [lints]
 workspace = true
