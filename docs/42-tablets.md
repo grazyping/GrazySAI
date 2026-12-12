@@ -1,6 +1,6 @@
 # Графические планшеты
 
-[English](42-tablets.en.md) | **Русский**
+[English](42-tablets.en.md) | **Русский** | [Українська](42-tablets.uk.md) | [Deutsch](42-tablets.de.md) | [Français](42-tablets.fr.md) | [Español](42-tablets.es.md) | [Português](42-tablets.pt.md) | [日本語](42-tablets.ja.md) | [中文](42-tablets.zh.md) | [한국어](42-tablets.ko.md)
 
 Как GrazySAI получает перо и что нужно от драйвера. Сведено по документации производителей,
 ядра Linux и обсуждениям пользователей (октябрь 2026).

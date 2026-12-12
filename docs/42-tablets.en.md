@@ -1,6 +1,6 @@
 # Graphics tablets
 
-**English** | [Русский](42-tablets.md)
+**English** | [Русский](42-tablets.md) | [Українська](42-tablets.uk.md) | [Deutsch](42-tablets.de.md) | [Français](42-tablets.fr.md) | [Español](42-tablets.es.md) | [Português](42-tablets.pt.md) | [日本語](42-tablets.ja.md) | [中文](42-tablets.zh.md) | [한국어](42-tablets.ko.md)
 
 How GrazySAI gets the pen and what the driver must provide. Compiled from vendor documentation,
 Linux kernel news and user discussions (October 2026).
