@@ -1,6 +1,6 @@
 # 1.4.0 plan — from Clip Studio Paint
 
-**English** | [Русский](44-plan-1.4.md)
+**English** | [Русский](44-plan-1.4.md) | [Українська](44-plan-1.4.uk.md) | [Deutsch](44-plan-1.4.de.md) | [Français](44-plan-1.4.fr.md) | [Español](44-plan-1.4.es.md) | [Português](44-plan-1.4.pt.md) | [日本語](44-plan-1.4.ja.md) | [中文](44-plan-1.4.zh.md) | [한국어](44-plan-1.4.ko.md)
 
 Research before the work (October 2026): how Clip Studio Paint (CSP) and other programs do it,
 what GrazySAI already has, how to build it. No code for this section yet.

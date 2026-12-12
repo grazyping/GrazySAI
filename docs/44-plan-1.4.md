@@ -1,6 +1,6 @@
 # План 1.4.0 — из Clip Studio Paint
 
-[English](44-plan-1.4.en.md) | **Русский**
+[English](44-plan-1.4.en.md) | **Русский** | [Українська](44-plan-1.4.uk.md) | [Deutsch](44-plan-1.4.de.md) | [Français](44-plan-1.4.fr.md) | [Español](44-plan-1.4.es.md) | [Português](44-plan-1.4.pt.md) | [日本語](44-plan-1.4.ja.md) | [中文](44-plan-1.4.zh.md) | [한국어](44-plan-1.4.ko.md)
 
 Сведения перед работой (октябрь 2026): как это устроено в Clip Studio Paint (CSP) и других
 программах, что уже есть в GrazySAI, как делать. Кода по разделу пока нет.
