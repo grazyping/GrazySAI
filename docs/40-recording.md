@@ -1,5 +1,7 @@
 # Запись процесса рисования: устройство (`.gsrec`)
 
+[English](40-recording.en.md) | **Русский** | [Українська](40-recording.uk.md) | [Deutsch](40-recording.de.md) | [Français](40-recording.fr.md) | [Español](40-recording.es.md) | [Português](40-recording.pt.md) | [日本語](40-recording.ja.md) | [中文](40-recording.zh.md) | [한국어](40-recording.ko.md)
+
 Запись — файл рядом с рисунком (`рисунок.sai2.gsrec`), который только дописывается в конец. Код —
 `crates/paint-formats/src/record.rs`, меню и окно — `crates/paint-app/src/recording.rs`.
 

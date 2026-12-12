@@ -1,5 +1,7 @@
 # Process recording: file layout (`.gsrec`)
 
+**English** | [Русский](40-recording.md) | [Українська](40-recording.uk.md) | [Deutsch](40-recording.de.md) | [Français](40-recording.fr.md) | [Español](40-recording.es.md) | [Português](40-recording.pt.md) | [日本語](40-recording.ja.md) | [中文](40-recording.zh.md) | [한국어](40-recording.ko.md)
+
 A recording is a file next to the picture (`picture.sai2.gsrec`) that is only ever appended to. Code —
 `crates/paint-formats/src/record.rs`, menu and window — `crates/paint-app/src/recording.rs`.
 
