@@ -1,6 +1,6 @@
 # Systems
 
-**English** | [Русский](43-systems.md)
+**English** | [Русский](43-systems.md) | [Українська](43-systems.uk.md) | [Deutsch](43-systems.de.md) | [Français](43-systems.fr.md) | [Español](43-systems.es.md) | [Português](43-systems.pt.md) | [日本語](43-systems.ja.md) | [中文](43-systems.zh.md) | [한국어](43-systems.ko.md)
 
 Where GrazySAI runs, how it is built and what has been checked (October 2026).
 
