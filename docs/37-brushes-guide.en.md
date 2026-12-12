@@ -1,5 +1,7 @@
 # Your own GrazySAI brushes: making and sharing them
 
+**English** | [Русский](37-brushes-guide.md) | [Українська](37-brushes-guide.uk.md) | [Deutsch](37-brushes-guide.de.md) | [Français](37-brushes-guide.fr.md) | [Español](37-brushes-guide.es.md) | [Português](37-brushes-guide.pt.md) | [日本語](37-brushes-guide.ja.md) | [中文](37-brushes-guide.zh.md) | [한국어](37-brushes-guide.ko.md)
+
 A brush is a `.gsbrush` file (one brush) or `.gsbrushes` (a set). The easiest place to make one is the
 **GrazySAI Studio** workshop that ships next to GrazySAI (`GrazySAI-Studio`, on Windows
 `GrazySAI-Studio.exe`). File layout — [docs/35-gsbrush-format.md](35-gsbrush-format.md).
