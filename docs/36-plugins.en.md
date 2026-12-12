@@ -1,5 +1,7 @@
 # GrazySAI plugins: writing your own
 
+**English** | [Русский](36-plugins.md) | [Українська](36-plugins.uk.md) | [Deutsch](36-plugins.de.md) | [Français](36-plugins.fr.md) | [Español](36-plugins.es.md) | [Português](36-plugins.pt.md) | [日本語](36-plugins.ja.md) | [中文](36-plugins.zh.md) | [한국어](36-plugins.ko.md)
+
 A plugin is a small program in **Luau** (a Lua variant) that adds commands to the “Plugins” menu and
 changes the open picture. Any text editor will do; no compiler is needed. Examples are in
 [`plugins/examples/`](../plugins/examples/).

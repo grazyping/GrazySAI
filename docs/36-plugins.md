@@ -1,5 +1,7 @@
 # Плагины GrazySAI: как написать свой
 
+[English](36-plugins.en.md) | **Русский** | [Українська](36-plugins.uk.md) | [Deutsch](36-plugins.de.md) | [Français](36-plugins.fr.md) | [Español](36-plugins.es.md) | [Português](36-plugins.pt.md) | [日本語](36-plugins.ja.md) | [中文](36-plugins.zh.md) | [한국어](36-plugins.ko.md)
+
 Плагин — небольшая программа на языке **Luau** (вариант Lua), которая добавляет команды в меню
 «Плагины» и меняет открытый рисунок. Писать можно в любом текстовом редакторе, компилятор не нужен.
 Примеры — в папке [`plugins/examples/`](../plugins/examples/).
