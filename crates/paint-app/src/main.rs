@@ -2034,6 +2034,7 @@ impl PaintApp {
             Ok("keys") => app.show_keys = true,
             Ok("about") => app.show_about = true,
             Ok("update") => app.show_update = true,
+            Ok("settings") => app.opts_edit = Some(app.opts),
             Ok(d @ ("resolution" | "size")) => {
 app.open_canvas_dialog(d == "resolution")
             }
@@ -13226,87 +13227,93 @@ impl PaintApp {
     fn options_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.opts_edit else { return };
         let (mut ok, mut cancel) = (false, false);
+        // Высота ограничена экраном + скролл: на низких разрешениях контент прокручивается,
+        // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
+        let screen_h = ctx.screen_rect().height();
+        let scroll_h = (screen_h - 150.0).max(220.0);
         egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
                 ui.separator();
             };
-            head(ui, tr("Общие"));
-            ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
-            ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
-            ui.checkbox(&mut o.scrubby_zoom, tr("Инструмент «Масштаб»: перетаскивание влево и вправо"));
-            ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
-            head(ui, tr("Клавиши инструментов и функций"));
-            ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
-            ui.checkbox(&mut o.spring_color, tr("То же для смены основного цвета (X)"));
-            ui.checkbox(&mut o.spring_funcs, tr("То же для функций (*)"));
-            ui.horizontal(|ui| {
-                ui.label(tr("Удержание считается с, мс:"));
-                ui.add(egui::DragValue::new(&mut o.spring_ms).range(50..=2000));
-            });
-            ui.checkbox(&mut o.popup_palette, tr("Правый щелчок по холсту открывает палитру: цвета и кисти"));
-            // кнопки пера — у планшетов это средняя и правая кнопки мыши
-            let names = [tr("ничего"), tr("рука"), tr("пипетка"), tr("палитра у курсора"), tr("отменить")];
-            for (label, v, id) in [(tr("Нижняя кнопка пера (средняя кнопка мыши):"), &mut o.btn_middle, "btn_mid"), (tr("Верхняя кнопка пера (правая кнопка мыши):"), &mut o.btn_right, "btn_right")] {
+            egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(scroll_h).show(ui, |ui| {
+                head(ui, tr("Общие"));
+                ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
+                ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
+                ui.checkbox(&mut o.scrubby_zoom, tr("Инструмент «Масштаб»: перетаскивание влево и вправо"));
+                ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
+                head(ui, tr("Клавиши инструментов и функций"));
+                ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
+                ui.checkbox(&mut o.spring_color, tr("То же для смены основного цвета (X)"));
+                ui.checkbox(&mut o.spring_funcs, tr("То же для функций (*)"));
                 ui.horizontal(|ui| {
-                    ui.label(label);
-                    egui::ComboBox::from_id_salt(id).selected_text(names[(*v as usize).min(4)]).show_ui(ui, |ui| {
-                        for (k, n) in names.iter().enumerate() {
-                            ui.selectable_value(v, k as u8, *n);
+                    ui.label(tr("Удержание считается с, мс:"));
+                    ui.add(egui::DragValue::new(&mut o.spring_ms).range(50..=2000));
+                });
+                ui.checkbox(&mut o.popup_palette, tr("Правый щелчок по холсту открывает палитру: цвета и кисти"));
+                // кнопки пера — у планшетов это средняя и правая кнопки мыши
+                let names = [tr("ничего"), tr("рука"), tr("пипетка"), tr("палитра у курсора"), tr("отменить")];
+                for (label, v, id) in [(tr("Нижняя кнопка пера (средняя кнопка мыши):"), &mut o.btn_middle, "btn_mid"), (tr("Верхняя кнопка пера (правая кнопка мыши):"), &mut o.btn_right, "btn_right")] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(id).selected_text(names[(*v as usize).min(4)]).show_ui(ui, |ui| {
+                            for (k, n) in names.iter().enumerate() {
+                                ui.selectable_value(v, k as u8, *n);
+                            }
+                        });
+                    });
+                }
+                ui.checkbox(&mut o.psd16, tr("PSD и PSB — 16 бит на канал (точнее, файл больше)"));
+                ui.checkbox(&mut o.psd_exact, tr("PSD и PSB: сохранить вид точно — слои с режимами SAI пишутся готовым видом"));
+                ui.checkbox(&mut o.duplex_revert, tr("Повторное нажатие клавиши инструмента возвращает прежний"));
+                ui.weak(tr("(*) Зеркало вида, «Не замечать линейку», «Прямая линия»"));
+                head(ui, tr("Защита от случайного сдвига слоя"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс:"));
+                    ui.add(egui::DragValue::new(&mut o.move_guard_ms).range(0..=2000));
+                });
+                head(ui, tr("Память и восстановление"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Память истории до переноса на диск, МБ:"));
+                    ui.add(egui::DragValue::new(&mut o.history_mb).range(64..=65536).speed(16));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
+                    ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
+                });
+                head(ui, tr("Кривая нажима пера"));
+                ui.horizontal(|ui| {
+                    sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
+                    ui.vertical(|ui| {
+                        ui.weak(tr("По горизонтали — нажим пера, по вертикали — нажим для кисти. Тяните точки; выше прямой — мягче, ниже — жёстче."));
+                        if ui.button(tr("Прямая")).clicked() {
+                            o.pressure_curve = paint_core::curve::PressureCurve::default();
                         }
                     });
                 });
-            }
-            ui.checkbox(&mut o.psd16, tr("PSD и PSB — 16 бит на канал (точнее, файл больше)"));
-            ui.checkbox(&mut o.psd_exact, tr("PSD и PSB: сохранить вид точно — слои с режимами SAI пишутся готовым видом"));
-            ui.checkbox(&mut o.duplex_revert, tr("Повторное нажатие клавиши инструмента возвращает прежний"));
-            ui.weak(tr("(*) Зеркало вида, «Не замечать линейку», «Прямая линия»"));
-            head(ui, tr("Защита от случайного сдвига слоя"));
-            ui.horizontal(|ui| {
-                ui.label(tr("После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс:"));
-                ui.add(egui::DragValue::new(&mut o.move_guard_ms).range(0..=2000));
-            });
-            head(ui, tr("Память и восстановление"));
-            ui.horizontal(|ui| {
-                ui.label(tr("Память истории до переноса на диск, МБ:"));
-                ui.add(egui::DragValue::new(&mut o.history_mb).range(64..=65536).speed(16));
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
-                ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
-            });
-            head(ui, tr("Кривая нажима пера"));
-            ui.horizontal(|ui| {
-                sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
-                ui.vertical(|ui| {
-                    ui.weak(tr("По горизонтали — нажим пера, по вертикали — нажим для кисти. Тяните точки; выше прямой — мягче, ниже — жёстче."));
-                    if ui.button(tr("Прямая")).clicked() {
-                        o.pressure_curve = paint_core::curve::PressureCurve::default();
+                ui.horizontal(|ui| {
+                    ui.label(tr("Минимальный нажим для мазка:"));
+                    let mut v = o.min_pressure * 100.0;
+                    if ui.add(egui::DragValue::new(&mut v).range(0.0..=90.0).suffix("%")).changed() {
+                        o.min_pressure = (v / 100.0).clamp(0.0, 0.9);
                     }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Минимальный нажим для мазка:"));
-                let mut v = o.min_pressure * 100.0;
-                if ui.add(egui::DragValue::new(&mut v).range(0.0..=90.0).suffix("%")).changed() {
-                    o.min_pressure = (v / 100.0).clamp(0.0, 0.9);
-                }
-            }).response.on_hover_text(tr("Слабее — перо не рисует (защита от случайных касаний); нажим отсчитывается от этого порога"));
-            ui.checkbox(&mut o.wintab, tr("Windows: перо через WinTab (нужен перезапуск)")).on_hover_text(tr("WinTab даёт нажим, наклон и поворот пера, если драйвер планшета его поддерживает; выключено или без WinTab — Windows Ink"));
-            ui.checkbox(&mut o.renderer_wgpu, tr("Отрисовка через Vulkan / DirectX 12 (нужен перезапуск)")).on_hover_text(tr("Окно программы рисует wgpu вместо OpenGL; если не запустится — программа вернётся к OpenGL. Если видеодрайвер сбоит в OpenGL, попробуйте этот способ"));
-            // OPT-07: явный backend сведения плиток показа — процессор, видеокарта или авто по замеру.
-            let backends = [gpu_composite::Backend::Auto, gpu_composite::Backend::Cpu, gpu_composite::Backend::Gpu];
-            let names = [tr("Авто (по замеру)"), tr("Процессор"), tr("Видеокарта")];
-            let cur = backends.iter().position(|b| *b == o.composite_backend).unwrap_or(0);
-            ui.horizontal(|ui| {
-                ui.label(tr("Сведение слоёв при показе:"));
-                egui::ComboBox::from_id_salt("composite_backend").selected_text(names[cur]).show_ui(ui, |ui| {
-                    for (k, b) in backends.iter().enumerate() {
-                        ui.selectable_value(&mut o.composite_backend, *b, names[k]);
-                    }
-                });
-            }).response.on_hover_text(tr("Кто сведает слои при показе холста: процессор, видеокарта или авто по замеру. На слабом процессоре видеокарта разгружает ядра и убирает джиттер. Сохранение всегда считает процессор."));
+                }).response.on_hover_text(tr("Слабее — перо не рисует (защита от случайных касаний); нажим отсчитывается от этого порога"));
+                ui.checkbox(&mut o.wintab, tr("Windows: перо через WinTab (нужен перезапуск)")).on_hover_text(tr("WinTab даёт нажим, наклон и поворот пера, если драйвер планшета его поддерживает; выключено или без WinTab — Windows Ink"));
+                ui.checkbox(&mut o.renderer_wgpu, tr("Отрисовка через Vulkan / DirectX 12 (нужен перезапуск)")).on_hover_text(tr("Окно программы рисует wgpu вместо OpenGL; если не запустится — программа вернётся к OpenGL. Если видеодрайвер сбоит в OpenGL, попробуйте этот способ"));
+                // OPT-07: явный backend сведения плиток показа — процессор, видеокарта или авто по замеру.
+                let backends = [gpu_composite::Backend::Auto, gpu_composite::Backend::Cpu, gpu_composite::Backend::Gpu];
+                let names = [tr("Авто (по замеру)"), tr("Процессор"), tr("Видеокарта")];
+                let cur = backends.iter().position(|b| *b == o.composite_backend).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.label(tr("Сведение слоёв при показе:"));
+                    egui::ComboBox::from_id_salt("composite_backend").selected_text(names[cur]).show_ui(ui, |ui| {
+                        for (k, b) in backends.iter().enumerate() {
+                            ui.selectable_value(&mut o.composite_backend, *b, names[k]);
+                        }
+                    });
+                }).response.on_hover_text(tr("Кто сведает слои при показе холста: процессор, видеокарта или авто по замеру. На слабом процессоре видеокарта разгружает ядра и убирает джиттер. Сохранение всегда считает процессор."));
+            }); // конец ScrollArea
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ok = ui.button("OK").clicked();
