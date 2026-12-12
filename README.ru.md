@@ -1,6 +1,6 @@
 # GrazySAI
 
-[English](README.md) | **Русский**
+[English](README.md) | **Русский** | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **Бесплатная программа для рисования и анимации: ощущение и кисти — как в PaintTool SAI 2.**
 Работает в Windows и Linux (и FreeBSD), дружит с графическими планшетами и открывает файлы
