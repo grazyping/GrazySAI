@@ -4,7 +4,7 @@
 
 **A free painting program for drawing and animation, with a feel and a brush engine modelled
 on PaintTool SAI 2.** It runs on Windows and Linux (and FreeBSD), works with graphics tablets and opens
-`.sai2` files and reads PaintTool SAI 1 `.sai` files. Version 1.4.10.
+`.sai2` files and reads PaintTool SAI 1 `.sai` files. Version 1.4.11.
 
 ![GrazySAI: the painting window with the navigator, color wheel, layers and tools](docs/screenshot.png)
 
@@ -69,7 +69,7 @@ WinTab). A virtual pen and tablet are included for testing without hardware.
   A short description and, if you can, the file that shows the problem help most.
 - Translations are plain text files in `crates/paint-app/lang/` (see below).
 
-The documents in `docs/` other than the manual are written in Russian.
+The technical notes on file formats and algorithms in `docs/` are in Russian.
 
 ## Building from source
 

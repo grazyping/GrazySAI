@@ -1,4 +1,4 @@
-# 你自己的 GrazySAI 笔刷:制作与分享
+# 制作与分享自定义 GrazySAI 笔刷
 
 [English](37-brushes-guide.en.md) | [Русский](37-brushes-guide.md) | [Українська](37-brushes-guide.uk.md) | [Deutsch](37-brushes-guide.de.md) | [Français](37-brushes-guide.fr.md) | [Español](37-brushes-guide.es.md) | [Português](37-brushes-guide.pt.md) | [日本語](37-brushes-guide.ja.md) | **中文** | [한국어](37-brushes-guide.ko.md)
 

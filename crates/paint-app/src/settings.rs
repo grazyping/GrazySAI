@@ -33,6 +33,9 @@ impl SettingsFile for Settings {
 
 /// Папка настроек и восстановления (`None` — настройки выключены).
 pub fn dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     match std::env::var("PAINT_SETTINGS") {
         Ok(v) if v == "off" => return None,
         Ok(v) => return PathBuf::from(v).parent().map(|p| p.to_path_buf()),
@@ -60,6 +63,9 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 fn file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     match std::env::var("PAINT_SETTINGS") {
         Ok(v) if v == "off" => None,
         Ok(v) => Some(PathBuf::from(v)),

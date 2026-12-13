@@ -1,4 +1,4 @@
-# Processes-Aufzeichnung: Dateistruktur (`.gsrec`)
+# Aufzeichnung des Malvorgangs: Dateistruktur (`.gsrec`)
 
 [English](40-recording.en.md) | [Русский](40-recording.md) | [Українська](40-recording.uk.md) | **Deutsch** | [Français](40-recording.fr.md) | [Español](40-recording.es.md) | [Português](40-recording.pt.md) | [日本語](40-recording.ja.md) | [中文](40-recording.zh.md) | [한국어](40-recording.ko.md)
 

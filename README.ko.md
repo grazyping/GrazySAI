@@ -33,7 +33,7 @@
 - glTF, VRM, OBJ, FBX, PMX, COLLADA 모델의 3D 레이어. 포즈, 카메라, 트레이싱용 선 변환을 제공합니다.
 
 **창을 나답게**
-- Clip Studio처럼 도킹되는 패널(«Window → Dockable panels»), 작업 공간, 명령 검색(Ctrl+Shift+P), 빠른 접근 모음, 사용자 정의 단축키와 펜 버튼, 자동 동작(명령 순서를 기록하고 버튼으로 재생).
+- Clip Studio처럼 도킹되는 패널(«창 → 도킹 패널»), 작업 공간, 명령 검색(Ctrl+Shift+P), 빠른 접근 모음, 사용자 정의 단축키와 펜 버튼, 자동 동작(명령 순서를 기록하고 버튼으로 재생).
 
 **파일 주고받기**
 - PaintTool SAI 1의 `.sai` 파일을 읽습니다. `.sai2`(오래된 SAI 2 파일 포함), 레이어가 있는 PSD와 PSB, OpenRaster, PNG, JPEG, WebP, TIFF, BMP, TGA, QOI를 읽고 씁니다.
@@ -44,8 +44,8 @@
 
 ## 더 알아보기
 
-- [**매뉴얼**](docs/manual.ko.md) — 이상의 모든 사용법.
-- [**로드맵**](ROADMAP.en.md) — 구현된 것과 앞으로의 계획, 그리고 [Milestones](https://github.com/grazyping/GrazySAI/milestones) 탭.
+- [**사용 설명서**](docs/manual.ko.md)
+- [**로드맵**](ROADMAP.ko.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - 버그를 발견했거나 원하는 기능이 있나요? [issue](https://github.com/grazyping/GrazySAI/issues)를 열어주세요. 간단한 설명과, 가능하면 문제를 보여주는 파일이 있으면 도움이 됩니다.
 - 번역은 `crates/paint-app/lang/` 안의 평문 파일입니다(아래 참조).
 

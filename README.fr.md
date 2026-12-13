@@ -50,7 +50,7 @@ vôtre automatiquement.
   poses, une caméra et la conversion en traits pour le calquage.
 
 **Faites de la fenêtre la vôtre**
-- Des panneaux qui s'arriment comme dans Clip Studio (« Window → Dockable panels »),
+- Des panneaux qui s'arriment comme dans Clip Studio (« Fenêtre → Panneaux ancrables »),
   des espaces de travail, la recherche de commandes (Ctrl+Shift+P), une barre d'accès
   rapide, vos propres raccourcis et boutons de stylo, des actions automatiques
   (enregistrez une séquence de commandes et rejouez-la avec un bouton).
@@ -73,9 +73,8 @@ sont inclus pour tester sans matériel.
 
 ## En savoir plus
 
-- [**Manuel**](docs/manual.fr.md) — comment utiliser tout ce qui précède.
-- [**Roadmap**](ROADMAP.en.md) — ce qui est fait et la suite, et l'onglet
-  [Milestones](https://github.com/grazyping/GrazySAI/milestones).
+- [**Manuel d’utilisation**](docs/manual.fr.md)
+- [**Feuille de route**](ROADMAP.fr.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - Trouvé un bug ou envie d'une fonctionnalité ? Ouvrez un [issue](https://github.com/grazyping/GrazySAI/issues).
   Une courte description et, si possible, le fichier qui montre le problème aident le plus.
 - Les traductions sont des fichiers texte simples dans `crates/paint-app/lang/` (voir ci-dessous).

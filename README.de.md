@@ -35,12 +35,12 @@ erscheint, zeigt die Menüleiste eine ruhige Meldung an. Die Oberfläche spricht
 - Auswahl (Rechteck, Lasso, Zauberstab), Transformation, Fülleimer, Filter,
   Lineale (Linie, Ellipse), Kurven und Formen auf Linienebenen, Textebenen.
 - Eine Bibliothek mit Pinseln und Ihren eigenen Formen und Texturen; Pinsel aus
-  SAI 2, Photoshop, Krita und Clip Studio können importiert werden. Ein
-  eigenes **Pinsel-Werkstatt**-Programm (`GrazySAI-Studio`) hilft beim
+  SAI 2, Photoshop, Krita und Clip Studio können importiert werden. Die
+  **Pinselwerkstatt** (`GrazySAI-Studio`) hilft beim
   Entwerfen von Pinseln und Plugins.
 
 **Animieren**
-- Eine Zeitleiste mit Animationsordnern und Cellen, Onion Skin, Wiedergabe und
+- Eine Zeitleiste mit Animationsordnern und Animationszellen, Zwiebelschalenansicht, Wiedergabe und
   Export als GIF, APNG, PNG-Frames und MP4.
 - **Puppet**-Animation wie in After Effects: heften Sie ein Bild an und ziehen
   Sie es, das ganze Netz folgt. Die Heftpunkte bekommen Schlüssel auf der
@@ -51,7 +51,7 @@ erscheint, zeigt die Menüleiste eine ruhige Meldung an. Die Oberfläche spricht
   Kamera und Umwandlung in Linien zum Nachzeichnen.
 
 **Machen Sie das Fenster zu Ihrem**
-- Panels, die wie in Clip Studio andocken («Window → Dockable panels»),
+- Panels, die wie in Clip Studio andocken («Fenster → Andockbare Bedienfelder»),
   Arbeitsbereiche, Befehlssuche (Ctrl+Shift+P), eine Schnellzugriff-Leiste,
   Ihre eigenen Tastenkürzel und Stiftschaltflächen, automatische Aktionen
   (zeichnen Sie eine Abfolge von Befehlen auf und spielen Sie sie mit einer
@@ -75,9 +75,8 @@ Tablett sind für Tests ohne Hardware enthalten.
 
 ## Mehr erfahren
 
-- [**Handbuch**](docs/manual.de.md) — so verwenden Sie alles oben genannte.
-- [**Roadmap**](ROADMAP.en.md) — was erledigt ist und was kommt, und der Tab
-  [Milestones](https://github.com/grazyping/GrazySAI/milestones).
+- [**Benutzerhandbuch**](docs/manual.de.md)
+- [**Entwicklungsplan**](ROADMAP.de.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - Einen Fehler gefunden oder eine Funktion gewünscht? Erstellen Sie ein
   [issue](https://github.com/grazyping/GrazySAI/issues). Am meisten helfen eine
   kurze Beschreibung und, wenn möglich, die Datei, die das Problem zeigt.

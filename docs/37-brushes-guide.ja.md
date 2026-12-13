@@ -1,4 +1,4 @@
-# 自作の GrazySAI ブラシ:作って共有する
+# GrazySAI のオリジナルブラシを作成して共有する
 
 [English](37-brushes-guide.en.md) | [Русский](37-brushes-guide.md) | [Українська](37-brushes-guide.uk.md) | [Deutsch](37-brushes-guide.de.md) | [Français](37-brushes-guide.fr.md) | [Español](37-brushes-guide.es.md) | [Português](37-brushes-guide.pt.md) | **日本語** | [中文](37-brushes-guide.zh.md) | [한국어](37-brushes-guide.ko.md)
 

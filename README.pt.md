@@ -48,7 +48,7 @@ discreto na barra de menus. A interface fala 10 idiomas e escolhe o seu automati
   conversão em linhas para calcar.
 
 **Faça da janela sua**
-- Painéis que acoplam como no Clip Studio («Window → Dockable panels»), espaços de
+- Painéis que acoplam como no Clip Studio («Janela → Painéis encaixáveis»), espaços de
   trabalho, busca de comandos (Ctrl+Shift+P), uma barra de acesso rápido, seus próprios
   atalhos e botões da caneta, ações automáticas (grave uma sequência de comandos e
   reproduza-a com um botão).
@@ -70,9 +70,8 @@ testar sem hardware.
 
 ## Saber mais
 
-- [**Manual**](docs/manual.pt.md) — como usar tudo acima.
-- [**Roadmap**](ROADMAP.en.md) — o que está feito e o que vem, e a aba
-  [Milestones](https://github.com/grazyping/GrazySAI/milestones).
+- [**Manual do usuário**](docs/manual.pt.md)
+- [**Plano de desenvolvimento**](ROADMAP.pt.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - Achou um erro ou quer uma função? Abra um [issue](https://github.com/grazyping/GrazySAI/issues).
   Mais ajudam uma breve descrição e, se possível, o arquivo que mostra o problema.
 - As traduções são arquivos de texto simples em `crates/paint-app/lang/` (veja abaixo).

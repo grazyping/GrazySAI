@@ -1,6 +1,6 @@
 # GrazySAI roadmap
 
-**English** | [Русский](ROADMAP.md)
+**English** | [Русский](ROADMAP.md) | [Українська](ROADMAP.uk.md) | [Deutsch](ROADMAP.de.md) | [Français](ROADMAP.fr.md) | [Español](ROADMAP.es.md) | [Português](ROADMAP.pt.md) | [日本語](ROADMAP.ja.md) | [中文](ROADMAP.zh.md) | [한국어](ROADMAP.ko.md)
 
 The version number shows readiness: **1.0.0** means GrazySAI has everything people use in
 PaintTool SAI 2 for everyday work, and `.sai2` files open and save without loss. The second
@@ -360,6 +360,10 @@ Not in 1.4.0.
 
 - [ ] [#117: lag on large canvases](https://github.com/grazyping/GrazySAI/issues/117) — reproduce on a 2480×3508 px, 300 DPI canvas on Linux/CachyOS; measure scrolling, zooming and moving a large drawing separately, identify the bottleneck, and verify frame rate and latency after the fix
 - [ ] [#117: mouse cursor visible while using a tablet](https://github.com/grazyping/GrazySAI/issues/117) — reproduce with a pen and inspect system versus drawn cursor selection and Linux tablet events; computer and tablet details have been requested in the issue
+- [ ] [#118: pen lag with Vulkan / DirectX 12 on Windows 11](https://github.com/grazyping/GrazySAI/issues/118) — compare frame rate, texture uploads and input latency against OpenGL on the same Windows machine using the same stroke. Test with a physical tablet.
+- [x] [#118: re-enabling minimum size and density](https://github.com/grazyping/GrazySAI/issues/118) — the pen button remains active when the numeric field is disabled. Verified on a virtual X11 display.
+- [x] [#118: black bars near the layer panel and long brush tip names](https://github.com/grazyping/GrazySAI/issues/118) — the folder field fits the panel and long tip names are shortened for display. Tested with a long name on a virtual X11 display.
+- [ ] [#118: removing an entire brush set from the library](https://github.com/grazyping/GrazySAI/issues/118) — check how sets are stored and add a delete command with a confirmation prompt.
 - [ ] A less bulky interface — waiting for the tester's details
 - [ ] Clip Studio brushes that import poorly — need `.sut` samples
 

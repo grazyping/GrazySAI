@@ -43,22 +43,52 @@ fn unsaved() -> PathBuf {
     let dir = settings::dir().unwrap_or_else(std::env::temp_dir).join("recordings");
     let _ = std::fs::create_dir_all(&dir);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    dir.join(format!("unsaved-{t}.gsrec"))
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("unsaved-{t}-{}-{id}.gsrec", std::process::id()));
+        if !path.exists() {
+            return path;
+        }
+    }
 }
 
-/// Перенести запись: нет файла на новом месте — переименовать, есть — дописать в его конец.
-fn move_record(from: &Path, to: &Path) -> std::io::Result<()> {
-    if !to.exists() {
-        if std::fs::rename(from, to).is_ok() {
-            return Ok(());
-        }
-        std::fs::copy(from, to)?;
-    } else {
-        let data = std::fs::read(from)?;
-        let mut f = std::fs::OpenOptions::new().append(true).open(to)?;
-        std::io::Write::write_all(&mut f, data.get(8..).unwrap_or_default())?;
+/// Перенести запись, сохраняя предыдущие шаги в уже существующем файле.
+fn move_record(from: &Path, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    let mut src = std::fs::File::open(from)?;
+    let mut magic = [0; 8];
+    src.read_exact(&mut magic)?;
+    if &magic != b"GSREC\x01\0\0" {
+        return Err(trf("Не удалось прочитать запись: {0}", &[&from.display()]).into());
     }
-    std::fs::remove_file(from)
+    if to.try_exists()? && from.canonicalize()? == to.canonicalize()? {
+        return Ok(());
+    }
+    // На одном диске создаём второе имя без перезаписи и копирования большого файла.
+    if std::fs::hard_link(from, to).is_ok() {
+        drop(src);
+        return Ok(std::fs::remove_file(from)?);
+    }
+    // Копируем потоково. При сбое обе исходные записи остаются на месте.
+    paint_core::io::atomic_output(to, |tmp| {
+        let mut dst = std::fs::File::create(tmp)?;
+        dst.write_all(&magic)?;
+        if to.try_exists()? {
+            let mut prev = std::fs::File::open(to)?;
+            let mut header = [0; 8];
+            prev.read_exact(&mut header)?;
+            if header != magic {
+                return Err(trf("Не удалось прочитать запись: {0}", &[&to.display()]).into());
+            }
+            std::io::copy(&mut prev, &mut dst)?;
+        }
+        std::io::copy(&mut src, &mut dst)?;
+        dst.flush()?;
+        Ok(())
+    })?;
+    drop(src);
+    Ok(std::fs::remove_file(from)?)
 }
 
 pub fn size_text(bytes: u64) -> String {
@@ -110,7 +140,9 @@ impl PaintApp {
         let Some(rec) = self.file.as_deref().map(sidecar).filter(|p| p.exists()) else { return };
         if self.rec.is_none() && record::info(&rec).is_ok_and(|i| !i.stopped) {
             self.start_recording();
-            self.status = format!("{} — {}", self.status, tr("запись процесса продолжается"));
+            if self.rec.is_some() {
+                self.status = format!("{} — {}", self.status, tr("запись процесса продолжается"));
+            }
         }
     }
 
@@ -122,13 +154,20 @@ impl PaintApp {
         }
         let old = self.rec.as_ref().map(|r| r.path.clone()).unwrap_or_default();
         let status = self.status.clone();
-        self.stop_recording();
+        if let Some(rec) = self.rec.take() {
+            if let Err(e) = rec.stop(&mut self.doc, false) {
+                self.status = trf("Сбой записи: {0}", &[&e]);
+                return;
+            }
+        }
         if let Err(e) = move_record(&old, &target) {
             self.status = trf("Не удалось перенести запись: {0}", &[&e]);
             return;
         }
         self.start_recording_at(target);
-        self.status = status;
+        if self.rec.is_some() {
+            self.status = status;
+        }
     }
 
     /// Раз в кадр: записать сделанные шаги, следить за выгрузкой.
@@ -257,7 +296,7 @@ impl PaintApp {
             let zip = self.rec_export.as_ref().is_some_and(|d| !d.password.is_empty());
             let path = self.record_export_default(zip);
             if !self.native_dialog(files::Ask::RecordExport(zip), &path) {
-                self.run_record_export(path);
+                self.export_fallback(files::Ask::RecordExport(zip), path);
             }
         }
     }
@@ -305,12 +344,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsaved_drawings_have_distinct_recordings() {
+        assert_ne!(unsaved(), unsaved());
+    }
+
+    #[test]
     fn moving_appends_to_existing_record() {
         let dir = std::env::temp_dir().join(format!("grazysai-mv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("a.gsrec"), dir.join("b.gsrec"));
         std::fs::write(&a, b"GSREC\x01\0\0AAAA").unwrap();
         std::fs::write(&b, b"GSREC\x01\0\0BBBB").unwrap();
+        let other = dir.join("other");
+        std::fs::write(&other, b"not a recording").unwrap();
+        assert!(move_record(&a, &other).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"not a recording");
+        move_record(&a, &a).unwrap();
         move_record(&a, &b).unwrap();
         assert_eq!(std::fs::read(&b).unwrap(), b"GSREC\x01\0\0BBBBAAAA");
         assert!(!a.exists());

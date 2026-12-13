@@ -600,29 +600,25 @@ pub fn export(rec: &Path, out: &Path, opts: &Export, progress: &dyn Fn(f32)) -> 
     let hold_frames = (opts.hold.max(0.0) * fps as f32) as u32;
     let mut reader = Reader::open(rec, false)?;
     // видео пишется сразу на диск (рядом с выгрузкой), в памяти — только текущий кадр
-    let tmp = {
-        let mut t = out.as_os_str().to_owned();
-        t.push(".part");
-        PathBuf::from(t)
-    };
-    let png_file = Buf(std::rc::Rc::new(std::cell::RefCell::new(BufWriter::new(std::fs::File::create(&tmp)?))));
-    let r = encode(&mut reader, &pick, hold_frames, fps, opts, &png_file, progress);
-    let flushed = png_file.0.borrow_mut().flush();
-    drop(png_file);
-    let written = match r.and_then(|n| flushed.map(|_| n).map_err(Into::into)) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+    paint_core::io::atomic_output(out, |tmp| {
+        let mut render = |dst: &Path| {
+            let file = std::fs::File::create(dst)?;
+            let png = Buf(std::rc::Rc::new(std::cell::RefCell::new(BufWriter::new(file))));
+            let written = encode(&mut reader, &pick, hold_frames, fps, opts, &png, progress)?;
+            png.0.borrow_mut().flush()?;
+            Ok::<_, Box<dyn std::error::Error>>(written)
+        };
+        if let Some(password) = opts.password.as_deref().filter(|p| !p.is_empty()) {
+            // Отдельный временный файл для видео и для зашифрованного архива.
+            paint_core::io::with_temp(tmp, |png| {
+                let written = render(png)?;
+                zip_into(png, tmp, password)?;
+                Ok(written)
+            })
+        } else {
+            render(tmp)
         }
-    };
-    let done: Result<(), Box<dyn std::error::Error>> = match &opts.password {
-        Some(p) if !p.is_empty() => zip_into(&tmp, out, p),
-        _ => std::fs::rename(&tmp, out).map_err(Into::into),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    done?;
-    Ok(written)
+    })
 }
 
 /// Положить видео `src` в zip `out` с паролем (AES-256), не читая его целиком в память.
@@ -833,7 +829,13 @@ mod tests {
         let support = i.layers.iter().find(|(_, n)| n == "Опора").unwrap().0;
         let out = dir.join("процесс.png");
         let opts = Export { exclude: [support].into(), max_side: 160, hold: 0.0, ..Default::default() };
+        let part = dir.join("процесс.png.part");
+        let tmp = dir.join("процесс.png.tmp");
+        std::fs::write(&part, b"part").unwrap();
+        std::fs::write(&tmp, b"tmp").unwrap();
         let n = export(&rec, &out, &opts, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(part).unwrap(), b"part");
+        assert_eq!(std::fs::read(tmp).unwrap(), b"tmp");
         assert_eq!(n, 4);
         // последний кадр APNG = финальная картинка без опоры: читаем и смотрим строки 20 и 70
         let dec = png::Decoder::new(std::io::Cursor::new(std::fs::read(&out).unwrap()));

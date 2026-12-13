@@ -48,7 +48,7 @@ automáticamente.
   conversión a líneas para calcar.
 
 **Haga la ventana suya**
-- Paneles que se acoplan como en Clip Studio («Window → Dockable panels»), espacios de
+- Paneles que se acoplan como en Clip Studio («Ventana → Paneles acoplables»), espacios de
   trabajo, búsqueda de comandos (Ctrl+Shift+P), una barra de acceso rápido, sus propios
   atajos y botones del lápiz, acciones automáticas (grabe una secuencia de comandos y
   reprodúzcala con un botón).
@@ -70,9 +70,8 @@ para probar sin hardware.
 
 ## Obtener más información
 
-- [**Manual**](docs/manual.es.md) — cómo usar todo lo anterior.
-- [**Roadmap**](ROADMAP.en.md) — qué está hecho y qué viene, y la pestaña
-  [Milestones](https://github.com/grazyping/GrazySAI/milestones).
+- [**Manual de usuario**](docs/manual.es.md)
+- [**Hoja de ruta**](ROADMAP.es.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - ¿Encontró un error o quiere una función? Abra un [issue](https://github.com/grazyping/GrazySAI/issues).
   Más ayudan una breve descripción y, si puede, el archivo que muestra el problema.
 - Las traducciones son archivos de texto simples en `crates/paint-app/lang/` (consulte abajo).

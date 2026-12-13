@@ -1,4 +1,4 @@
-# GrazySAI プラグイン：自作の書き方
+# GrazySAI プラグインの作り方
 
 [English](36-plugins.en.md) | [Русский](36-plugins.md) | [Українська](36-plugins.uk.md) | [Deutsch](36-plugins.de.md) | [Français](36-plugins.fr.md) | [Español](36-plugins.es.md) | [Português](36-plugins.pt.md) | **日本語** | [中文](36-plugins.zh.md) | [한국어](36-plugins.ko.md)
 

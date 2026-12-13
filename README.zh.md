@@ -33,7 +33,7 @@
 - 来自 glTF、VRM、OBJ、FBX、PMX、COLLADA 模型的 3D 图层。提供姿势、相机和用于描摹的线框转换。
 
 **打造属于你的窗口**
-- 可像 Clip Studio 那样停靠的面板（«Window → Dockable panels»）、工作区、命令搜索（Ctrl+Shift+P）、快速访问栏、自定义快捷键和数位笔按键、自动动作（记录命令序列并用按钮播放）。
+- 可像 Clip Studio 那样停靠的面板（«窗口 → 可停靠面板»）、工作区、命令搜索（Ctrl+Shift+P）、快速访问栏、自定义快捷键和数位笔按键、自动动作（记录命令序列并用按钮播放）。
 
 **文件交换**
 - 读取 PaintTool SAI 1 的 `.sai` 文件。读写 `.sai2`（包括旧的 SAI 2 文件）、带图层的 PSD 和 PSB、OpenRaster、PNG、JPEG、WebP、TIFF、BMP、TGA、QOI。
@@ -44,8 +44,8 @@
 
 ## 了解更多
 
-- [**手册**](docs/manual.zh.md) — 以上所有的使用方法。
-- [**路线图**](ROADMAP.en.md) — 已实现和将来的计划，以及 [Milestones](https://github.com/grazyping/GrazySAI/milestones) 标签页。
+- [**用户手册**](docs/manual.zh.md)
+- [**开发路线图**](ROADMAP.zh.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - 发现 bug 或想要某个功能？请打开一个 [issue](https://github.com/grazyping/GrazySAI/issues)。简单的描述，以及能展示问题的文件（如果有的话），会很有帮助。
 - 翻译是 `crates/paint-app/lang/` 内的纯文本文件（见下文）。
 

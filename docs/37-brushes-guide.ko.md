@@ -1,4 +1,4 @@
-# 너만의 GrazySAI 브러시: 만들고 공유하기
+# 나만의 GrazySAI 브러시 만들기 및 공유하기
 
 [English](37-brushes-guide.en.md) | [Русский](37-brushes-guide.md) | [Українська](37-brushes-guide.uk.md) | [Deutsch](37-brushes-guide.de.md) | [Français](37-brushes-guide.fr.md) | [Español](37-brushes-guide.es.md) | [Português](37-brushes-guide.pt.md) | [日本語](37-brushes-guide.ja.md) | [中文](37-brushes-guide.zh.md) | **한국어**
 

@@ -33,7 +33,7 @@
 - glTF、VRM、OBJ、FBX、PMX、COLLADA モデルからの 3D レイヤー。ポーズ、カメラ、トレース用の線変換を備えます。
 
 **ウィンドウを自分好みに**
-- Clip Studio のようにドッキングするパネル（«Window → Dockable panels»）、ワークスペース、コマンド検索（Ctrl+Shift+P）、クイックアクセスバー、独自のショートカットとペンボタン、自動アクション（コマンドシーケンスを記録してボタンで再生）。
+- Clip Studio のようにドッキングするパネル（«ウィンドウ → ドッキングパネル»）、ワークスペース、コマンド検索（Ctrl+Shift+P）、クイックアクセスバー、独自のショートカットとペンボタン、自動アクション（コマンドシーケンスを記録してボタンで再生）。
 
 **ファイルのやり取り**
 - PaintTool SAI 1 の `.sai` ファイルを読み込みます。`.sai2`（古い SAI 2 ファイルを含む）、レイヤー付き PSD と PSB、OpenRaster、PNG、JPEG、WebP、TIFF、BMP、TGA、QOI を読み書きします。
@@ -44,8 +44,8 @@
 
 ## 詳しくは
 
-- [**マニュアル**](docs/manual.ja.md) — 以上のすべて使い方。
-- [**ロードマップ**](ROADMAP.en.md) — 実装済みとこれから、および [Milestones](https://github.com/grazyping/GrazySAI/milestones) タブ。
+- [**ユーザーマニュアル**](docs/manual.ja.md)
+- [**ロードマップ**](ROADMAP.ja.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - バグを見つけた、または機能が欲しい？ [issue](https://github.com/grazyping/GrazySAI/issues) を開いてください。簡単な説明と、可能なら問題を示すファイルがあると助かります。
 - 翻訳は `crates/paint-app/lang/` 内のプレーンテキストファイルです（以下参照）。
 

@@ -1,4 +1,4 @@
-# 过程录制:文件结构(`.gsrec`)
+# 绘画过程录制：文件结构(`.gsrec`)
 
 [English](40-recording.en.md) | [Русский](40-recording.md) | [Українська](40-recording.uk.md) | [Deutsch](40-recording.de.md) | [Français](40-recording.fr.md) | [Español](40-recording.es.md) | [Português](40-recording.pt.md) | [日本語](40-recording.ja.md) | **中文** | [한국어](40-recording.ko.md)
 
