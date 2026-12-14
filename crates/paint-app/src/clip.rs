@@ -13,15 +13,21 @@ pub struct Image {
 }
 
 pub struct Clip {
+    #[cfg(not(target_os = "android"))]
     board: Option<arboard::Clipboard>,
     key: PasteKey,
 }
 
 impl Clip {
     pub fn new() -> Self {
-        Self { board: None, key: PasteKey::new() }
+        Self {
+            #[cfg(not(target_os = "android"))]
+            board: None,
+            key: PasteKey::new(),
+        }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn board(&mut self) -> Option<&mut arboard::Clipboard> {
         if self.board.is_none() {
             self.board = arboard::Clipboard::new().ok();
@@ -30,14 +36,28 @@ impl Clip {
     }
 
     /// Положить картинку в буфер системы; `false` — буфера нет.
+    #[cfg(not(target_os = "android"))]
     pub fn set_image(&mut self, img: &Image) -> bool {
         let data = arboard::ImageData { width: img.width as usize, height: img.height as usize, bytes: std::borrow::Cow::Borrowed(&img.rgba) };
         self.board().is_some_and(|b| b.set_image(data).is_ok())
     }
 
+    /// На Android системного буфера картинок пока нет (нужен JNI `ClipboardManager`).
+    #[cfg(target_os = "android")]
+    pub fn set_image(&mut self, _img: &Image) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn get_image(&mut self) -> Option<Image> {
         let img = self.board()?.get_image().ok()?;
         Some(Image { width: img.width as u32, height: img.height as u32, rgba: img.bytes.into_owned() })
+    }
+
+    /// На Android системного буфера картинок пока нет (нужен JNI `ClipboardManager`).
+    #[cfg(target_os = "android")]
+    pub fn get_image(&mut self) -> Option<Image> {
+        None
     }
 
     /// Ctrl+V нажата в этом кадре. `egui_paste` — пришло ли событие вставки от egui (им

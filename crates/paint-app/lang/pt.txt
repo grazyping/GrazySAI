@@ -1559,3 +1559,9 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Процессор = Processador
 Видеокарта = Placa de vídeo
 Кто сведает слои при показе холста: процессор, видеокарта или авто по замеру. На слабом процессоре видеокарта разгружает ядра и убирает джиттер. Сохранение всегда считает процессор. = Quem compõe as camadas ao exibir a tela: processador, placa de vídeo ou auto por medição. Em um processador fraco, a placa de vídeo alivia os núcleos e remove a tremida. O salvamento é sempre calculado pelo processador.
+
+перо (Android) = caneta (Android)
+касание = toque
+тачпад = touchpad
+
+мышь/тачпад = mouse/touchpad

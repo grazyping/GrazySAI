@@ -4,6 +4,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lib]
+name = "grazysai"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "GrazySAI"
 path = "src/main.rs"
@@ -13,9 +18,7 @@ paint-core = { path = "../paint-core" }
 paint-formats = { path = "../paint-formats" }
 paint-3d = { path = "../paint-3d" }
 glam = "0.34"
-eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence"] }
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
-arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence", "android-game-activity"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 pollster = "0.3"
 paint-brush = { path = "../paint-brush" }
@@ -25,11 +28,20 @@ egui_dock = { version = "0.14.0", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 x11rb = { version = "0.13", features = ["xinput"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-game-activity"] }
+jni = "0.22"
+fontdb = "0.24"
 
 [lints]
 workspace = true
@@ -40,3 +52,26 @@ workspace = true
 version = "22.1"
 default-features = false
 features = ["dx12"]
+
+# Минимальная упаковка для cargo-apk: NativeActivity, arm64, Android 10+.
+[package.metadata.android]
+package = "io.github.grazyping.grazysai"
+apk_name = "GrazySAI"
+build_targets = ["aarch64-linux-android"]
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 29
+# targetSdk 36 требует NDK, в platforms.mk которого есть 36 (r29+). На NDK r27/r28
+# cargo-apk видит только android-35 и сообщает "no platforms".
+target_sdk_version = 36
+
+[package.metadata.android.application]
+label = "GrazySAI"
+has_code = true
+theme = "@android:style/Theme.NoTitleBar.Fullscreen"
+
+[package.metadata.android.application.activity]
+name = "io.github.grazyping.grazysai.SafActivity"
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation|touchscreen|fontScale|locale|layoutDirection|colorMode"
+orientation = "sensorLandscape"

@@ -7,8 +7,12 @@
 //! устроены проверки на скрытом экране).
 
 use crate::i18n::tr;
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Что спрашиваем.
@@ -47,8 +51,9 @@ pub enum Ask {
 
 pub struct Pending {
     pub ask: Ask,
-    rx: Receiver<Option<Vec<PathBuf>>>,
+    rx: Receiver<Reply>,
     started: Instant,
+    suggested: PathBuf,
 }
 
 /// Ответ системного окна.
@@ -61,7 +66,54 @@ pub enum Answer {
     Unavailable,
 }
 
+/// Ответ Android SAF: URI выбранного/созданного документа.
+#[derive(Clone, Debug)]
+pub(crate) struct SafResult {
+    pub uri: String,
+    pub name: String,
+    #[allow(dead_code, reason = "kept for future URI permission checks")]
+    pub flags: i32,
+}
+
+enum Reply {
+    #[cfg_attr(target_os = "android", allow(dead_code, reason = "desktop file dialog reply"))]
+    Files(Vec<PathBuf>),
+    Saf(SafResult),
+    Cancel,
+}
+
+static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
+static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
+static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+fn saf_waiters() -> &'static Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>> {
+    SAF_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn saf_targets() -> &'static Mutex<HashMap<PathBuf, String>> {
+    SAF_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Вызывается Java-классом `SafActivity` после выбора документа.
+pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
+    let tx = saf_waiters().lock().unwrap().remove(&request);
+    if let Some(tx) = tx {
+        let _ = tx.send(Reply::Saf(SafResult { uri, name, flags }));
+    }
+}
+
+pub(crate) fn saf_cancel(request: i32) {
+    let tx = saf_waiters().lock().unwrap().remove(&request);
+    if let Some(tx) = tx {
+        let _ = tx.send(Reply::Cancel);
+    }
+}
+
 pub fn native() -> bool {
+    // На Android системное окно — SAF (см. `ask`).
+    if cfg!(target_os = "android") {
+        return true;
+    }
     std::env::var("PAINT_NATIVE_DIALOGS").map_or(true, |v| v != "off")
 }
 
@@ -132,51 +184,161 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
             )],
         ),
     };
-    let kind = ask.clone();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let mut d = rfd::FileDialog::new().set_title(title);
-        for (label, exts) in &filters {
-            d = d.add_filter(label, exts);
-        }
-        if let Some(dir) = dir {
-            d = d.set_directory(dir);
-        }
-        let picked = match kind {
-            Ask::LibraryAdd => d.pick_files(),
-            Ask::Open | Ask::Reference | Ask::Tip | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) => d.pick_file().map(|p| vec![p]),
-            _ => {
-                if let Some(n) = name {
-                    d = d.set_file_name(n);
-                }
-                d.save_file().map(|p| vec![p])
+    #[cfg(not(target_os = "android"))]
+    {
+        let kind = ask.clone();
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new().set_title(title);
+            for (label, exts) in &filters {
+                d = d.add_filter(label, exts);
             }
+            if let Some(dir) = dir {
+                d = d.set_directory(dir);
+            }
+            let picked = match kind {
+                Ask::LibraryAdd => d.pick_files(),
+                Ask::Open | Ask::Reference | Ask::Tip | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) => d.pick_file().map(|p| vec![p]),
+                _ => {
+                    if let Some(n) = name {
+                        d = d.set_file_name(n);
+                    }
+                    d.save_file().map(|p| vec![p])
+                }
+            };
+            let _ = tx.send(Reply::Files(picked.unwrap_or_default()));
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(target_os = "android")]
+    {
+        let request = SAF_NEXT.fetch_add(1, Ordering::Relaxed);
+        let suggested_name = name.clone().unwrap_or_default();
+        let read = matches!(
+            ask,
+            Ask::Open | Ask::Reference | Ask::Tip | Ask::LibraryAdd | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_)
+        );
+        let started = if read {
+            crate::android::saf_open(request, "", &suggested_name)
+        } else {
+            let ext = suggested.extension().and_then(|e| e.to_str()).unwrap_or("");
+            crate::android::saf_save(request, mime_for(ext), &suggested_name)
         };
-        let _ = tx.send(picked);
-        ctx.request_repaint();
-    });
-    Pending { ask, rx, started: Instant::now() }
+        if started {
+            saf_waiters().lock().unwrap().insert(request, tx);
+        } else {
+            let _ = tx.send(Reply::Cancel);
+        }
+        let _ = (title, filters, dir, ctx);
+    }
+    Pending { ask, rx, started: Instant::now(), suggested: suggested.to_path_buf() }
 }
 
 impl Pending {
     /// Ответ, если он уже есть.
     pub fn poll(&self) -> Option<Answer> {
-        let picked = match self.rx.try_recv() {
-            Ok(picked) => picked,
+        let reply = match self.rx.try_recv() {
+            Ok(reply) => reply,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return Some(Answer::Cancelled),
         };
-        Some(match picked {
-            Some(v) if self.ask == Ask::LibraryAdd => Answer::Many(v),
-            Some(mut v) if !v.is_empty() => Answer::Path(v.swap_remove(0)),
-            Some(_) => Answer::Cancelled,
-            // Быструю отмену нельзя отличить от сбоя portal. Без пути
-            // допустимо предложить другое окно, но не начать запись.
-            None if matches!(self.ask, Ask::Export(_) | Ask::AnimExport(_) | Ask::RecordExport(_) |
-                Ask::SaveBrush(_) | Ask::SaveBrushSet | Ask::SavePlugin) => Answer::Cancelled,
-            None if cfg!(xdg) && self.started.elapsed() < Duration::from_millis(250) => Answer::Unavailable,
-            None => Answer::Cancelled,
+        Some(match reply {
+            Reply::Files(v) if self.ask == Ask::LibraryAdd && !v.is_empty() => Answer::Many(v),
+            Reply::Files(mut v) if !v.is_empty() => Answer::Path(v.swap_remove(0)),
+            Reply::Files(_) if cfg!(xdg) && self.started.elapsed() < Duration::from_millis(250) => Answer::Unavailable,
+            Reply::Files(_) => Answer::Cancelled,
+            Reply::Saf(s) => saf_answer(&self.ask, &self.suggested, s),
+            Reply::Cancel => Answer::Cancelled,
         })
+    }
+}
+
+fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
+    let read = matches!(
+        ask,
+        Ask::Open | Ask::Reference | Ask::Tip | Ask::LibraryAdd | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_)
+    );
+    let mut name = result.name.clone();
+    if name.is_empty() {
+        name = suggested
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".into());
+    }
+    let Some(mut path) = saf_temp_path(&name) else { return Answer::Cancelled };
+    if let Some(ext) = ask_ext(ask, suggested) {
+        path = with_ext(path, ext);
+    }
+    #[cfg(target_os = "android")]
+    {
+        if read {
+            if let Err(e) = crate::android::saf_copy_to_path(&result.uri, &path) {
+                eprintln!("SAF open: {e}");
+                return Answer::Cancelled;
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, []);
+        }
+        saf_targets().lock().unwrap().insert(path.clone(), result.uri.clone());
+        return Answer::Path(path);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (read, result);
+        Answer::Cancelled
+    }
+}
+
+fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
+    match ask {
+        Ask::SaveAs => {
+            let e = suggested.extension().and_then(|e| e.to_str()).unwrap_or("sai2").to_ascii_lowercase();
+            Some(match e.as_str() {
+                "ora" => "ora",
+                "psd" => "psd",
+                "psb" => "psb",
+                _ => "sai2",
+            })
+        }
+        Ask::Export(ext) => Some(*ext),
+        Ask::AnimExport(3) => Some("mp4"),
+        Ask::AnimExport(0) => Some("gif"),
+        Ask::AnimExport(_) => Some("png"),
+        Ask::RecordExport(true) => Some("zip"),
+        Ask::RecordExport(false) => Some("png"),
+        Ask::SaveBrush(_) => Some("gsbrush"),
+        Ask::SaveBrushSet => Some("gsbrushes"),
+        Ask::SavePlugin => Some("gsplugin"),
+        _ => None,
+    }
+}
+
+fn saf_temp_path(name: &str) -> Option<PathBuf> {
+    let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
+    let safe: String = base
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
+        .collect();
+    let dir = std::env::temp_dir().join("GrazySAI-saf");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(if safe.is_empty() { "document" } else { &safe }))
+}
+
+/// После записи во временный путь скопировать его в URI, выбранный через SAF.
+pub fn saf_flush(path: &Path) -> Result<(), String> {
+    let uri = saf_targets().lock().unwrap().get(path).cloned();
+    let Some(uri) = uri else { return Ok(()) };
+    #[cfg(target_os = "android")]
+    {
+        crate::android::saf_copy_from_path(&uri, path)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (uri, path);
+        Ok(())
     }
 }
 
@@ -195,16 +357,59 @@ pub fn with_ext(path: PathBuf, ext: &str) -> PathBuf {
     }
 }
 
+fn mime_for(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "gif" => "image/gif",
+        "ora" => "image/openraster",
+        // Нестандартные расширения: Provider ищет их в MimeTypeMap и для
+        // application/octet-stream подставляет .bin. Для неизвестного
+        // application/x-* расширение из EXTRA_TITLE сохраняется.
+        "sai2" => "application/x-sai2",
+        "sai" => "application/x-sai",
+        "clip" => "application/x-clip",
+        "psd" => "application/x-psd",
+        "psb" => "application/x-psb",
+        "gsbrush" => "application/x-gsbrush",
+        "gsbrushes" => "application/x-gsbrushes",
+        "gsplugin" => "application/x-gsplugin",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 pub fn test_reply(ask: Ask, path: Option<PathBuf>) -> Pending {
     let (tx, rx) = channel();
-    tx.send(path.map(|p| vec![p])).unwrap();
-    Pending { ask, rx, started: Instant::now() }
+    tx.send(Reply::Files(path.map(|p| vec![p]).unwrap_or_default())).unwrap();
+    Pending { ask, rx, started: Instant::now(), suggested: PathBuf::new() }
 }
 
 #[test]
 fn empty_export_response_never_falls_back_to_writing() {
     for ask in [Ask::Export("png"), Ask::AnimExport(0), Ask::RecordExport(false), Ask::SaveBrush(0)] {
         assert!(matches!(test_reply(ask, None).poll(), Some(Answer::Cancelled)));
+    }
+}
+
+#[test]
+fn custom_save_formats_use_unregistered_mime_types() {
+    for (ext, mime) in [
+        ("sai2", "application/x-sai2"),
+        ("sai", "application/x-sai"),
+        ("clip", "application/x-clip"),
+        ("psd", "application/x-psd"),
+        ("psb", "application/x-psb"),
+        ("gsbrush", "application/x-gsbrush"),
+        ("gsbrushes", "application/x-gsbrushes"),
+        ("gsplugin", "application/x-gsplugin"),
+    ] {
+        assert_eq!(mime_for(ext), mime);
+        assert_ne!(mime_for(ext), "application/octet-stream");
     }
 }

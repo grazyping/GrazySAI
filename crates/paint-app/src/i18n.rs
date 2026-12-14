@@ -107,7 +107,12 @@ fn system_locale() -> Option<String> {
     (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+fn system_locale() -> Option<String> {
+    crate::android::system_locale()
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn system_locale() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()
@@ -170,6 +175,39 @@ const CJK_SCALE: f32 = 0.94;
 
 /// Файл шрифта и номер начертания в коллекции `.ttc`. Берём светлые начертания: шрифт
 /// интерфейса (Ubuntu Light) тонкий, обычные иероглифы рядом с ним выглядят жирно.
+#[cfg(target_os = "android")]
+fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
+    use fontdb::{Database, Family, Query};
+
+    static DB: OnceLock<Database> = OnceLock::new();
+    let db = DB.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_fonts_dir("/system/fonts");
+        db
+    });
+    let families: &[&str] = match lang {
+        "zh" => &["Noto Sans CJK SC", "Noto Sans CJK TC", "SysSans-Hans", "SysFont-Hans"],
+        "ko" => &["Noto Sans CJK KR", "Noto Sans CJK JP", "SysSans-En"],
+        _ => &["Noto Sans CJK JP", "Noto Sans CJK SC", "SysSans-En"],
+    };
+    for name in families {
+        let query = Query { families: &[Family::Name(name)], ..Default::default() };
+        if let Some(id) = db.query(&query) {
+            if let Some(data) = db.with_face_data(id, |data, index| (data.to_vec(), index)) {
+                return Some(data);
+            }
+        }
+    }
+    // На случай, если fontdb не разобрал коллекцию: файл на OnePlus/Android есть всегда.
+    let index = match lang {
+        "ko" => 1,
+        "zh" => 2,
+        _ => 0,
+    };
+    std::fs::read("/system/fonts/NotoSansCJK-Regular.ttc").ok().map(|data| (data, index))
+}
+
+#[cfg(not(target_os = "android"))]
 fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
     // В NotoSansCJK.ttc начертания идут JP, KR, SC, TC, HK — порядок важен для вида иероглифов.
     let noto = match lang {

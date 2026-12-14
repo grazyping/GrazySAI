@@ -286,7 +286,7 @@ fn gdi_family(face: &ttf_parser::Face) -> Option<String> {
 }
 
 /// Файлы шрифтов системы и номера в коллекциях.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn font_files() -> Vec<(std::path::PathBuf, u32)> {
     let Ok(o) = std::process::Command::new("fc-list").args(["-f", "%{file}|%{index}\n"]).output() else { return Vec::new() };
     String::from_utf8_lossy(&o.stdout)
@@ -294,6 +294,21 @@ fn font_files() -> Vec<(std::path::PathBuf, u32)> {
         .filter_map(|l| {
             let (f, i) = l.rsplit_once('|')?;
             Some((std::path::PathBuf::from(f), i.trim().parse().unwrap_or(0)))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+fn font_files() -> Vec<(std::path::PathBuf, u32)> {
+    use fontdb::Source;
+
+    let mut db = fontdb::Database::new();
+    db.load_fonts_dir("/system/fonts");
+    db.faces()
+        .filter_map(|face| match &face.source {
+            Source::File(path) => Some((path.clone(), face.index)),
+            Source::SharedFile(path, _) => Some((path.clone(), face.index)),
+            Source::Binary(_) => None,
         })
         .collect()
 }
@@ -329,7 +344,7 @@ fn find_font_file(name: &str) -> Option<(std::path::PathBuf, u32)> {
     fc_match(name)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn fc_match(name: &str) -> Option<(std::path::PathBuf, u32)> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", name]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -339,6 +354,12 @@ fn fc_match(name: &str) -> Option<(std::path::PathBuf, u32)> {
     (!file.is_empty()).then(|| (file.into(), index))
 }
 
+#[cfg(target_os = "android")]
+fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
+    // fontconfig на Android нет; точные имена уже ищутся по font_index.
+    None
+}
+
 #[cfg(windows)]
 fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
     None
@@ -346,10 +367,20 @@ fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
 
 /// Запасной шрифт для символов, которых нет в выбранном (как делает система у SAI).
 fn fallback() -> Option<Arc<FontVec>> {
-    if cfg!(windows) {
-        font("Segoe UI").or_else(|| font("Arial"))
-    } else {
-        font("sans-serif")
+    #[cfg(target_os = "android")]
+    {
+        ["Noto Sans CJK SC", "Noto Sans CJK JP", "SysSans-En", "Droid Sans"]
+            .iter()
+            .find_map(|name| font(name))
+            .or_else(|| font_index().first().and_then(|(name, _, _)| font(name)))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if cfg!(windows) {
+            font("Segoe UI").or_else(|| font("Arial"))
+        } else {
+            font("sans-serif")
+        }
     }
 }
 

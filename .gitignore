@@ -1,4 +1,5 @@
 /target
+*.android-backup
 /dist
 /.flatpak-builder
 /flatpak-build

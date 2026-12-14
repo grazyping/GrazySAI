@@ -74,7 +74,15 @@ pub fn spawn(feed: PenFeed, ctx: eframe::egui::Context, hwnd: isize, wintab: boo
     }
 }
 
-#[cfg(not(any(xdg, windows)))]
+#[cfg(target_os = "android")]
+pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
+    if let Ok(mut s) = feed.lock() {
+        // На Android нажим приходит из MotionEvent.force, отдельного источника пера нет.
+        s.info = String::from("Android");
+    }
+}
+
+#[cfg(all(not(any(xdg, windows)), not(target_os = "android")))]
 pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
     if let Ok(mut s) = feed.lock() {
         s.info = String::from(tr("перо: источник не подключён"));
