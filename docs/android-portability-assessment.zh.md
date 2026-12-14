@@ -1,8 +1,10 @@
 # GrazySAI Android 平台可移植性评估报告
 
+[English](android-portability-assessment.en.md) | **中文** | [Русский](android-portability-assessment.ru.md)
+
 | 项目 | 内容 |
 |---|---|
-| 评估对象 | `D:\Programming\GrazySAI`，GrazySAI 1.4.11（Cargo workspace） |
+| 评估对象 | GrazySAI 1.4.11（Cargo workspace，仓库根目录） |
 | 报告日期 | 2026-12-14 |
 | 代码规模 | 65,361 行 Rust，11 个 crate；编辑器 `paint-app` 约 26,904 行 |
 | 评估方式 | 静态代码审查、Cargo 依赖/特性核对、上游平台 API 源码核对 |
@@ -102,28 +104,28 @@
 
 | 位置 | 平台耦合 | 对 Android 的影响 |
 |---|---|---|
-| [`pen.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/pen.rs) | Windows WinTab / X11 XInput 2 | Android 没有这两条路径；走通用 `spawn` 空实现，靠触摸 `force` |
-| [`virtual-tablet`](/D:/Programming/GrazySAI/crates/virtual-tablet/src/main.rs) | Linux `uinput` | 不构建、不使用 |
-| [`pen-test`](/D:/Programming/GrazySAI/crates/pen-test/src/main.rs) | Win32/X11 窗口 | 不构建、不使用 |
-| [`files.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/files.rs) | `rfd` 系统文件对话框 | **Android 无法编译**；见 P0-1 |
-| [`clip.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/clip.rs) | `arboard` 系统剪贴板 | **Android 无法编译**；见 P0-2 |
-| [`settings.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/settings.rs) | `%APPDATA%`/`XDG_CONFIG_HOME`/`HOME` | Android 没有这些路径；设置/恢复/插件/缩略图全部退化 |
-| [`file_viewer.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/file_viewer.rs) | `/`、`HOME`、freedesktop Trash | 根目录不可浏览；无 SAF；删除逻辑退化为直接删除 |
-| [`update.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs) | `curl`、`tar`、`xdg-open`、替换自身 exe | Android 上不可用；自更新必须关闭 |
-| [`i18n.rs`](/D:/Programming/GrazySAI/crates/paint-app/src/i18n.rs) | Windows 字体目录、Linux `fc-match`、系统 locale 环境变量 | 中文/日文/韩文 UI 可能显示方块；语言自动选择失效 |
-| [`sai2_text.rs`](/D:/Programming/GrazySAI/crates/paint-formats/src/sai2_text.rs) | `fc-list`/`fc-match` | 文本图层找不到字体；已有 `.sai2` 文本可能不显示 |
-| [`paint-app/build.rs`](/D:/Programming/GrazySAI/crates/paint-app/build.rs) | 仅 Linux/FreeBSD 设置 `cfg(xdg)` | Android 不设置 `xdg`，代码里已有 `not(any(windows, xdg))` 回退，基本安全 |
+| [`pen.rs`](../crates/paint-app/src/pen.rs) | Windows WinTab / X11 XInput 2 | Android 没有这两条路径；走通用 `spawn` 空实现，靠触摸 `force` |
+| [`virtual-tablet`](../crates/virtual-tablet/src/main.rs) | Linux `uinput` | 不构建、不使用 |
+| [`pen-test`](../crates/pen-test/src/main.rs) | Win32/X11 窗口 | 不构建、不使用 |
+| [`files.rs`](../crates/paint-app/src/files.rs) | `rfd` 系统文件对话框 | **Android 无法编译**；见 P0-1 |
+| [`clip.rs`](../crates/paint-app/src/clip.rs) | `arboard` 系统剪贴板 | **Android 无法编译**；见 P0-2 |
+| [`settings.rs`](../crates/paint-app/src/settings.rs) | `%APPDATA%`/`XDG_CONFIG_HOME`/`HOME` | Android 没有这些路径；设置/恢复/插件/缩略图全部退化 |
+| [`file_viewer.rs`](../crates/paint-app/src/file_viewer.rs) | `/`、`HOME`、freedesktop Trash | 根目录不可浏览；无 SAF；删除逻辑退化为直接删除 |
+| [`update.rs`](../crates/paint-app/src/update.rs) | `curl`、`tar`、`xdg-open`、替换自身 exe | Android 上不可用；自更新必须关闭 |
+| [`i18n.rs`](../crates/paint-app/src/i18n.rs) | Windows 字体目录、Linux `fc-match`、系统 locale 环境变量 | 中文/日文/韩文 UI 可能显示方块；语言自动选择失效 |
+| [`sai2_text.rs`](../crates/paint-formats/src/sai2_text.rs) | `fc-list`/`fc-match` | 文本图层找不到字体；已有 `.sai2` 文本可能不显示 |
+| [`paint-app/build.rs`](../crates/paint-app/build.rs) | 仅 Linux/FreeBSD 设置 `cfg(xdg)` | Android 不设置 `xdg`，代码里已有 `not(any(windows, xdg))` 回退，基本安全 |
 | `.cargo/config.toml` | 只配置 Windows gnullvm | Android 不适用，不影响，但也没有 Android 配置 |
 
 ### 2.3 已经存在的可移植性设计（加分项）
 
 这个项目并非完全没有考虑非桌面平台，以下设计降低了移植成本：
 
-- `pen::spawn` 在 `not(any(xdg, windows))` 时有空实现，说明输入层有抽象点（[`pen.rs:78`](/D:/Programming/GrazySAI/crates/paint-app/src/pen.rs#L78)）。
-- `Clip::paste_pressed` 在无法直接查询键盘时有 egui 回退（[`clip.rs:117`](/D:/Programming/GrazySAI/crates/paint-app/src/clip.rs#L117)）。
+- `pen::spawn` 在 `not(any(xdg, windows))` 时有空实现，说明输入层有抽象点（[`pen.rs:78`](../crates/paint-app/src/pen.rs#L78)）。
+- `Clip::paste_pressed` 在无法直接查询键盘时有 egui 回退（[`clip.rs:117`](../crates/paint-app/src/clip.rs#L117)）。
 - `file_viewer` 是完整的自绘文件浏览器，不依赖系统对话框，可作为 Android 文件 UI 的基础。
-- `show_viewport_immediate` 的调用点处理了 `ViewportClass::Embedded`，系统不支持第二窗口时会退化为内嵌窗口（[`main.rs:4603`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L4603)、[`main.rs:9122`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L9122)）。
-- `disk_use`/`memory_use` 在非 Windows/非 xdg 时返回空值，不会崩（[`main.rs:13756`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L13756)）。
+- `show_viewport_immediate` 的调用点处理了 `ViewportClass::Embedded`，系统不支持第二窗口时会退化为内嵌窗口（[`main.rs:4603`](../crates/paint-app/src/main.rs#L4603)、[`main.rs:9122`](../crates/paint-app/src/main.rs#L9122)）。
+- `disk_use`/`memory_use` 在非 Windows/非 xdg 时返回空值，不会崩（[`main.rs:13756`](../crates/paint-app/src/main.rs#L13756)）。
 - 图标、翻译、Phosphor 字体全部 `include_bytes!`/`include_str!` 进二进制，不需要运行时资源目录。
 - 核心/格式/3D/插件 crate 没有平台条件编译（除 Windows 代码页/字体枚举）。
 
@@ -195,7 +197,7 @@ let options = eframe::NativeOptions {
 本机已安装：
 
 - Rust target：`aarch64-linux-android`、`armv7-linux-androideabi`、`i686-linux-android`、`x86_64-linux-android`。
-- Android SDK：`D:\Programming\android-sdk`，platform 36、build-tools 35/36。
+- Android SDK：`$ANDROID_HOME`（本机 Android SDK 安装目录），platform 36、build-tools 35/36。
 - NDK：27.0.12077973、28.2.13676358。
 - JDK 19、Gradle 8.13（工作区另有）。
 
@@ -213,13 +215,13 @@ let options = eframe::NativeOptions {
 
 - 依赖只有 `image-webp`、`jpeg-encoder`、`png`、`tiff`、`zune-core`、`zune-jpeg`，都是纯 Rust/跨平台。
 - 没有 `std::process`、窗口、文件对话框或剪贴板调用；只有 `temp_dir`/`current_exe` 这类路径 API（见下面的风险）。
-- 线程池用 `std::thread::scope` + `available_parallelism()`，Android 可用；但会按设备核心数并行（[`paint-core/src/lib.rs:47`](/D:/Programming/GrazySAI/crates/paint-core/src/lib.rs#L47)）。
+- 线程池用 `std::thread::scope` + `available_parallelism()`，Android 可用；但会按设备核心数并行（[`paint-core/src/lib.rs:47`](../crates/paint-core/src/lib.rs#L47)）。
 - 撤销历史内存预算默认 1 GiB，可通过设置降低；见 9.3。
-- 唯一的性能注意点：合成内核只在 `x86_64` 上有 AVX2 专用实现，其他架构走标量循环（[`simd.rs:76-87`](/D:/Programming/GrazySAI/crates/paint-core/src/simd.rs#L76-L87)）。ARM 上不是“不能跑”，而是没有手写 NEON，依赖编译器自动向量化，CPU 合成可能比桌面慢。
+- 唯一的性能注意点：合成内核只在 `x86_64` 上有 AVX2 专用实现，其他架构走标量循环（[`simd.rs:76-87`](../crates/paint-core/src/simd.rs#L76-L87)）。ARM 上不是“不能跑”，而是没有手写 NEON，依赖编译器自动向量化，CPU 合成可能比桌面慢。
 
 **Android 风险：**
 
-- `/tmp` 通常不存在或不可写，而 `history_disk` 用 `std::env::temp_dir()` 做撤销溢出（[`history_disk.rs:48`](/D:/Programming/GrazySAI/crates/paint-core/src/history_disk.rs#L48)）。需要把 `TMPDIR` 指向应用 cache，或改 `history_disk` 接受注入路径。
+- `/tmp` 通常不存在或不可写，而 `history_disk` 用 `std::env::temp_dir()` 做撤销溢出（[`history_disk.rs:48`](../crates/paint-core/src/history_disk.rs#L48)）。需要把 `TMPDIR` 指向应用 cache，或改 `history_disk` 接受注入路径。
 - 1 GiB 默认历史 + 大画布在手机上容易被系统 OOM killer 终止；平板建议 128–256 MiB。
 - 大画布滤镜/重采样会一次性分配整张图（`MAX_FLAT` 2 GiB 路径），低内存设备上应限制。
 
@@ -228,13 +230,13 @@ let options = eframe::NativeOptions {
 **结论：格式读写本身可移植；字体枚举和 MP4 导出是平台缺口。**
 
 - `.sai2`、PSD/PSB、OpenRaster、Clip、PNG/JPEG/WebP/TIFF/BMP/TGA/QOI 都是纯 Rust 实现；`rusqlite`（CSP 笔刷）和 `resvg`（SVG）可用 NDK 编译。
-- `sai1.rs` 的 ANSI 层名解码在 Windows 用 `MultiByteToWideChar`，Android 走 `from_utf8_lossy`（[`sai1.rs:249-270`](/D:/Programming/GrazySAI/crates/paint-formats/src/sai1.rs#L249-L270)）；对日文旧文件可能不如 Windows 准确，但不阻断。
-- **字体**：`font_files()` 在非 Windows 上执行 `fc-list`，`find_font_file` 用 `fc-match`（[`sai2_text.rs:289-345`](/D:/Programming/GrazySAI/crates/paint-formats/src/sai2_text.rs#L289-L345)）。Android 没有 fontconfig 工具，因此：
+- `sai1.rs` 的 ANSI 层名解码在 Windows 用 `MultiByteToWideChar`，Android 走 `from_utf8_lossy`（[`sai1.rs:249-270`](../crates/paint-formats/src/sai1.rs#L249-L270)）；对日文旧文件可能不如 Windows 准确，但不阻断。
+- **字体**：`font_files()` 在非 Windows 上执行 `fc-list`，`find_font_file` 用 `fc-match`（[`sai2_text.rs:289-345`](../crates/paint-formats/src/sai2_text.rs#L289-L345)）。Android 没有 fontconfig 工具，因此：
   - 文本图层的字体列表为空；
   - 已有 `.sai2` 文本图层按名字找不到字体，`fallback()` 也找不到 `sans-serif`；
   - 结果可能是空白或方块，中文文本尤其明显。
   - **修复建议**：用 `fontdb` 扫描 `/system/fonts`、`/product/fonts`、`/system_ext/fonts` 和应用私有字体目录，按 family/postscript 名匹配；这比 `fc-list` 更可移植，也能同时解决 UI 字体。
-- **MP4 导出**：`anim_export.rs` 启动外部 `ffmpeg`（[`anim_export.rs:104-119`](/D:/Programming/GrazySAI/crates/paint-formats/src/anim_export.rs#L104-L119)）。Android 没有 `ffmpeg` 可执行文件；GIF/APNG/PNG 帧可用，MP4 应禁用或改用 `MediaCodec`/`MediaMuxer` JNI。
+- **MP4 导出**：`anim_export.rs` 启动外部 `ffmpeg`（[`anim_export.rs:104-119`](../crates/paint-formats/src/anim_export.rs#L104-L119)）。Android 没有 `ffmpeg` 可执行文件；GIF/APNG/PNG 帧可用，MP4 应禁用或改用 `MediaCodec`/`MediaMuxer` JNI。
 
 ### 4.3 `paint-3d`：可移植
 
@@ -246,7 +248,7 @@ let options = eframe::NativeOptions {
 
 - 插件是 `.gsplugin`（zip + `plugin.txt` + `main.lua`/`.wasm`），Luau 沙箱禁用文件/网络/系统 API；WASM 用 `wasmi` 解释执行。设计上适合 Android。
 - `mlua` 的 `vendored`/Luau 是 C++；NDK 下需要 `clang++`、正确的 `CXX`/`libc++` 链接。`luau0-src` 构建通常可用，但这是整个依赖树里最值得在 CI 里优先验证的编译点。
-- 插件目录来自 `settings::dir()`（[`plugins.rs:17-19`](/D:/Programming/GrazySAI/crates/paint-app/src/plugins.rs#L17-L19)）；设置目录修好后即可用。
+- 插件目录来自 `settings::dir()`（[`plugins.rs:17-19`](../crates/paint-app/src/plugins.rs#L17-L19)）；设置目录修好后即可用。
 
 ### 4.5 `paint-app`：主要工作量所在
 
@@ -255,12 +257,12 @@ let options = eframe::NativeOptions {
 关键事实：
 
 - 26,904 行，`main.rs` 约 15,522 行、820 KB，是单文件巨型模块；改动风险高，但模块边界还算清楚。
-- 启动入口是 `fn main()`（[`main.rs:14679`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14679)），没有 `android_main`。
-- 启动时先尝试 wgpu，失败后 `Command::new(current_exe)` 重新拉起自己（[`main.rs:14742-14762`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14742-L14762)）。Android 上 `current_exe` 不是可重新执行的 APK 入口，这段逻辑必须禁用。
-- 默认窗口 1360×900（[`main.rs:14774`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14774)）；Android 会忽略尺寸，但布局仍按桌面比例算。
+- 启动入口是 `fn main()`（[`main.rs:14679`](../crates/paint-app/src/main.rs#L14679)），没有 `android_main`。
+- 启动时先尝试 wgpu，失败后 `Command::new(current_exe)` 重新拉起自己（[`main.rs:14742-14762`](../crates/paint-app/src/main.rs#L14742-L14762)）。Android 上 `current_exe` 不是可重新执行的 APK 入口，这段逻辑必须禁用。
+- 默认窗口 1360×900（[`main.rs:14774`](../crates/paint-app/src/main.rs#L14774)）；Android 会忽略尺寸，但布局仍按桌面比例算。
 - 菜单栏、固定宽度侧栏、底部标签、状态栏都是桌面布局；见第 10 节。
-- 多窗口：`show_viewport_immediate` 有 Embedded 回退，因此笔刷库/分离面板在 Android 上会退化为内嵌 egui 窗口，不是阻断，但 900×560 的库窗口在小屏上仍然过大（[`main.rs:4602`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L4602)）。
-- 拖放文件：`raw.dropped_files` 只从 winit 的文件拖放事件来（[`main.rs:13983`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L13983)）；Android 没有这个事件，需要 Intent/SAF。
+- 多窗口：`show_viewport_immediate` 有 Embedded 回退，因此笔刷库/分离面板在 Android 上会退化为内嵌 egui 窗口，不是阻断，但 900×560 的库窗口在小屏上仍然过大（[`main.rs:4602`](../crates/paint-app/src/main.rs#L4602)）。
+- 拖放文件：`raw.dropped_files` 只从 winit 的文件拖放事件来（[`main.rs:13983`](../crates/paint-app/src/main.rs#L13983)）；Android 没有这个事件，需要 Intent/SAF。
 - 更新、外链、自更新、MP4 都假设桌面命令存在；见 6.7。
 
 ### 4.6 桌面工具
@@ -277,14 +279,14 @@ let options = eframe::NativeOptions {
 
 **证据：**
 
-- `Cargo.toml` 无条件依赖 `rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }`（[`Cargo.toml:17`](/D:/Programming/GrazySAI/crates/paint-app/Cargo.toml#L17)）。
-- `files.rs` 在后台线程里调用 `rfd::FileDialog`（[`files.rs:138`](/D:/Programming/GrazySAI/crates/paint-app/src/files.rs#L138)）。
+- `Cargo.toml` 无条件依赖 `rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }`（[`Cargo.toml:17`](../crates/paint-app/Cargo.toml#L17)）。
+- `files.rs` 在后台线程里调用 `rfd::FileDialog`（[`files.rs:138`](../crates/paint-app/src/files.rs#L138)）。
 - rfd 0.17.2 官方支持平台只有 Windows、macOS、Linux & BSDs、WASM32；Android 没有 backend。
 
 **修复：**
 
 1. 把 `rfd` 移到 `[target.'cfg(not(target_os = "android"))'.dependencies]`。
-2. 在 `files::native()` 中对 Android 返回 `false`（[`files.rs:64`](/D:/Programming/GrazySAI/crates/paint-app/src/files.rs#L64)），让上层直接走内嵌路径输入/文件浏览器。
+2. 在 `files::native()` 中对 Android 返回 `false`（[`files.rs:64`](../crates/paint-app/src/files.rs#L64)），让上层直接走内嵌路径输入/文件浏览器。
 3. 后续用 SAF（`ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`）替代；见 6.1。
 
 ### P0-2 `arboard` 导致编译失败
@@ -293,8 +295,8 @@ let options = eframe::NativeOptions {
 
 **证据：**
 
-- `Cargo.toml` 无条件依赖 `arboard`（[`Cargo.toml:18`](/D:/Programming/GrazySAI/crates/paint-app/Cargo.toml#L18)）。
-- `clip.rs` 的 `Clip` 结构体直接保存 `arboard::Clipboard`（[`clip.rs:16`](/D:/Programming/GrazySAI/crates/paint-app/src/clip.rs#L16)）。
+- `Cargo.toml` 无条件依赖 `arboard`（[`Cargo.toml:18`](../crates/paint-app/Cargo.toml#L18)）。
+- `clip.rs` 的 `Clip` 结构体直接保存 `arboard::Clipboard`（[`clip.rs:16`](../crates/paint-app/src/clip.rs#L16)）。
 - arboard 3.6.1 的 `platform/mod.rs` 没有 Android 分支，`lib.rs` 无条件使用 `platform::Clipboard`。
 
 **修复：**
@@ -353,10 +355,10 @@ let options = eframe::NativeOptions {
 
 **证据：**
 
-- `settings::dir()` 依次看 `PAINT_SETTINGS`、`PAINT_VIRTUAL_PEN`、`APPDATA`、`XDG_CONFIG_HOME`、`HOME/.config`（[`settings.rs:39-62`](/D:/Programming/GrazySAI/crates/paint-app/src/settings.rs#L39-L62)）。
+- `settings::dir()` 依次看 `PAINT_SETTINGS`、`PAINT_VIRTUAL_PEN`、`APPDATA`、`XDG_CONFIG_HOME`、`HOME/.config`（[`settings.rs:39-62`](../crates/paint-app/src/settings.rs#L39-L62)）。
 - Android 应用通常没有 `APPDATA`/`XDG_CONFIG_HOME`；`HOME` 可能未设置或为 `/`，导致 `/.config/GrazySAI` 不可写。`dir()` 仍可能返回 `Some`，后续写入静默失败。
-- `history_disk` 使用 `std::env::temp_dir()/GrazySAI-history`（[`history_disk.rs:48`](/D:/Programming/GrazySAI/crates/paint-core/src/history_disk.rs#L48)），Android 的 `/tmp` 通常不存在或不可写。
-- `file_viewer::home()` 用 `HOME`（[`file_viewer.rs:841-843`](/D:/Programming/GrazySAI/crates/paint-app/src/file_viewer.rs#L841-L843)）。
+- `history_disk` 使用 `std::env::temp_dir()/GrazySAI-history`（[`history_disk.rs:48`](../crates/paint-core/src/history_disk.rs#L48)），Android 的 `/tmp` 通常不存在或不可写。
+- `file_viewer::home()` 用 `HOME`（[`file_viewer.rs:841-843`](../crates/paint-app/src/file_viewer.rs#L841-L843)）。
 - 恢复/录制/缩略图/插件/笔刷库都挂在 `settings::dir()` 下。
 
 **修复：**
@@ -383,8 +385,8 @@ std::env::set_var("TMPDIR", &cache);
 
 **证据：**
 
-- 非 Windows 默认选择 wgpu（[`main.rs:14722`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14722)）。
-- wgpu 失败时保存 `renderer=glow`，然后 `Command::new(current_exe).spawn()` 重新启动（[`main.rs:14742-14762`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14742-L14762)）。Android 上 `current_exe` 不是可执行入口；而且 winit 事件循环通常不能在同一进程里重建两次。
+- 非 Windows 默认选择 wgpu（[`main.rs:14722`](../crates/paint-app/src/main.rs#L14722)）。
+- wgpu 失败时保存 `renderer=glow`，然后 `Command::new(current_exe).spawn()` 重新启动（[`main.rs:14742-14762`](../crates/paint-app/src/main.rs#L14742-L14762)）。Android 上 `current_exe` 不是可执行入口；而且 winit 事件循环通常不能在同一进程里重建两次。
 - wgpu 22 在 Android 上同时编译 Vulkan 和 GLES；egui-wgpu 0.29 默认后端集合是 `PRIMARY | GL`，所以没有 Vulkan 时还有 GLES 可用。但 GLES 是否可用取决于 EGL/驱动，且当前回退链路是“重启进程”，仍需改。
 
 **修复：**
@@ -416,7 +418,7 @@ std::env::set_var("TMPDIR", &cache);
 - 桌面用 `rfd`；Android 上即使把 `rfd` 摘掉，`files.rs` 的 `Pending` 也没有 Android 实现。
 - 内嵌 `file_viewer` 可以浏览路径，但依赖 `HOME`/`/`，而且只能访问应用有权限的路径。
 - 保存走 `paint_core::io::write_atomic`，是普通 `std::fs` 路径写；不支持 `content://` URI。
-- 打开 `.sai2` 的入口是 `std::env::args()`（[`main.rs:14709`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14709)）；Android 从文件管理器“打开方式”启动时，路径在 Intent 里，不在 argv。
+- 打开 `.sai2` 的入口是 `std::env::args()`（[`main.rs:14709`](../crates/paint-app/src/main.rs#L14709)）；Android 从文件管理器“打开方式”启动时，路径在 Intent 里，不在 argv。
 - 没有 `ACTION_VIEW`/`ACTION_SEND` 的 intent filter，也没有 `onNewIntent`。
 
 **Android 的三种可选路径：**
@@ -451,10 +453,10 @@ Android MotionEvent
 
 **已经可用的：**
 
-- **压力**：winit 把 `MotionEvent.getPressure()` 作为 `Force::Normalized` 传出，egui-winit 转成 `Event::Touch.force`，应用在 `pressure()` 中把它当作笔压（[`main.rs:6078-6081`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L6078-L6081)、[`main.rs:11341-11353`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L11341-L11353)）。S Pen/主动笔通常能给出 0..1 的压感，**这是 Android 上唯一“开箱可用”的笔能力**。
+- **压力**：winit 把 `MotionEvent.getPressure()` 作为 `Force::Normalized` 传出，egui-winit 转成 `Event::Touch.force`，应用在 `pressure()` 中把它当作笔压（[`main.rs:6078-6081`](../crates/paint-app/src/main.rs#L6078-L6081)、[`main.rs:11341-11353`](../crates/paint-app/src/main.rs#L11341-L11353)）。S Pen/主动笔通常能给出 0..1 的压感，**这是 Android 上唯一“开箱可用”的笔能力**。
 - **单指绘画**：egui-winit 会把第一根手指模拟成鼠标左键，画布能开始/结束笔画。
 - **长按**：egui 的 `InputOptions` 支持“按住不动 0.8 秒 = 次级点击”，因此上下文菜单理论上可用；但画布在触摸按下时已经开始了笔画，长按可能同时画一个点。
-- **双指缩放**：egui 0.29 的 `InputState::zoom_delta()` 支持多点触控；应用在画布中调用了 `i.zoom_delta()`（[`main.rs:11308`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L11308)），所以理论上可以捏合缩放。但应用没有“第二根手指按下就取消当前笔画”的状态机，需设备验证并修正。
+- **双指缩放**：egui 0.29 的 `InputState::zoom_delta()` 支持多点触控；应用在画布中调用了 `i.zoom_delta()`（[`main.rs:11308`](../crates/paint-app/src/main.rs#L11308)），所以理论上可以捏合缩放。但应用没有“第二根手指按下就取消当前笔画”的状态机，需设备验证并修正。
 
 **缺失的：**
 
@@ -510,9 +512,9 @@ Android MotionEvent
 
 **现状：**
 
-- `i18n::install_fonts` 只加载 egui 默认字体 + Phosphor；CJK 字体在 `cjk_font()` 中按 Windows 字体目录或 Linux `/usr/share/fonts/...` 查找，最后用 `fc-match`（[`i18n.rs:181-211`](/D:/Programming/GrazySAI/crates/paint-app/src/i18n.rs#L181-L211)）。
+- `i18n::install_fonts` 只加载 egui 默认字体 + Phosphor；CJK 字体在 `cjk_font()` 中按 Windows 字体目录或 Linux `/usr/share/fonts/...` 查找，最后用 `fc-match`（[`i18n.rs:181-211`](../crates/paint-app/src/i18n.rs#L181-L211)）。
 - Android 没有 fontconfig，`/usr/share/fonts` 不存在，`WINDIR` 不存在；因此中文/日文/韩文 UI 会显示为方块（tofu）。
-- 语言自动选择读 `LC_ALL`/`LANG` 等环境变量（[`i18n.rs:110-116`](/D:/Programming/GrazySAI/crates/paint-app/src/i18n.rs#L110-L116)）；Android 应用进程通常没有这些变量，默认会落到英文。
+- 语言自动选择读 `LC_ALL`/`LANG` 等环境变量（[`i18n.rs:110-116`](../crates/paint-app/src/i18n.rs#L110-L116)）；Android 应用进程通常没有这些变量，默认会落到英文。
 - 文本图层的字体枚举同样依赖 `fc-list`（见 4.2）。
 
 **修复建议：**
@@ -532,7 +534,7 @@ Android MotionEvent
 **现状：**
 
 - 自动恢复按时间间隔在 `update()` 中执行（`recovery_min` 默认 3 分钟）；应用进入后台后 winit 停止渲染，计时器不再推进。
-- 没有实现 `onPause`/`onStop`/`Suspended` 的保存逻辑；`on_exit` 只在正常退出时调用（[`main.rs:13865`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L13865)）。
+- 没有实现 `onPause`/`onStop`/`Suspended` 的保存逻辑；`on_exit` 只在正常退出时调用（[`main.rs:13865`](../crates/paint-app/src/main.rs#L13865)）。
 - Android 低内存时可直接杀进程，`on_exit` 不保证执行；未保存内容会丢。
 - 返回键：winit 将 Android Back 映射为 `BrowserBack`（[winit keycodes.rs](https://github.com/rust-windowing/winit/blob/v0.30.13/src/platform_impl/android/keycodes.rs)），应用没有处理；可能直接结束 Activity 而不提示保存。
 
@@ -549,13 +551,13 @@ Android MotionEvent
 - 文本：egui-winit 的 Android 回退是应用内剪贴板，**不是系统剪贴板**；`Ctrl+C/V` 在应用内可用，跨应用不行。
 - 图片：`arboard` 不可用；`Clip::get_image` 在 Android 上应为空。
 - 修复：JNI `ClipboardManager` 处理文本；图片用 `ContentResolver`/`ClipData`；或 v1 只保留应用内文本剪贴板。
-- 外链（`update::open_url`）在 Android 上调用 `xdg-open` 会失败（[`update.rs:104-118`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs#L104-L118)）；应改为 `Intent.ACTION_VIEW`。
+- 外链（`update::open_url`）在 Android 上调用 `xdg-open` 会失败（[`update.rs:104-118`](../crates/paint-app/src/update.rs#L104-L118)）；应改为 `Intent.ACTION_VIEW`。
 
 ### 6.7 更新、MP4 与桌面命令
 
 | 功能 | 现状 | Android 结果 | 建议 |
 |---|---|---|---|
-| 自更新 | `curl` 下载、`tar` 解压、替换自身 exe（[`update.rs:136-140`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs#L136-L140)、[`update.rs:336`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs#L336)） | 无 `curl`；APK 不能自我替换 | Android 关闭自更新；用应用商店/F-Droid/GitHub APK |
+| 自更新 | `curl` 下载、`tar` 解压、替换自身 exe（[`update.rs:136-140`](../crates/paint-app/src/update.rs#L136-L140)、[`update.rs:336`](../crates/paint-app/src/update.rs#L336)） | 无 `curl`；APK 不能自我替换 | Android 关闭自更新；用应用商店/F-Droid/GitHub APK |
 | 检查更新 | 每次启动 `curl` GitHub API | 失败提示/无意义请求 | Android 默认关闭 `check_updates` |
 | 打开链接 | `xdg-open` | 失败 | JNI `ACTION_VIEW` |
 | MP4 导出 | 外部 `ffmpeg` | 无 ffmpeg | 禁用 MP4 或 `MediaCodec` |
@@ -566,11 +568,11 @@ Android MotionEvent
 
 **量化现状：**
 
-- 界面字体 12 pt，按钮内边距 4×1，`interact_size` 18×18（[`sai_ui.rs:80-92`](/D:/Programming/GrazySAI/crates/paint-app/src/sai_ui.rs#L80-L92)）。Android 推荐的触控目标是 48×48 dp；18 dp 只有约 37%。
-- 非 dock 布局：图层/导航栏固定 186 dp，颜色/工具固定 236 dp（[`main.rs:14564-14567`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14564-L14567)）；合计 422 dp。
-- dock 布局按 1400 px 的 20%/14% 分栏（[`dock.rs:46-48`](/D:/Programming/GrazySAI/crates/paint-app/src/dock.rs#L46-L48)）。
-- 默认窗口 1360×900；菜单栏是单行 `egui::menu::bar`，没有换行（[`main.rs:8084`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L8084)）。
-- `ui_scale` 可 1.0–2.0（[`main.rs:2296-2297`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L2296-L2297)），但它是 `ctx.set_zoom_factor`，会缩小逻辑可用面积：  
+- 界面字体 12 pt，按钮内边距 4×1，`interact_size` 18×18（[`sai_ui.rs:80-92`](../crates/paint-app/src/sai_ui.rs#L80-L92)）。Android 推荐的触控目标是 48×48 dp；18 dp 只有约 37%。
+- 非 dock 布局：图层/导航栏固定 186 dp，颜色/工具固定 236 dp（[`main.rs:14564-14567`](../crates/paint-app/src/main.rs#L14564-L14567)）；合计 422 dp。
+- dock 布局按 1400 px 的 20%/14% 分栏（[`dock.rs:46-48`](../crates/paint-app/src/dock.rs#L46-L48)）。
+- 默认窗口 1360×900；菜单栏是单行 `egui::menu::bar`，没有换行（[`main.rs:8084`](../crates/paint-app/src/main.rs#L8084)）。
+- `ui_scale` 可 1.0–2.0（[`main.rs:2296-2297`](../crates/paint-app/src/main.rs#L2296-L2297)），但它是 `ctx.set_zoom_factor`，会缩小逻辑可用面积：  
   - 800 dp 宽平板 + 2× UI = 400 逻辑点；186+236=422 点，画布宽度为负；
   - 1280 dp 宽平板 + 2× UI = 640 点，画布只剩 218 点。
 - Android 15（target 35）默认 edge-to-edge；当前没有读取系统栏/输入法 insets，顶部菜单和底部状态栏可能被状态栏/手势条/keyboard 遮挡。需要 Kotlin 读取 `WindowInsets` 并给 egui 面板加边距，或针对 Android 使用非 edge-to-edge 主题（后者只是权宜）。
@@ -667,8 +669,8 @@ Android MotionEvent
 
 ### 8.4 原子写入与文件锁
 
-- `paint_core::io::write_atomic` 用同目录临时文件 + `sync_all` + `rename`（[`io.rs:30-49`](/D:/Programming/GrazySAI/crates/paint-core/src/io.rs#L30-L49)）。Android 的 FUSE/MediaProvider 上一般可用，但 `sync_all` 可能较慢。
-- `recovery` 用 `File::try_lock` 防止多实例（[`recovery.rs:43-58`](/D:/Programming/GrazySAI/crates/paint-app/src/recovery.rs#L43-L58)）；Android 上 `flock` 可用，但要确认多 Activity 实例不会破坏。
+- `paint_core::io::write_atomic` 用同目录临时文件 + `sync_all` + `rename`（[`io.rs:30-49`](../crates/paint-core/src/io.rs#L30-L49)）。Android 的 FUSE/MediaProvider 上一般可用，但 `sync_all` 可能较慢。
+- `recovery` 用 `File::try_lock` 防止多实例（[`recovery.rs:43-58`](../crates/paint-app/src/recovery.rs#L43-L58)）；Android 上 `flock` 可用，但要确认多 Activity 实例不会破坏。
 - 保存到 SAF 时不要在 URI 上直接 `rename`；先写应用私有临时文件，再复制。
 
 ---
@@ -677,18 +679,18 @@ Android MotionEvent
 
 ### 9.1 渲染后端
 
-- `paint-app` 同时启用 `glow` 和 `wgpu`（[`Cargo.toml:16`](/D:/Programming/GrazySAI/crates/paint-app/Cargo.toml#L16)）。
-- 非 Windows 默认 wgpu；Windows 默认 glow（[`main.rs:14722`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14722)）。
-- wgpu 22.1 默认启用 `dx12`/`metal`/`webgpu`/`wgsl`；在 Windows/Linux/Android 上，Vulkan 和 GLES 后端由 target 条件编译默认启用（wgpu 22 的 `Cargo.toml` 注释明确写了这一点）。egui-wgpu 0.29 的默认 `supported_backends` 是 `PRIMARY | GL`（[`vendor/egui-wgpu/src/lib.rs:290-292`](/D:/Programming/GrazySAI/vendor/egui-wgpu/src/lib.rs#L290-L292)），所以默认有 GLES 回退，不是只有 Vulkan。
+- `paint-app` 同时启用 `glow` 和 `wgpu`（[`Cargo.toml:16`](../crates/paint-app/Cargo.toml#L16)）。
+- 非 Windows 默认 wgpu；Windows 默认 glow（[`main.rs:14722`](../crates/paint-app/src/main.rs#L14722)）。
+- wgpu 22.1 默认启用 `dx12`/`metal`/`webgpu`/`wgsl`；在 Windows/Linux/Android 上，Vulkan 和 GLES 后端由 target 条件编译默认启用（wgpu 22 的 `Cargo.toml` 注释明确写了这一点）。egui-wgpu 0.29 的默认 `supported_backends` 是 `PRIMARY | GL`（[`vendor/egui-wgpu/src/lib.rs:290-292`](../vendor/egui-wgpu/src/lib.rs#L290-L292)），所以默认有 GLES 回退，不是只有 Vulkan。
 - 自定义 GPU 路径：
-  - `gpu_composite` 用 compute shader + storage buffer，检查 `max_storage_buffers_per_shader_stage`、纹理尺寸，失败返回 `None` 走 CPU（[`gpu_composite.rs:170-180`](/D:/Programming/GrazySAI/crates/paint-app/src/gpu_composite.rs#L170-L180)）。
-  - `gpu_filter` 用 `Rgba32Float` storage texture + `rgba32float` 写入；检查 `max_storage_textures_per_shader_stage`，并用 error scope 回退（[`gpu_filter.rs:164-176`](/D:/Programming/GrazySAI/crates/paint-app/src/gpu_filter.rs#L164-L176)）。
+  - `gpu_composite` 用 compute shader + storage buffer，检查 `max_storage_buffers_per_shader_stage`、纹理尺寸，失败返回 `None` 走 CPU（[`gpu_composite.rs:170-180`](../crates/paint-app/src/gpu_composite.rs#L170-L180)）。
+  - `gpu_filter` 用 `Rgba32Float` storage texture + `rgba32float` 写入；检查 `max_storage_textures_per_shader_stage`，并用 error scope 回退（[`gpu_filter.rs:164-176`](../crates/paint-app/src/gpu_filter.rs#L164-L176)）。
   - `gpu_3d` 使用深度/顶点缓冲，检查纹理尺寸。
 - 移动 GPU（Adreno/Mali）对 32 位浮点 storage image、storage buffer 数量、workgroup 大小支持不一；这些检查是好的，但仍需在目标设备上验证“不回退到 CPU 后卡顿”。
 
 ### 9.2 ARM 性能
 
-- 合成内核只有 `x86_64` AVX2 专用实现，其他架构走标量（[`simd.rs:76-87`](/D:/Programming/GrazySAI/crates/paint-core/src/simd.rs#L76-L87)）。
+- 合成内核只有 `x86_64` AVX2 专用实现，其他架构走标量（[`simd.rs:76-87`](../crates/paint-core/src/simd.rs#L76-L87)）。
 - 滤镜、重采样、混合大量使用 `std::thread::scope`，Android 上会按核心数并行；big.LITTLE 上可能需要把线程数限制在 4–6，避免小核拖慢。
 - 4K 画布 + 多图层 + 100 步撤销在平板上会很吃内存；GPU 合成能缓解显示，但保存/滤镜仍走 CPU。
 - 建议在目标设备上先测：
@@ -699,7 +701,7 @@ Android MotionEvent
 
 ### 9.3 内存与历史
 
-- 撤销历史 RAM 默认 1 GiB（`Options::default` 的 `history_mb: 1024`，[`main.rs:714`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L714)），并按设置写入 `history_disk`（[`main.rs:2344`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L2344)）。
+- 撤销历史 RAM 默认 1 GiB（`Options::default` 的 `history_mb: 1024`，[`main.rs:714`](../crates/paint-app/src/main.rs#L714)），并按设置写入 `history_disk`（[`main.rs:2344`](../crates/paint-app/src/main.rs#L2344)）。
 - Android 上建议：
   - 平板默认 128–256 MiB；
   - 磁盘溢出改到 cache 目录；
@@ -984,29 +986,29 @@ cargo --config 'patch.crates-io.winit.path="vendor/winit"' apk build -p paint-ap
 
 | 事实 | 证据 |
 |---|---|
-| `rfd`/`arboard` 是 `paint-app` 的直接依赖 | [`crates/paint-app/Cargo.toml:17-18`](/D:/Programming/GrazySAI/crates/paint-app/Cargo.toml#L17-L18) |
-| rfd 调用点 | [`files.rs:138`](/D:/Programming/GrazySAI/crates/paint-app/src/files.rs#L138) |
-| arboard 调用点 | [`clip.rs:16`](/D:/Programming/GrazySAI/crates/paint-app/src/clip.rs#L16) |
-| 只有 bin，没有 lib/cdylib | [`crates/paint-app/Cargo.toml`](/D:/Programming/GrazySAI/crates/paint-app/Cargo.toml)（`[[bin]]` 段） |
-| 桌面入口 | [`main.rs:14679`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14679) |
-| 默认渲染器 wgpu | [`main.rs:14722`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14722) |
-| wgpu 失败后 spawn 自身 | [`main.rs:14742-14762`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14742-L14762) |
-| 默认窗口 1360×900 | [`main.rs:14774`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14774) |
-| 设置目录逻辑 | [`settings.rs:39-62`](/D:/Programming/GrazySAI/crates/paint-app/src/settings.rs#L39-L62) |
-| 撤销历史用 temp_dir | [`history_disk.rs:48`](/D:/Programming/GrazySAI/crates/paint-core/src/history_disk.rs#L48) |
-| 文件浏览器 home/roots | [`file_viewer.rs:833-843`](/D:/Programming/GrazySAI/crates/paint-app/src/file_viewer.rs#L833-L843) |
-| 字体搜索 | [`i18n.rs:173-211`](/D:/Programming/GrazySAI/crates/paint-app/src/i18n.rs#L173-L211) |
-| 文本图层字体 fc-list/fc-match | [`sai2_text.rs:289-345`](/D:/Programming/GrazySAI/crates/paint-formats/src/sai2_text.rs#L289-L345) |
-| UI 尺寸 12 pt/18 dp | [`sai_ui.rs:80-92`](/D:/Programming/GrazySAI/crates/paint-app/src/sai_ui.rs#L80-L92) |
-| 固定侧栏 186/236 | [`main.rs:14564-14567`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L14564-L14567) |
-| 触摸 force 处理 | [`main.rs:11295-11353`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L11295-L11353) |
-| 压力来源选择 | [`main.rs:6078-6081`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L6078-L6081) |
-| 拖放文件 | [`main.rs:13983`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L13983) |
-| 更新用 curl/tar/xdg-open | [`update.rs:104-118`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs#L104-L118)、[`update.rs:136-140`](/D:/Programming/GrazySAI/crates/paint-app/src/update.rs#L136-L140) |
-| 历史默认 1 GiB | [`main.rs:714`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L714) |
-| x86_64 AVX2，其他标量 | [`simd.rs:76-87`](/D:/Programming/GrazySAI/crates/paint-core/src/simd.rs#L76-L87) |
-| `cfg(xdg)` 只给 Linux/FreeBSD | [`build.rs:12-13`](/D:/Programming/GrazySAI/crates/paint-app/build.rs#L12-L13) |
-| 多窗口 Embedded 回退 | [`main.rs:4603`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L4603)、[`main.rs:9122`](/D:/Programming/GrazySAI/crates/paint-app/src/main.rs#L9122) |
+| `rfd`/`arboard` 是 `paint-app` 的直接依赖 | [`crates/paint-app/Cargo.toml:17-18`](../crates/paint-app/Cargo.toml#L17-L18) |
+| rfd 调用点 | [`files.rs:138`](../crates/paint-app/src/files.rs#L138) |
+| arboard 调用点 | [`clip.rs:16`](../crates/paint-app/src/clip.rs#L16) |
+| 只有 bin，没有 lib/cdylib | [`crates/paint-app/Cargo.toml`](../crates/paint-app/Cargo.toml)（`[[bin]]` 段） |
+| 桌面入口 | [`main.rs:14679`](../crates/paint-app/src/main.rs#L14679) |
+| 默认渲染器 wgpu | [`main.rs:14722`](../crates/paint-app/src/main.rs#L14722) |
+| wgpu 失败后 spawn 自身 | [`main.rs:14742-14762`](../crates/paint-app/src/main.rs#L14742-L14762) |
+| 默认窗口 1360×900 | [`main.rs:14774`](../crates/paint-app/src/main.rs#L14774) |
+| 设置目录逻辑 | [`settings.rs:39-62`](../crates/paint-app/src/settings.rs#L39-L62) |
+| 撤销历史用 temp_dir | [`history_disk.rs:48`](../crates/paint-core/src/history_disk.rs#L48) |
+| 文件浏览器 home/roots | [`file_viewer.rs:833-843`](../crates/paint-app/src/file_viewer.rs#L833-L843) |
+| 字体搜索 | [`i18n.rs:173-211`](../crates/paint-app/src/i18n.rs#L173-L211) |
+| 文本图层字体 fc-list/fc-match | [`sai2_text.rs:289-345`](../crates/paint-formats/src/sai2_text.rs#L289-L345) |
+| UI 尺寸 12 pt/18 dp | [`sai_ui.rs:80-92`](../crates/paint-app/src/sai_ui.rs#L80-L92) |
+| 固定侧栏 186/236 | [`main.rs:14564-14567`](../crates/paint-app/src/main.rs#L14564-L14567) |
+| 触摸 force 处理 | [`main.rs:11295-11353`](../crates/paint-app/src/main.rs#L11295-L11353) |
+| 压力来源选择 | [`main.rs:6078-6081`](../crates/paint-app/src/main.rs#L6078-L6081) |
+| 拖放文件 | [`main.rs:13983`](../crates/paint-app/src/main.rs#L13983) |
+| 更新用 curl/tar/xdg-open | [`update.rs:104-118`](../crates/paint-app/src/update.rs#L104-L118)、[`update.rs:136-140`](../crates/paint-app/src/update.rs#L136-L140) |
+| 历史默认 1 GiB | [`main.rs:714`](../crates/paint-app/src/main.rs#L714) |
+| x86_64 AVX2，其他标量 | [`simd.rs:76-87`](../crates/paint-core/src/simd.rs#L76-L87) |
+| `cfg(xdg)` 只给 Linux/FreeBSD | [`build.rs:12-13`](../crates/paint-app/build.rs#L12-L13) |
+| 多窗口 Embedded 回退 | [`main.rs:4603`](../crates/paint-app/src/main.rs#L4603)、[`main.rs:9122`](../crates/paint-app/src/main.rs#L9122) |
 
 ## 附录 B：依赖速查
 
