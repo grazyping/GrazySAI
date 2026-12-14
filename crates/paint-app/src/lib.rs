@@ -14186,8 +14186,31 @@ fn disk_use(dir: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
-/// Занятая память процесса и вся память, байт (Linux; на других системах — нули).
+/// Память процесса (VmRSS) и всей физической памяти (MemTotal) из Linux procfs, байт.
+/// `status` — содержимое `/proc/self/status`, `meminfo` — `/proc/meminfo`.
+#[cfg(any(target_os = "android", test))]
+fn proc_memory_use(status: &str, meminfo: &str) -> (u64, u64) {
+    let kib = |text: &str, key: &str| {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    (kib(status, "VmRSS:"), kib(meminfo, "MemTotal:"))
+}
+
+/// Занятая память процесса и вся память, байт.
 fn memory_use() -> (u64, u64) {
+    #[cfg(target_os = "android")]
+    {
+        // Android основан на Linux, procfs доступен приложению. VmRSS и MemTotal
+        // заданы в kB и не зависят от размера страницы (Android 15+ — 16 KB).
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        proc_memory_use(&status, &meminfo)
+    }
     #[cfg(xdg)]
     {
         let rss = std::fs::read_to_string("/proc/self/statm")
@@ -14212,7 +14235,7 @@ fn memory_use() -> (u64, u64) {
             * 1024;
         (rss, total)
     }
-    #[cfg(not(xdg))]
+    #[cfg(not(any(target_os = "android", xdg)))]
     {
         (0, 0)
     }
@@ -16358,3 +16381,28 @@ mod input_tests {
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn proc_memory_use_reads_process_rss_and_total_ram() {
+        let (used, total) = proc_memory_use(
+            "Name:\tGrazySAI\nVmRSS:\t   12345 kB\n",
+            "MemTotal:       16777216 kB\nMemFree:   1024 kB\n",
+        );
+        assert_eq!(used, 12_345 * 1024);
+        assert_eq!(total, 16_777_216 * 1024);
+    }
+
+    #[test]
+    fn process_memory_usage_is_available_for_status_bar() {
+        #[cfg(any(xdg, target_os = "android"))]
+        {
+            let (used, total) = memory_use();
+            assert!(used > 0, "process RSS must be positive");
+            assert!(total >= used, "physical memory must be at least process RSS");
+        }
+    }
+}
