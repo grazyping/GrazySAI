@@ -66,13 +66,19 @@ const MAX_SIDE: u32 = 30_000;
 pub(crate) enum TouchSource {
     #[default]
     Unknown,
+    #[cfg(target_os = "android")]
     Touch,
+    #[cfg(target_os = "android")]
     Pen,
     /// Устройство умеет и палец, и перо (общий touchpanel): решаем по нажиму.
+    #[cfg(target_os = "android")]
     Hybrid,
+    #[cfg(target_os = "android")]
     Mouse,
+    #[cfg(target_os = "android")]
     Touchpad,
     /// Указатель без отдельных touch-событий: mouse/touchpad неразличимы.
+    #[cfg(target_os = "android")]
     Pointer,
 }
 
@@ -1574,6 +1580,7 @@ struct PaintApp {
     /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
     focused: bool,
     /// Показана ли системная экранная клавиатура.
+    #[cfg(target_os = "android")]
     ime_open: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
@@ -1590,6 +1597,7 @@ struct PaintApp {
     /// Безопасные отступы от системных скруглений экрана (точки egui):
     /// [верх-лево, верх-право, низ-право, низ-лево].
     safe_corners: [f32; 4],
+    #[cfg(target_os = "android")]
     safe_screen: Vec2,
     show_open: bool,
     show_new: bool,
@@ -1955,6 +1963,7 @@ impl PaintApp {
             active_touches: HashSet::new(),
             touch_gesture: false,
             focused: true,
+            #[cfg(target_os = "android")]
             ime_open: false,
             touch_source: TouchSource::Unknown,
             stroke_by_touch: false,
@@ -1963,6 +1972,7 @@ impl PaintApp {
             last_source: tr("мышь"),
             view: Rect::NOTHING,
             safe_corners: [0.0; 4],
+            #[cfg(target_os = "android")]
             safe_screen: Vec2::ZERO,
             show_open: false,
             show_new: false,
@@ -6214,11 +6224,17 @@ app.open_canvas_dialog(d == "resolution")
 
     fn touch_source_name(&self) -> &'static str {
         match self.touch_source {
+            #[cfg(target_os = "android")]
             TouchSource::Pen => tr("перо (Android)"),
+            #[cfg(target_os = "android")]
             TouchSource::Touch => tr("касание"),
+            #[cfg(target_os = "android")]
             TouchSource::Hybrid => tr("касание"),
+            #[cfg(target_os = "android")]
             TouchSource::Mouse => tr("мышь"),
+            #[cfg(target_os = "android")]
             TouchSource::Touchpad => tr("тачпад"),
+            #[cfg(target_os = "android")]
             TouchSource::Pointer => tr("мышь/тачпад"),
             TouchSource::Unknown => tr("перо (Windows Ink)"),
         }
@@ -6330,7 +6346,14 @@ app.open_canvas_dialog(d == "resolution")
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
         self.stroke_by_touch = self.touch_down;
-        self.stroke_by_finger = self.touch_source == TouchSource::Touch;
+        #[cfg(target_os = "android")]
+        {
+            self.stroke_by_finger = self.touch_source == TouchSource::Touch;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.stroke_by_finger = false;
+        }
         let shap = self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")
         });
@@ -11523,6 +11546,7 @@ app.open_canvas_dialog(d == "resolution")
                     multi_translation,
                 )
             });
+        #[cfg(target_os = "android")]
         let primary_down = ui.input(|i| i.pointer.primary_down());
         // Перо через Windows Ink приходит касанием с силой нажима.
         // несколько видов: ввод принимает тот, в котором нажали; другой в это время только показывает
@@ -11604,12 +11628,10 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.touch_down = any_touches;
         let multi_touch = ui.input(|i| i.multi_touch().is_some());
-        if multi_touch || self.active_touches.len() >= 2 {
-            if !self.touch_gesture {
-                self.touch_gesture = true;
-                self.pending_start = None;
-                self.cancel_touch_stroke();
-            }
+        if (multi_touch || self.active_touches.len() >= 2) && !self.touch_gesture {
+            self.touch_gesture = true;
+            self.pending_start = None;
+            self.cancel_touch_stroke();
         }
         if self.touch_gesture {
             // Жест двумя пальцами: не начинаем и не продолжаем рисование.
@@ -15169,7 +15191,7 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>, android_app: Opti
     }
     #[cfg(target_os = "android")]
     {
-        let app = android_app.expect("AndroidApp обязателен для Android");
+        let app = android_app.expect("AndroidApp is required on Android");
         options.run_and_return = false;
         options.event_loop_builder = Some(Box::new(move |builder| {
             use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -15906,6 +15928,12 @@ mod input_tests {
         let raw = run(&slow, &[0.05; 20], false);
         let lag = |out: &[Pos2], k: usize| out[k].distance(at(k as f32 / (out.len() - 1) as f32));
         assert!(lag(&raw, 10) > 50.0, "без дополнения сглаживание сильнее: {}", lag(&raw, 10));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_touch_source_stays_unknown() {
+        assert_eq!(TouchSource::default(), TouchSource::Unknown);
     }
 }
 

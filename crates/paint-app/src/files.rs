@@ -8,9 +8,11 @@
 
 use crate::i18n::tr;
 use std::collections::HashMap;
+#[cfg(target_os = "android")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+#[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -53,6 +55,7 @@ pub struct Pending {
     pub ask: Ask,
     rx: Receiver<Reply>,
     started: Instant,
+    #[cfg(target_os = "android")]
     suggested: PathBuf,
 }
 
@@ -67,6 +70,7 @@ pub enum Answer {
 }
 
 /// Ответ Android SAF: URI выбранного/созданного документа.
+#[cfg(target_os = "android")]
 #[derive(Clone, Debug)]
 pub(crate) struct SafResult {
     pub uri: String,
@@ -78,14 +82,19 @@ pub(crate) struct SafResult {
 enum Reply {
     #[cfg_attr(target_os = "android", allow(dead_code, reason = "desktop file dialog reply"))]
     Files(Vec<PathBuf>),
+    #[cfg(target_os = "android")]
     Saf(SafResult),
+    #[cfg(target_os = "android")]
     Cancel,
 }
 
+#[cfg(target_os = "android")]
 static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
+#[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
 static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
+#[cfg(target_os = "android")]
 fn saf_waiters() -> &'static Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>> {
     SAF_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -95,6 +104,7 @@ fn saf_targets() -> &'static Mutex<HashMap<PathBuf, String>> {
 }
 
 /// Вызывается Java-классом `SafActivity` после выбора документа.
+#[cfg(target_os = "android")]
 pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
     let tx = saf_waiters().lock().unwrap().remove(&request);
     if let Some(tx) = tx {
@@ -102,6 +112,7 @@ pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
     }
 }
 
+#[cfg(target_os = "android")]
 pub(crate) fn saf_cancel(request: i32) {
     let tx = saf_waiters().lock().unwrap().remove(&request);
     if let Some(tx) = tx {
@@ -231,7 +242,13 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         }
         let _ = (title, filters, dir, ctx);
     }
-    Pending { ask, rx, started: Instant::now(), suggested: suggested.to_path_buf() }
+    Pending {
+        ask,
+        rx,
+        started: Instant::now(),
+        #[cfg(target_os = "android")]
+        suggested: suggested.to_path_buf(),
+    }
 }
 
 impl Pending {
@@ -247,12 +264,15 @@ impl Pending {
             Reply::Files(mut v) if !v.is_empty() => Answer::Path(v.swap_remove(0)),
             Reply::Files(_) if cfg!(xdg) && self.started.elapsed() < Duration::from_millis(250) => Answer::Unavailable,
             Reply::Files(_) => Answer::Cancelled,
+            #[cfg(target_os = "android")]
             Reply::Saf(s) => saf_answer(&self.ask, &self.suggested, s),
+            #[cfg(target_os = "android")]
             Reply::Cancel => Answer::Cancelled,
         })
     }
 }
 
+#[cfg(target_os = "android")]
 fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
     let read = matches!(
         ask,
@@ -292,6 +312,7 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
     }
 }
 
+#[cfg(target_os = "android")]
 fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     match ask {
         Ask::SaveAs => {
@@ -316,6 +337,7 @@ fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "android")]
 fn saf_temp_path(name: &str) -> Option<PathBuf> {
     let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
     let safe: String = base
@@ -357,6 +379,7 @@ pub fn with_ext(path: PathBuf, ext: &str) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "android")]
 fn mime_for(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -387,7 +410,13 @@ fn mime_for(ext: &str) -> &'static str {
 pub fn test_reply(ask: Ask, path: Option<PathBuf>) -> Pending {
     let (tx, rx) = channel();
     tx.send(Reply::Files(path.map(|p| vec![p]).unwrap_or_default())).unwrap();
-    Pending { ask, rx, started: Instant::now(), suggested: PathBuf::new() }
+    Pending {
+        ask,
+        rx,
+        started: Instant::now(),
+        #[cfg(target_os = "android")]
+        suggested: PathBuf::new(),
+    }
 }
 
 #[test]
@@ -397,6 +426,28 @@ fn empty_export_response_never_falls_back_to_writing() {
     }
 }
 
+#[test]
+fn desktop_file_reply_returns_selected_path() {
+    let expected = PathBuf::from("selected.sai2");
+    let pending = test_reply(Ask::SaveAs, Some(expected.clone()));
+    assert!(matches!(pending.poll(), Some(Answer::Path(path)) if path == expected));
+}
+
+#[test]
+fn with_ext_keeps_matching_extension_and_appends_otherwise() {
+    assert_eq!(with_ext(PathBuf::from("drawing"), "sai2"), PathBuf::from("drawing.sai2"));
+    assert_eq!(with_ext(PathBuf::from("drawing.sai2"), "sai2"), PathBuf::from("drawing.sai2"));
+    assert_eq!(with_ext(PathBuf::from("photo.jpeg"), "jpg"), PathBuf::from("photo.jpeg"));
+    assert_eq!(with_ext(PathBuf::from("photo.bin"), "sai2"), PathBuf::from("photo.bin.sai2"));
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn desktop_saf_flush_without_android_mapping_is_noop() {
+    assert!(saf_flush(Path::new("not-a-saf-document.sai2")).is_ok());
+}
+
+#[cfg(all(test, target_os = "android"))]
 #[test]
 fn custom_save_formats_use_unregistered_mime_types() {
     for (ext, mime) in [
