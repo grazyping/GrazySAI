@@ -8,9 +8,11 @@
 
 use crate::i18n::tr;
 use std::collections::HashMap;
+#[cfg(target_os = "android")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+#[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -53,6 +55,7 @@ pub struct Pending {
     pub ask: Ask,
     rx: Receiver<Reply>,
     started: Instant,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "читается только в Android-коде (saf_answer)"))]
     suggested: PathBuf,
 }
 
@@ -67,6 +70,7 @@ pub enum Answer {
 }
 
 /// Ответ Android SAF: URI выбранного/созданного документа.
+#[cfg(target_os = "android")]
 #[derive(Clone, Debug)]
 pub(crate) struct SafResult {
     pub uri: String,
@@ -78,14 +82,19 @@ pub(crate) struct SafResult {
 enum Reply {
     #[cfg_attr(target_os = "android", allow(dead_code, reason = "desktop file dialog reply"))]
     Files(Vec<PathBuf>),
+    #[cfg(target_os = "android")]
     Saf(SafResult),
+    #[cfg(target_os = "android")]
     Cancel,
 }
 
+#[cfg(target_os = "android")]
 static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
+#[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
 static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
+#[cfg(target_os = "android")]
 fn saf_waiters() -> &'static Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>> {
     SAF_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -95,6 +104,7 @@ fn saf_targets() -> &'static Mutex<HashMap<PathBuf, String>> {
 }
 
 /// Вызывается Java-классом `SafActivity` после выбора документа.
+#[cfg(target_os = "android")]
 pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
     let tx = saf_waiters().lock().unwrap().remove(&request);
     if let Some(tx) = tx {
@@ -102,6 +112,7 @@ pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
     }
 }
 
+#[cfg(target_os = "android")]
 pub(crate) fn saf_cancel(request: i32) {
     let tx = saf_waiters().lock().unwrap().remove(&request);
     if let Some(tx) = tx {
@@ -247,12 +258,15 @@ impl Pending {
             Reply::Files(mut v) if !v.is_empty() => Answer::Path(v.swap_remove(0)),
             Reply::Files(_) if cfg!(xdg) && self.started.elapsed() < Duration::from_millis(250) => Answer::Unavailable,
             Reply::Files(_) => Answer::Cancelled,
+            #[cfg(target_os = "android")]
             Reply::Saf(s) => saf_answer(&self.ask, &self.suggested, s),
+            #[cfg(target_os = "android")]
             Reply::Cancel => Answer::Cancelled,
         })
     }
 }
 
+#[cfg(target_os = "android")]
 fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
     let read = matches!(
         ask,
@@ -292,6 +306,7 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
     }
 }
 
+#[cfg(target_os = "android")]
 fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     match ask {
         Ask::SaveAs => {
@@ -316,6 +331,7 @@ fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "android")]
 fn saf_temp_path(name: &str) -> Option<PathBuf> {
     let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
     let safe: String = base
@@ -357,6 +373,7 @@ pub fn with_ext(path: PathBuf, ext: &str) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "android")]
 fn mime_for(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -392,11 +409,17 @@ pub fn test_reply(ask: Ask, path: Option<PathBuf>) -> Pending {
 
 #[test]
 fn empty_export_response_never_falls_back_to_writing() {
+    // Пустой ответ экспорта никогда не ведёт к записи. На xdg быстрый пустой ответ —
+    // это ошибка портала (Unavailable), иначе отмена (Cancelled); оба исхода безопасны.
     for ask in [Ask::Export("png"), Ask::AnimExport(0), Ask::RecordExport(false), Ask::SaveBrush(0)] {
-        assert!(matches!(test_reply(ask, None).poll(), Some(Answer::Cancelled)));
+        assert!(matches!(
+            test_reply(ask, None).poll(),
+            Some(Answer::Cancelled) | Some(Answer::Unavailable)
+        ));
     }
 }
 
+#[cfg(target_os = "android")]
 #[test]
 fn custom_save_formats_use_unregistered_mime_types() {
     for (ext, mime) in [
