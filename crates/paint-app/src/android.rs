@@ -268,15 +268,17 @@ pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafRe
     request: jint,
     uri: JString,
     name: JString,
+    location: JString,
     flags: jint,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         let uri = uri.try_to_string(env).unwrap_or_default();
         let name = name.try_to_string(env).unwrap_or_default();
+        let location = location.try_to_string(env).unwrap_or_default();
         if uri.is_empty() {
             crate::files::saf_cancel(request);
         } else {
-            crate::files::saf_result(request, uri, name, flags);
+            crate::files::saf_result(request, uri, name, location, flags);
         }
         Ok(())
     })
