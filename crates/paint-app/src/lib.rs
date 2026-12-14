@@ -1,5 +1,8 @@
 //! Окно редактора: холст, панели по образцу, рисование на выбранном слое, открытие `.sai2`.
 
+#[cfg(target_os = "android")]
+use std::cell::Cell;
+
 mod assets;
 #[cfg(target_os = "android")]
 mod android;
@@ -1564,11 +1567,19 @@ struct PaintApp {
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
     touch_down: bool,
+    /// Активные пальцы: пока их два и больше, рисование заблокировано.
+    active_touches: HashSet<u64>,
+    /// Был ли начат многоточечный жест; жест блокирует рисование до поднятия всех пальцев.
+    touch_gesture: bool,
+    /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
+    focused: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
     /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
     /// касание уже кончилось — иначе последняя точка при отрыве шла бы с нажимом мыши 1,0.
     stroke_by_touch: bool,
+    /// Мазок начат именно пальцем: только его отменяем при переходе к жесту двумя пальцами.
+    stroke_by_finger: bool,
     /// Последний использованный нажим — для строки состояния.
     last_pressure: f32,
     last_source: &'static str,
@@ -1810,6 +1821,27 @@ struct PaintApp {
     sym_center: Option<[f32; 2]>,
 }
 
+#[cfg(target_os = "android")]
+thread_local! {
+    /// Указатель на живой PaintApp для синхронного onPause-колбэка winit.
+    static PAUSE_APP: Cell<*mut PaintApp> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+#[cfg(target_os = "android")]
+fn pause_save_callback() {
+    PAUSE_APP.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: колбэк вызывается на том же event-loop потоке между кадрами;
+        // update выставляет указатель, on_exit его очищает.
+        unsafe {
+            (*ptr).save_on_pause();
+        }
+    });
+}
+
 impl PaintApp {
     fn new(path: Option<PathBuf>, pen: pen::PenFeed) -> Self {
         let mut app = Self {
@@ -1918,8 +1950,12 @@ impl PaintApp {
             pen,
             touch_force: None,
             touch_down: false,
+            active_touches: HashSet::new(),
+            touch_gesture: false,
+            focused: true,
             touch_source: TouchSource::Unknown,
             stroke_by_touch: false,
+            stroke_by_finger: false,
             last_pressure: 1.0,
             last_source: tr("мышь"),
             view: Rect::NOTHING,
@@ -2544,6 +2580,44 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Сохранить копию при уходе приложения в фон (потеря фокуса на Android).
+    /// В отличие от `on_exit` слоты не удаляются: если процесс убьют, копия останется.
+    fn save_on_pause(&mut self) {
+        let dirty = self.any_dirty();
+        if !dirty {
+            return;
+        }
+        // Не оставляем недописанный штрих/правку: снимок должен быть цельным.
+        if self.live.is_some() {
+            self.end_stroke();
+        }
+        if self.text_edit.is_some() {
+            self.finish_text(true);
+        }
+        if self.filter.is_some() {
+            self.finish_filter(true);
+        }
+        if self.transform.is_some() {
+            self.finish_transform(true);
+        }
+        if self.gradient.is_some() {
+            self.finish_gradient(true);
+        }
+        if self.move_drag.is_some() {
+            self.end_move();
+        }
+        if let Some(job) = self.recovery_job.take() {
+            let _ = job.join();
+        }
+        if let Some(dir) = settings::dir() {
+            self.autosave_to(&dir, Duration::from_secs(1));
+            // Пауза — последний шанс: запись должна завершиться до возврата в Android.
+            if let Some(job) = self.recovery_job.take() {
+                let _ = job.join();
+            }
+        }
+    }
+
     fn answer_recovery(&mut self, restore: bool) {
         let Some(slot) = self.recovery_found.pop_front() else { return };
         if !restore {
@@ -3153,7 +3227,16 @@ app.open_canvas_dialog(d == "resolution")
     fn ensure_text_font(&mut self) {
         if self.text_font.is_empty() {
             let fonts = paint_formats::sai2_text::system_fonts();
-            self.text_font = ["Noto Sans", "DejaVu Sans", "Segoe UI", "Arial"]
+            let preferred: &[&str] = if cfg!(target_os = "android") {
+                match i18n::code() {
+                    "zh" => &["Noto Sans CJK SC", "Noto Sans CJK TC", "SysSans-Hans"],
+                    "ko" => &["Noto Sans CJK KR", "Noto Sans CJK JP", "SysSans-En"],
+                    _ => &["Noto Sans CJK JP", "Noto Sans CJK SC", "SysSans-En"],
+                }
+            } else {
+                &["Noto Sans", "DejaVu Sans", "Segoe UI", "Arial"]
+            };
+            self.text_font = preferred
                 .iter()
                 .find(|f| fonts.iter().any(|n| n == *f))
                 .map(|f| f.to_string())
@@ -6181,6 +6264,7 @@ app.open_canvas_dialog(d == "resolution")
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
         self.stroke_by_touch = self.touch_down;
+        self.stroke_by_finger = self.touch_source == TouchSource::Touch;
         let shap = self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")
         });
@@ -6376,6 +6460,25 @@ app.open_canvas_dialog(d == "resolution")
         let keys = self.doc.live_update(&mut live);
         self.invalidate(keys);
         self.live = Some(live);
+    }
+
+    /// Отменяет мазок, начатый первым пальцем, когда начинается жест двумя пальцами.
+    fn cancel_touch_stroke(&mut self) {
+        if !self.stroke_by_touch || !self.stroke_by_finger {
+            return;
+        }
+        if let Some(live) = self.live.take() {
+            let keys = self.doc.live_cancel(live);
+            self.invalidate(keys);
+        }
+        self.pending_points.clear();
+        self.pending_start = None;
+        self.hook = None;
+        self.raw_last = None;
+        self.shift_lock = None;
+        self.below_min = false;
+        self.stroke_by_touch = false;
+        self.stroke_by_finger = false;
     }
 
     /// Прямой штрих: убрать прежний вид и провести заново от начала до `p` (нажим — плавно от
@@ -11316,7 +11419,7 @@ app.open_canvas_dialog(d == "resolution")
         let to_canvas = |p: Pos2, zoom: f32, offset: Vec2| -> Vec2 { ViewXf::new(rect, zoom, offset, vang, vflip).to_canvas(p) };
 
         // Масштаб колесом — вокруг указателя; перетаскивание средней кнопкой или «Рукой» — сдвиг.
-        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches) = ui
+        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, multi_translation) = ui
             .input(|i| {
                 let moves: Vec<Pos2> = i
                     .events
@@ -11329,17 +11432,18 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     })
                     .collect();
-                let touches: Vec<(egui::TouchPhase, Option<f32>, egui::TouchDeviceId)> = i
+                let touches: Vec<(egui::TouchPhase, Option<f32>, egui::TouchDeviceId, u64)> = i
                     .events
                     .iter()
                     .filter_map(|e| {
-                        if let egui::Event::Touch { phase, force, device_id, .. } = e {
-                            Some((*phase, *force, *device_id))
+                        if let egui::Event::Touch { phase, force, device_id, id, .. } = e {
+                            Some((*phase, *force, *device_id, id.0))
                         } else {
                             None
                         }
                     })
                     .collect();
+                let multi_translation = i.multi_touch().map_or(Vec2::ZERO, |t| t.translation_delta);
                 (
                     i.smooth_scroll_delta.y,
                     i.zoom_delta(),
@@ -11350,6 +11454,7 @@ app.open_canvas_dialog(d == "resolution")
                     i.pointer.primary_pressed(),
                     i.pointer.primary_released(),
                     touches,
+                    multi_translation,
                 )
             });
         let primary_down = ui.input(|i| i.pointer.primary_down());
@@ -11381,7 +11486,7 @@ app.open_canvas_dialog(d == "resolution")
             zoom_delta = 1.0;
             pressed = false;
         }
-        for (phase, force, device_id) in touches {
+        for (phase, force, device_id, id) in touches {
             #[cfg(target_os = "android")]
             if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
                 let raw = android::touch_source(device_id.0);
@@ -11400,6 +11505,14 @@ app.open_canvas_dialog(d == "resolution")
             let _ = device_id;
             match phase {
                 egui::TouchPhase::Start | egui::TouchPhase::Move => {
+                    self.active_touches.insert(id);
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    self.active_touches.remove(&id);
+                }
+            }
+            match phase {
+                egui::TouchPhase::Start | egui::TouchPhase::Move => {
                     self.touch_down = true;
                     match force {
                         Some(f) => self.touch_force = Some(f.clamp(0.0, 1.0)),
@@ -11410,6 +11523,31 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => self.touch_down = false,
             }
+        }
+        let any_touches = ui.input(|i| i.any_touches());
+        if !any_touches {
+            self.active_touches.clear();
+            self.touch_gesture = false;
+        }
+        self.touch_down = any_touches;
+        let multi_touch = ui.input(|i| i.multi_touch().is_some());
+        if multi_touch || self.active_touches.len() >= 2 {
+            if !self.touch_gesture {
+                self.touch_gesture = true;
+                self.pending_start = None;
+                self.cancel_touch_stroke();
+            }
+        }
+        if self.touch_gesture {
+            // Жест двумя пальцами: не начинаем и не продолжаем рисование.
+            pressed = false;
+            released = false;
+            moves.clear();
+        }
+        if !covered && multi_translation != Vec2::ZERO {
+            // Две ладони/пальца тянут холст как плоскость; масштаб считается отдельно ниже.
+            let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+            self.offset -= xf.vec_to_canvas(multi_translation);
         }
         // Координата может лежать внутри холста, пока поверх него открыто меню;
         // колесо над меню не должно менять масштаб холста.
@@ -11527,7 +11665,7 @@ app.open_canvas_dialog(d == "resolution")
             if released {
                 self.end_move();
             }
-        } else if panning && (response.dragged() || middle) {
+        } else if panning && !self.touch_gesture && (response.dragged() || middle) {
             let delta = ui.input(|i| i.pointer.delta());
             self.offset -= ViewXf::new(rect, self.zoom, self.offset, vang, vflip).vec_to_canvas(delta);
         } else if self.tool == Tool::RotateView {
@@ -13944,6 +14082,8 @@ impl eframe::App for PaintApp {
 
     /// Для проверок: `PAINT_EXPORT_ON_EXIT=файл.png` — сохранить холст и вывести сводку по перу.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "android")]
+        PAUSE_APP.with(|slot| slot.set(std::ptr::null_mut()));
         self.save_settings();
         self.stop_recording();
         for t in self.tabs.iter_mut().flatten() {
@@ -14065,6 +14205,13 @@ impl eframe::App for PaintApp {
         self.ppp = ctx.pixels_per_point();
         let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| FrameTimer(s, Instant::now()));
         self.ctx = Some(ctx.clone());
+        #[cfg(target_os = "android")]
+        PAUSE_APP.with(|slot| slot.set(self as *mut PaintApp));
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if self.focused && !focused {
+            self.save_on_pause();
+        }
+        self.focused = focused;
         self.poll_file_dialog();
         self.check_exit(ctx);
         self.autosave();
@@ -14884,6 +15031,7 @@ type AndroidAppHandle = ();
 #[cfg(target_os = "android")]
 pub fn run_android(app: AndroidAppHandle) -> eframe::Result<()> {
     android::init(&app);
+    winit::platform::android::set_pause_callback(pause_save_callback);
     install_panic_hook();
     let lang = std::env::var("PAINT_LANG")
         .ok()

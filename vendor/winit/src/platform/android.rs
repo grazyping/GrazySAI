@@ -198,3 +198,8 @@ pub fn last_input_source() -> i32 {
 pub fn last_input_tool() -> i32 {
     crate::platform_impl::android::last_input_tool()
 }
+
+/// Зарегистрировать синхронный обработчик паузы Android (`onPause`).
+pub fn set_pause_callback(callback: fn()) {
+    crate::platform_impl::android::set_pause_callback(callback)
+}

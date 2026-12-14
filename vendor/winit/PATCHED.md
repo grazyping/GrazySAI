@@ -17,6 +17,10 @@ winit::platform::android::last_input_tool()
 Значения — сырые Android-константы `SOURCE_*` и
 `AMOTION_EVENT_TOOL_TYPE_*`.
 
+Дополнительно Android `MainEvent::Pause` вызывает зарегистрированный
+`set_pause_callback`, а также эмитит `WindowEvent::Focused(false)`, чтобы
+приложение успело сохранить копию до остановки цикла событий.
+
 ## Сборка Android
 
 Патч подключается только для Android, через `scripts/build-android.ps1`:

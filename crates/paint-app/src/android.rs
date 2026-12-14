@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JString, JValue};
 use jni::{jni_sig, jni_str, JavaVM};
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::activity::WindowManagerFlags;
@@ -110,6 +110,36 @@ pub fn touch_source(hashed: u64) -> TouchSource {
         TouchSource::Unknown => from_device,
         other => other,
     }
+}
+
+/// Локаль из контекста Activity: `Resources.getConfiguration().getLocales().get(0)`.
+pub fn system_locale() -> Option<String> {
+    let app = APP.with(|a| a.borrow().clone())?;
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let resources = env.call_method(&activity, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
+        let config = env.call_method(&resources, jni_str!("getConfiguration"), jni_sig!("()Landroid/content/res/Configuration;"), &[])?.l()?;
+        let locales = env.call_method(&config, jni_str!("getLocales"), jni_sig!("()Landroid/os/LocaleList;"), &[])?.l()?;
+        if locales.as_raw().is_null() {
+            return Ok(None);
+        }
+        let locale = env.call_method(&locales, jni_str!("get"), jni_sig!("(I)Ljava/util/Locale;"), &[JValue::Int(0)])?.l()?;
+        if locale.as_raw().is_null() {
+            return Ok(None);
+        }
+        let tag = env.call_method(&locale, jni_str!("toLanguageTag"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if tag.as_raw().is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `toLanguageTag` returned a live `java.lang.String` reference.
+        let tag = unsafe { JString::from_raw(env, tag.into_raw()) };
+        let text = tag.try_to_string(env)?;
+        Ok((!text.is_empty()).then_some(text))
+    })
+    .ok()
+    .flatten()
 }
 
 fn input_kind_from_event(source: i32, tool: i32) -> TouchSource {

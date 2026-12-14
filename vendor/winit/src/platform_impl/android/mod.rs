@@ -38,6 +38,7 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static LAST_INPUT_SOURCE: AtomicI32 = AtomicI32::new(0);
 /// Последний MotionEvent tool type (`AMOTION_EVENT_TOOL_TYPE_*`).
 static LAST_INPUT_TOOL: AtomicI32 = AtomicI32::new(0);
+static PAUSE_CALLBACK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 pub fn last_input_source() -> i32 {
     LAST_INPUT_SOURCE.load(Ordering::Relaxed)
@@ -45,6 +46,11 @@ pub fn last_input_source() -> i32 {
 
 pub fn last_input_tool() -> i32 {
     LAST_INPUT_TOOL.load(Ordering::Relaxed)
+}
+
+/// Вызывается синхронно в `MainEvent::Pause`, до остановки события.
+pub fn set_pause_callback(callback: fn()) {
+    let _ = PAUSE_CALLBACK.set(callback);
 }
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
@@ -285,6 +291,15 @@ impl<T: 'static> EventLoop<T> {
                 MainEvent::Resume { .. } => {
                     debug!("App Resumed - is running");
                     self.running = true;
+                    if !HAS_FOCUS.swap(true, Ordering::Relaxed) {
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::Focused(true),
+                            },
+                            self.window_target(),
+                        );
+                    }
                 },
                 MainEvent::SaveState { .. } => {
                     // XXX: how to forward this state to applications?
@@ -293,7 +308,21 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::Pause => {
                     debug!("App Paused - stopped running");
+                    if let Some(callback) = PAUSE_CALLBACK.get() {
+                        callback();
+                    }
                     self.running = false;
+                    // Android не всегда присылает LostFocus; пауза тоже должна
+                    // снять фокус, чтобы приложение успело сохранить копию.
+                    if HAS_FOCUS.swap(false, Ordering::Relaxed) {
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::Focused(false),
+                            },
+                            self.window_target(),
+                        );
+                    }
                 },
                 MainEvent::Stop => {
                     // XXX: how to forward this state to applications?

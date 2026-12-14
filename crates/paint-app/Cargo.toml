@@ -41,6 +41,7 @@ x11rb = { version = "0.13", features = ["xinput"] }
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
 jni = "0.22"
+fontdb = "0.24"
 
 [lints]
 workspace = true
@@ -72,5 +73,5 @@ theme = "@android:style/Theme.NoTitleBar.Fullscreen"
 
 [package.metadata.android.application.activity]
 name = "android.app.NativeActivity"
-config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation|touchscreen|fontScale|locale|layoutDirection|colorMode"
 orientation = "sensorLandscape"
