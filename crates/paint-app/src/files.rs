@@ -75,6 +75,7 @@ pub enum Answer {
 pub(crate) struct SafResult {
     pub uri: String,
     pub name: String,
+    pub location: String,
     #[allow(dead_code, reason = "kept for future URI permission checks")]
     pub flags: i32,
 }
@@ -93,6 +94,8 @@ static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
 #[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
 static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static SAF_LOCATIONS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
 fn saf_waiters() -> &'static Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>> {
@@ -103,12 +106,17 @@ fn saf_targets() -> &'static Mutex<HashMap<PathBuf, String>> {
     SAF_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(target_os = "android")]
+fn saf_locations() -> &'static Mutex<HashMap<PathBuf, String>> {
+    SAF_LOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Вызывается Java-классом `SafActivity` после выбора документа.
 #[cfg(target_os = "android")]
-pub(crate) fn saf_result(request: i32, uri: String, name: String, flags: i32) {
+pub(crate) fn saf_result(request: i32, uri: String, name: String, location: String, flags: i32) {
     let tx = saf_waiters().lock().unwrap().remove(&request);
     if let Some(tx) = tx {
-        let _ = tx.send(Reply::Saf(SafResult { uri, name, flags }));
+        let _ = tx.send(Reply::Saf(SafResult { uri, name, location, flags }));
     }
 }
 
@@ -297,6 +305,8 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
             let _ = fs::write(&path, []);
         }
         saf_targets().lock().unwrap().insert(path.clone(), result.uri.clone());
+        let location = if result.location.is_empty() { name } else { result.location };
+        saf_locations().lock().unwrap().insert(path.clone(), location);
         return Answer::Path(path);
     }
     #[cfg(not(target_os = "android"))]
@@ -358,6 +368,18 @@ pub fn saf_flush(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Путь для строки состояния: у SAF-документа — внешнее расположение,
+/// иначе обычный путь рабочего файла.
+pub fn display_path(path: &Path) -> String {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(location) = saf_locations().lock().unwrap().get(path) {
+            return location.clone();
+        }
+    }
+    path.display().to_string()
+}
+
 /// Путь с нужным расширением (системные окна Linux его не всегда добавляют).
 pub fn with_ext(path: PathBuf, ext: &str) -> PathBuf {
     let has = path.extension().is_some_and(|e| {
@@ -417,6 +439,33 @@ fn empty_export_response_never_falls_back_to_writing() {
             Some(Answer::Cancelled) | Some(Answer::Unavailable)
         ));
     }
+}
+
+#[test]
+fn desktop_file_reply_returns_selected_path() {
+    let expected = PathBuf::from("selected.sai2");
+    let pending = test_reply(Ask::SaveAs, Some(expected.clone()));
+    assert!(matches!(pending.poll(), Some(Answer::Path(path)) if path == expected));
+}
+
+#[test]
+fn with_ext_keeps_matching_extension_and_appends_otherwise() {
+    assert_eq!(with_ext(PathBuf::from("drawing"), "sai2"), PathBuf::from("drawing.sai2"));
+    assert_eq!(with_ext(PathBuf::from("drawing.sai2"), "sai2"), PathBuf::from("drawing.sai2"));
+    assert_eq!(with_ext(PathBuf::from("photo.jpeg"), "jpg"), PathBuf::from("photo.jpeg"));
+    assert_eq!(with_ext(PathBuf::from("photo.bin"), "sai2"), PathBuf::from("photo.bin.sai2"));
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn desktop_saf_flush_without_android_mapping_is_noop() {
+    assert!(saf_flush(Path::new("not-a-saf-document.sai2")).is_ok());
+}
+
+#[test]
+fn display_path_falls_back_to_working_path_without_saf_location() {
+    let path = PathBuf::from("working.sai2");
+    assert_eq!(display_path(&path), path.display().to_string());
 }
 
 #[cfg(target_os = "android")]

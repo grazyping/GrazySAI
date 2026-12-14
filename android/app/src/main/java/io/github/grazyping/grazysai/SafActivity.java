@@ -27,7 +27,7 @@ public class SafActivity extends GameActivity {
         System.loadLibrary("grazysai");
     }
 
-    private static native void nativeSafResult(int request, String uri, String name, int flags);
+    private static native void nativeSafResult(int request, String uri, String name, String location, int flags);
     private static native void nativeSafCancel(int request);
 
     public static void open(Activity activity, int request, String mimeTypes, String suggested) {
@@ -113,7 +113,36 @@ public class SafActivity extends GameActivity {
         } catch (RuntimeException ignored) {
             // Не все провайдеры поддерживают persistable-разрешения; на время сеанса хватает выданного.
         }
-        nativeSafResult(request, uri.toString(), displayName(uri), data.getFlags());
+        nativeSafResult(request, uri.toString(), displayName(uri), displayLocation(uri), data.getFlags());
+    }
+
+    /** Человекочитаемое внешнее расположение документа; для неизвестных Provider — его имя. */
+    private String displayLocation(Uri uri) {
+        try {
+            String authority = uri.getAuthority();
+            String id = DocumentsContract.getDocumentId(uri);
+            if (id != null && !id.isEmpty()) {
+                if (id.startsWith("raw:")) {
+                    return Uri.decode(id.substring(4));
+                }
+                if (id.startsWith("/")) {
+                    return id;
+                }
+                if ("com.android.externalstorage.documents".equals(authority)) {
+                    int colon = id.indexOf(':');
+                    if (colon > 0) {
+                        String volume = id.substring(0, colon);
+                        String rest = Uri.decode(id.substring(colon + 1)).replace('\\', '/');
+                        String root = "primary".equals(volume)
+                                ? "/storage/emulated/0"
+                                : "/storage/" + volume;
+                        return rest.isEmpty() ? root : root + "/" + rest;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return displayName(uri);
     }
 
     private String displayName(Uri uri) {

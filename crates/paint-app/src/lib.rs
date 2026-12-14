@@ -4475,10 +4475,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.status = match paint_brush::save(&path, &list) {
             Ok(()) => match files::saf_flush(&path) {
-                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
-                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+                Ok(()) => trf("Сохранено: {0}", &[&files::display_path(&path)]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
             },
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         };
     }
 
@@ -5166,7 +5166,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = warnings;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                        &[&path.display(), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                        &[&files::display_path(&path), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
                     // .clip пока не записываем: первое сохранение предлагает .sai2.
@@ -5179,7 +5179,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate_all();
                     self.resume_recording();
                 }
-                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
             }
             return;
         }
@@ -5195,7 +5195,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = loaded.warnings;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                        &[&path.display(), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                        &[&files::display_path(&path), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
                     self.file = Some(path);
@@ -5207,7 +5207,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate_all();
                     self.resume_recording();
                 }
-                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
             }
             return;
         }
@@ -5225,7 +5225,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.notes = loaded.warnings;
                 self.status = trf(
                     "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                    &[&path.display(), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                    &[&files::display_path(&path), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                 );
                 self.remember_recent(&path);
                 self.file = Some(path);
@@ -5237,7 +5237,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.invalidate_all();
                 self.resume_recording();
             }
-            Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+            Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
         }
     }
 
@@ -5642,7 +5642,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         if flush_after {
             if let Err(e) = files::saf_flush(&saf_path) {
-                self.status = trf("Не удалось сохранить {0}: {1}", &[&saf_path.display(), &e]);
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&saf_path), &e]);
             }
         }
     }
@@ -5722,10 +5722,10 @@ app.open_canvas_dialog(d == "resolution")
         match result {
             Ok(()) => {
                 if let Err(e) = files::saf_flush(&path) {
-                    self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]);
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]);
                     return;
                 }
-                self.status = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
+                self.status = trf("Сохранено: {0} (за {1} с)", &[&files::display_path(&path), &format!("{:.1}", started.elapsed().as_secs_f32())]);
                 self.remember_recent(&path);
                 self.recording_saved_as(&path);
                 self.file = Some(path);
@@ -5733,7 +5733,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.canvas.clear();
                 self.had_vectors = false;
             }
-            Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         }
     }
 
@@ -5784,10 +5784,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.status = match result {
             Ok(()) => match files::saf_flush(&path) {
-                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
-                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+                Ok(()) => trf("Сохранено: {0}", &[&files::display_path(&path)]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
             },
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         };
     }
 
@@ -13491,7 +13491,7 @@ impl PaintApp {
         if let Some((_, _, path)) = &self.confirm_write {
             let mut answer = None;
             egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(path.display().to_string());
+                ui.label(files::display_path(path));
                 ui.label(tr("Такой файл уже есть — он будет заменён."));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Заменить")).clicked() {
@@ -13520,7 +13520,7 @@ impl PaintApp {
                 let path = save_target(&self.save_path);
                 let exists = path.exists();
                 if exists {
-                    ui.label(path.display().to_string());
+                    ui.label(files::display_path(&path));
                     ui.colored_label(egui::Color32::from_rgb(170, 60, 20), tr("Такой файл уже есть — он будет заменён."));
                 }
                 ui.horizontal(|ui| {
