@@ -1,0 +1,258 @@
+//! Android: пути приложения до первого обращения к настройкам.
+//!
+//! `settings::dir()` ищет `PAINT_SETTINGS`, `HOME`, `XDG_CONFIG_HOME`. На Android этих
+//! переменных нет (или `HOME=/`), а `/tmp` недоступен. Поэтому до создания окна задаём
+//! приватные каталоги приложения: настройки, восстановление, историю и плагины.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use jni::objects::{JObject, JValue};
+use jni::{jni_sig, jni_str, JavaVM};
+use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::activity::WindowManagerFlags;
+use crate::TouchSource;
+
+thread_local! {
+    static APP: RefCell<Option<AndroidApp>> = const { RefCell::new(None) };
+    static CORNERS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
+    static CORNER_TRIES: Cell<u8> = const { Cell::new(0) };
+    static TOUCH_DEVICES: RefCell<Option<HashMap<u64, TouchSource>>> = const { RefCell::new(None) };
+}
+
+/// Куда Android кладёт приватные файлы приложения (`/data/user/0/<pkg>/files`).
+fn files_dir(app: &AndroidApp) -> PathBuf {
+    app.internal_data_path().unwrap_or_else(|| {
+        // Такого не должно быть на нормальном устройстве; лучше временная папка, чем паника.
+        std::env::temp_dir().join("GrazySAI")
+    })
+}
+
+/// Задать пути и создать каталоги, которыми пользуются настройки, восстановление,
+/// история отмены и плагины.
+pub fn init(app: &AndroidApp) {
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    let files = files_dir(app);
+    let dir = files.join("GrazySAI");
+    let cache = dir.join("cache");
+    configure(&files, &cache);
+    app.set_window_flags(WindowManagerFlags::FULLSCREEN, WindowManagerFlags::empty());
+    let settings = crate::settings::dir();
+    let temp = std::env::temp_dir();
+    let mut report = format!(
+        "GrazySAI Android init\nfiles={}\nsettings={}\nsettings_dir={}\ntemp={}\n",
+        files.display(),
+        dir.join("settings.txt").display(),
+        settings.as_ref().map_or_else(|| "none".to_string(), |d| d.display().to_string()),
+        temp.display()
+    );
+    for name in ["recovery", "recordings", "thumbnails", "plugins"] {
+        report.push_str(&format!("{name}={}\n", dir.join(name).is_dir()));
+    }
+    report.push_str(&format!("history={}\n", cache.join("GrazySAI-history").is_dir()));
+    note(report.trim_end());
+}
+
+/// Радиусы системных скруглений экрана в физических пикселях:
+/// `[верх-лево, верх-право, низ-право, низ-лево]`. `0` — система не сообщила.
+pub fn corner_radii() -> [u32; 4] {
+    if let Some(r) = CORNERS.with(|c| c.get()) {
+        return r;
+    }
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return [0; 4] };
+    match read_corners(&app) {
+        Ok(Some(r)) => {
+            CORNERS.with(|c| c.set(Some(r)));
+            note(&format!("corners_px={r:?}"));
+            r
+        }
+        Ok(None) => {
+            // WindowInsets ещё не готовы: окно появляется после android_main.
+            // Пробуем ограниченное число кадров, потом считаем, что скруглений нет.
+            let n = CORNER_TRIES.with(|c| {
+                let n = c.get().saturating_add(1);
+                c.set(n);
+                n
+            });
+            if n >= 120 {
+                CORNERS.with(|c| c.set(Some([0; 4])));
+            }
+            [0; 4]
+        }
+        Err(e) => {
+            note(&format!("corners: {e}"));
+            CORNERS.with(|c| c.set(Some([0; 4])));
+            [0; 4]
+        }
+    }
+}
+
+/// Тип устройства по хешу `TouchDeviceId` из egui-winit.
+pub fn touch_source(hashed: u64) -> TouchSource {
+    let from_event = input_kind_from_event(
+        winit::platform::android::last_input_source(),
+        winit::platform::android::last_input_tool(),
+    );
+    let from_device = TOUCH_DEVICES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let map = read_touch_devices();
+            *slot = Some(map);
+        }
+        slot.as_ref().and_then(|m| m.get(&hashed).copied()).unwrap_or(TouchSource::Unknown)
+    });
+    match from_event {
+        // Android часто отдаёт тачпад как SOURCE_MOUSE, но device id остаётся тачпада.
+        TouchSource::Mouse if from_device == TouchSource::Touchpad => TouchSource::Touchpad,
+        // На всякий случай: тачпад, пришедший как обычный Touch.
+        TouchSource::Touch if from_device == TouchSource::Touchpad => TouchSource::Touchpad,
+        TouchSource::Unknown => from_device,
+        other => other,
+    }
+}
+
+fn input_kind_from_event(source: i32, tool: i32) -> TouchSource {
+    const SOURCE_MOUSE: i32 = 0x0000_2002;
+    const SOURCE_STYLUS: i32 = 0x0000_4002;
+    const SOURCE_BLUETOOTH_STYLUS: i32 = 0x0000_5001;
+    const SOURCE_TOUCHSCREEN: i32 = 0x0000_1002;
+    const SOURCE_TOUCHPAD: i32 = 0x0010_0008;
+    const TOOL_FINGER: i32 = 1;
+    const TOOL_STYLUS: i32 = 2;
+    const TOOL_MOUSE: i32 = 3;
+    const TOOL_ERASER: i32 = 4;
+    if source == SOURCE_STYLUS || source == SOURCE_BLUETOOTH_STYLUS
+        || tool == TOOL_STYLUS || tool == TOOL_ERASER
+    {
+        TouchSource::Pen
+    } else if source == SOURCE_TOUCHPAD {
+        TouchSource::Touchpad
+    } else if source == SOURCE_MOUSE {
+        TouchSource::Mouse
+    } else if source == SOURCE_TOUCHSCREEN {
+        if tool == TOOL_MOUSE { TouchSource::Mouse } else { TouchSource::Touch }
+    } else if tool == TOOL_MOUSE {
+        TouchSource::Mouse
+    } else if tool == TOOL_FINGER {
+        TouchSource::Touch
+    } else {
+        TouchSource::Unknown
+    }
+}
+
+fn input_kind(sources: i32) -> TouchSource {
+    const SOURCE_MOUSE: i32 = 0x0000_2002;
+    const SOURCE_STYLUS: i32 = 0x0000_4002;
+    const SOURCE_BLUETOOTH_STYLUS: i32 = 0x0000_5001;
+    const SOURCE_TOUCHSCREEN: i32 = 0x0000_1002;
+    const SOURCE_TOUCHPAD: i32 = 0x0010_0008;
+    let stylus = sources & (SOURCE_STYLUS | SOURCE_BLUETOOTH_STYLUS) != 0;
+    let touch = sources & SOURCE_TOUCHSCREEN != 0;
+    if stylus && touch {
+        TouchSource::Hybrid
+    } else if stylus {
+        TouchSource::Pen
+    } else if sources & SOURCE_TOUCHPAD != 0 {
+        TouchSource::Touchpad
+    } else if sources & SOURCE_MOUSE != 0 {
+        TouchSource::Mouse
+    } else if touch {
+        TouchSource::Touch
+    } else {
+        TouchSource::Unknown
+    }
+}
+
+fn read_touch_devices() -> HashMap<u64, TouchSource> {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return HashMap::new() };
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<HashMap<u64, TouchSource>> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let context = env.find_class(jni_str!("android/content/Context"))?;
+        let service = env.get_static_field(&context, jni_str!("INPUT_SERVICE"), jni_sig!("Ljava/lang/String;"))?.l()?;
+        let manager = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::Object(&service)])?.l()?;
+        let mut map = HashMap::new();
+        if manager.as_raw().is_null() {
+            return Ok(map);
+        }
+        for id in 0..64i32 {
+            let device = env.call_method(&manager, jni_str!("getInputDevice"), jni_sig!("(I)Landroid/view/InputDevice;"), &[JValue::Int(id)])?.l()?;
+            if device.as_raw().is_null() {
+                continue;
+            }
+            let sources = env.call_method(&device, jni_str!("getSources"), jni_sig!("()I"), &[])?.i()?;
+            map.insert(eframe::egui::epaint::util::hash(id), input_kind(sources));
+        }
+        Ok(map)
+    })
+    .unwrap_or_else(|e: jni::errors::Error| {
+        note(&format!("touch devices: {e}"));
+        HashMap::new()
+    })
+}
+
+fn read_corners(app: &AndroidApp) -> jni::errors::Result<Option<[u32; 4]>> {
+    // SAFETY: `vm_as_ptr` returns the valid JavaVM for this `AndroidApp`; the thread is the
+    // activity's UI thread and `activity_as_ptr` is a JNI global reference valid while `app` lives.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| {
+        let sdk_class = env.find_class(jni_str!("android/os/Build$VERSION"))?;
+        let sdk = env.get_static_field(&sdk_class, jni_str!("SDK_INT"), jni_sig!("I"))?.i()?;
+        if sdk < 31 {
+            return Ok(Some([0; 4]));
+        }
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let window = env.call_method(&activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+        let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+        let insets = env.call_method(&decor, jni_str!("getRootWindowInsets"), jni_sig!("()Landroid/view/WindowInsets;"), &[])?.l()?;
+        if insets.as_raw().is_null() {
+            return Ok(None);
+        }
+        let mut out = [0u32; 4];
+        for (pos, slot) in out.iter_mut().enumerate() {
+            let corner = env.call_method(&insets, jni_str!("getRoundedCorner"), jni_sig!("(I)Landroid/view/RoundedCorner;"), &[JValue::Int(pos as i32)])?.l()?;
+            if corner.as_raw().is_null() {
+                continue;
+            }
+            let radius = env.call_method(&corner, jni_str!("getRadius"), jni_sig!("()I"), &[])?.i()?;
+            *slot = radius.max(0) as u32;
+        }
+        Ok(Some(out))
+    })
+}
+
+/// Отдельно от `AndroidApp`, чтобы пути можно было проверить и без окна.
+fn configure(files: &Path, cache: &Path) {
+    let dir = files.join("GrazySAI");
+    for d in [
+        dir.clone(),
+        dir.join("recovery"),
+        dir.join("recordings"),
+        dir.join("thumbnails"),
+        dir.join("plugins"),
+        cache.to_path_buf(),
+        cache.join("GrazySAI-history"),
+    ] {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::env::set_var("PAINT_SETTINGS", dir.join("settings.txt"));
+    std::env::set_var("HOME", files);
+    std::env::set_var("TMPDIR", cache);
+    // Обновление с GitHub на Android не поддерживается: нет curl/tar и нельзя
+    // заменить работающий APK. Проверку выключаем до отдельного решения.
+    std::env::set_var("PAINT_UPDATE_CHECK", "off");
+    std::env::set_var("PAINT_NATIVE_DIALOGS", "off");
+}
+
+/// Строка в `startup.log` папки настроек: её можно прочитать через `adb shell run-as`.
+pub fn note(line: &str) {
+    let Some(dir) = crate::settings::dir() else { return };
+    let path = dir.join("startup.log");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{line}"));
+}

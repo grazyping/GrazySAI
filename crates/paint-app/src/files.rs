@@ -62,6 +62,11 @@ pub enum Answer {
 }
 
 pub fn native() -> bool {
+    // На Android нет xdg-portal и проводника Windows: верхний уровень показывает
+    // встроенный ввод пути/обозреватель, пока не добавлен SAF.
+    if cfg!(target_os = "android") {
+        return false;
+    }
     std::env::var("PAINT_NATIVE_DIALOGS").map_or(true, |v| v != "off")
 }
 
@@ -132,29 +137,37 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
             )],
         ),
     };
-    let kind = ask.clone();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let mut d = rfd::FileDialog::new().set_title(title);
-        for (label, exts) in &filters {
-            d = d.add_filter(label, exts);
-        }
-        if let Some(dir) = dir {
-            d = d.set_directory(dir);
-        }
-        let picked = match kind {
-            Ask::LibraryAdd => d.pick_files(),
-            Ask::Open | Ask::Reference | Ask::Tip | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) => d.pick_file().map(|p| vec![p]),
-            _ => {
-                if let Some(n) = name {
-                    d = d.set_file_name(n);
-                }
-                d.save_file().map(|p| vec![p])
+    #[cfg(not(target_os = "android"))]
+    {
+        let kind = ask.clone();
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new().set_title(title);
+            for (label, exts) in &filters {
+                d = d.add_filter(label, exts);
             }
-        };
-        let _ = tx.send(picked);
-        ctx.request_repaint();
-    });
+            if let Some(dir) = dir {
+                d = d.set_directory(dir);
+            }
+            let picked = match kind {
+                Ask::LibraryAdd => d.pick_files(),
+                Ask::Open | Ask::Reference | Ask::Tip | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) => d.pick_file().map(|p| vec![p]),
+                _ => {
+                    if let Some(n) = name {
+                        d = d.set_file_name(n);
+                    }
+                    d.save_file().map(|p| vec![p])
+                }
+            };
+            let _ = tx.send(picked);
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Ответ «системного окна нет»: `Pending::poll` увидит закрытый канал.
+        let _ = (title, filters, dir, name, ask.clone(), ctx, tx);
+    }
     Pending { ask, rx, started: Instant::now() }
 }
 

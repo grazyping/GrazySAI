@@ -2354,6 +2354,7 @@ dependencies = [
  "egui-phosphor",
  "egui_dock",
  "glam",
+ "jni",
  "paint-3d",
  "paint-brush",
  "paint-core",
@@ -2366,6 +2367,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+ "winit",
  "x11rb",
 ]
 
