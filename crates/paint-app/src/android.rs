@@ -114,6 +114,14 @@ pub fn touch_source(hashed: u64) -> TouchSource {
     }
 }
 
+/// Источник последнего MotionEvent без Touch-события (мышь/тачпад/перо).
+pub fn current_source() -> TouchSource {
+    input_kind_from_event(
+        winit::platform::android::last_input_source(),
+        winit::platform::android::last_input_tool(),
+    )
+}
+
 /// Локаль из контекста Activity: `Resources.getConfiguration().getLocales().get(0)`.
 pub fn system_locale() -> Option<String> {
     let app = APP.with(|a| a.borrow().clone())?;
@@ -142,6 +150,23 @@ pub fn system_locale() -> Option<String> {
     })
     .ok()
     .flatten()
+}
+
+pub fn stylus_tilt() -> f32 {
+    winit::platform::android::last_stylus_tilt()
+}
+
+pub fn stylus_orientation() -> f32 {
+    winit::platform::android::last_stylus_orientation()
+}
+
+#[allow(dead_code, reason = "exposed for brush/tool shortcuts")]
+pub fn stylus_buttons() -> i32 {
+    winit::platform::android::last_stylus_buttons()
+}
+
+pub fn stylus_eraser() -> bool {
+    winit::platform::android::last_stylus_eraser()
 }
 
 fn saf_call(request: jint, open: bool, mime: &str, name: &str) -> bool {
@@ -224,6 +249,15 @@ pub fn saf_copy_to_path(uri: &str, path: &std::path::Path) -> Result<(), String>
 
 pub fn saf_copy_from_path(uri: &str, path: &std::path::Path) -> Result<(), String> {
     saf_copy(uri, &path.to_string_lossy(), false)
+}
+
+/// Повторно показать системную клавиатуру для активной GameActivity IME.
+pub fn show_soft_input() {
+    APP.with(|a| {
+        if let Some(app) = a.borrow().as_ref() {
+            app.show_soft_input(true);
+        }
+    });
 }
 
 /// JNI-колбэк `SafActivity.nativeSafResult`.

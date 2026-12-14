@@ -1,7 +1,6 @@
 package io.github.grazyping.grazysai;
 
 import android.app.Activity;
-import android.app.NativeActivity;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -17,8 +16,10 @@ import java.io.OutputStream;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** NativeActivity с системным SAF-пикером и возвратом результата в Rust. */
-public class SafActivity extends NativeActivity {
+import com.google.androidgamesdk.GameActivity;
+
+/** GameActivity с системным SAF-пикером и возвратом результата в Rust. */
+public class SafActivity extends GameActivity {
     private static final Map<Integer, String> SAVE_NAMES = new ConcurrentHashMap<>();
 
     static {

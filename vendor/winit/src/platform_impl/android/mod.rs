@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    Axis, Button, ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, Source,
+    TextInputAction, ToolType,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -26,6 +29,8 @@ use crate::window::{
 };
 
 mod keycodes;
+mod ime;
+use ime::ImeState;
 
 pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
@@ -38,6 +43,10 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static LAST_INPUT_SOURCE: AtomicI32 = AtomicI32::new(0);
 /// Последний MotionEvent tool type (`AMOTION_EVENT_TOOL_TYPE_*`).
 static LAST_INPUT_TOOL: AtomicI32 = AtomicI32::new(0);
+static LAST_STYLUS_TILT: AtomicI32 = AtomicI32::new(0);
+static LAST_STYLUS_ORIENTATION: AtomicI32 = AtomicI32::new(0);
+static LAST_STYLUS_BUTTONS: AtomicI32 = AtomicI32::new(0);
+static LAST_STYLUS_ERASER: AtomicBool = AtomicBool::new(false);
 static PAUSE_CALLBACK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 pub fn last_input_source() -> i32 {
@@ -46,6 +55,22 @@ pub fn last_input_source() -> i32 {
 
 pub fn last_input_tool() -> i32 {
     LAST_INPUT_TOOL.load(Ordering::Relaxed)
+}
+
+pub fn last_stylus_tilt() -> f32 {
+    f32::from_bits(LAST_STYLUS_TILT.load(Ordering::Relaxed) as u32)
+}
+
+pub fn last_stylus_orientation() -> f32 {
+    f32::from_bits(LAST_STYLUS_ORIENTATION.load(Ordering::Relaxed) as u32)
+}
+
+pub fn last_stylus_buttons() -> i32 {
+    LAST_STYLUS_BUTTONS.load(Ordering::Relaxed)
+}
+
+pub fn last_stylus_eraser() -> bool {
+    LAST_STYLUS_ERASER.load(Ordering::Relaxed)
 }
 
 /// Вызывается синхронно в `MainEvent::Pause`, до остановки события.
@@ -162,6 +187,8 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    mouse_position: PhysicalPosition<f64>,
+    mouse_buttons: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +226,7 @@ impl<T: 'static> EventLoop<T> {
                         &redraw_flag,
                         android_app.create_waker(),
                     ),
+                    ime: Arc::new(Mutex::new(ImeState::default())),
                 },
                 _marker: PhantomData,
             },
@@ -211,6 +239,8 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            mouse_position: PhysicalPosition { x: 0.0, y: 0.0 },
+            mouse_buttons: 0,
         })
     }
 
@@ -225,6 +255,17 @@ impl<T: 'static> EventLoop<T> {
         let mut resized = false;
 
         callback(event::Event::NewEvents(cause), self.window_target());
+
+        let ime_notifications = self.window_target.p.ime.lock().unwrap().take_notifications();
+        for event in ime_notifications {
+            callback(
+                event::Event::WindowEvent {
+                    window_id: window::WindowId(WindowId),
+                    event: event::WindowEvent::Ime(event),
+                },
+                self.window_target(),
+            );
+        }
 
         if let Some(event) = main_event {
             trace!("Handling main event {:?}", event);
@@ -419,6 +460,72 @@ impl<T: 'static> EventLoop<T> {
                 LAST_INPUT_SOURCE.store(u32::from(motion_event.source()) as i32, Ordering::Relaxed);
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+                let source = motion_event.source();
+                let first_pointer = motion_event.pointer_at_index(motion_event.pointer_index());
+                if source == Source::Mouse || source == Source::MouseRelative || first_pointer.tool_type() == ToolType::Mouse {
+                    self.mouse_position = PhysicalPosition {
+                        x: first_pointer.x() as f64,
+                        y: first_pointer.y() as f64,
+                    };
+                    let position = self.mouse_position;
+                    match motion_event.action() {
+                        MotionAction::Move
+                        | MotionAction::Down
+                        | MotionAction::Up
+                        | MotionAction::HoverEnter
+                        | MotionAction::HoverMove => {
+                            let event = event::Event::WindowEvent {
+                                window_id,
+                                event: event::WindowEvent::CursorMoved { device_id, position },
+                            };
+                            callback(event, self.window_target());
+                        },
+                        MotionAction::Scroll => {
+                            let event = event::Event::WindowEvent {
+                                window_id,
+                                event: event::WindowEvent::MouseWheel {
+                                    device_id,
+                                    delta: event::MouseScrollDelta::LineDelta(
+                                        -first_pointer.axis_value(Axis::Hscroll),
+                                        first_pointer.axis_value(Axis::Vscroll),
+                                    ),
+                                    phase: event::TouchPhase::Moved,
+                                },
+                            };
+                            callback(event, self.window_target());
+                        },
+                        _ => {},
+                    }
+                    let buttons = match motion_event.action() {
+                        MotionAction::Cancel => 0,
+                        _ => motion_event.button_state().0,
+                    };
+                    let changed = buttons ^ self.mouse_buttons;
+                    self.mouse_buttons = buttons;
+                    for (android_button, button) in [
+                        (Button::Primary, event::MouseButton::Left),
+                        (Button::Secondary, event::MouseButton::Right),
+                        (Button::Tertiary, event::MouseButton::Middle),
+                        (Button::Back, event::MouseButton::Back),
+                        (Button::Forward, event::MouseButton::Forward),
+                    ] {
+                        let bit = u32::from(android_button);
+                        if changed & bit == 0 {
+                            continue;
+                        }
+                        let state = if buttons & bit != 0 {
+                            event::ElementState::Pressed
+                        } else {
+                            event::ElementState::Released
+                        };
+                        let event = event::Event::WindowEvent {
+                            window_id,
+                            event: event::WindowEvent::MouseInput { device_id, state, button },
+                        };
+                        callback(event, self.window_target());
+                    }
+                    return input_status;
+                }
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
@@ -446,6 +553,10 @@ impl<T: 'static> EventLoop<T> {
 
                     for pointer in pointers {
                         LAST_INPUT_TOOL.store(u32::from(pointer.tool_type()) as i32, Ordering::Relaxed);
+                        LAST_STYLUS_TILT.store(pointer.axis_value(Axis::Tilt).to_bits() as i32, Ordering::Relaxed);
+                        LAST_STYLUS_ORIENTATION.store(pointer.axis_value(Axis::Orientation).to_bits() as i32, Ordering::Relaxed);
+                        LAST_STYLUS_BUTTONS.store(motion_event.button_state().0 as i32, Ordering::Relaxed);
+                        LAST_STYLUS_ERASER.store(pointer.tool_type() == ToolType::Eraser, Ordering::Relaxed);
                         let location =
                             PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
                         trace!(
@@ -464,6 +575,21 @@ impl<T: 'static> EventLoop<T> {
                         };
                         callback(event, self.window_target());
                     }
+                }
+            },
+            InputEvent::TextEvent(state) => {
+                let events = {
+                    let mut ime = self.window_target.p.ime.lock().unwrap();
+                    ime.update(state)
+                };
+                for event in events {
+                    callback(
+                        event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::Ime(event),
+                        },
+                        self.window_target(),
+                    );
                 }
             },
             InputEvent::KeyEvent(key) => {
@@ -701,6 +827,7 @@ pub struct ActiveEventLoop {
     control_flow: Cell<ControlFlow>,
     exit: Cell<bool>,
     redraw_requester: RedrawRequester,
+    ime: Arc<Mutex<ImeState>>,
 }
 
 impl ActiveEventLoop {
@@ -821,6 +948,7 @@ pub struct PlatformSpecificWindowAttributes;
 pub(crate) struct Window {
     app: AndroidApp,
     redraw_requester: RedrawRequester,
+    ime: Arc<Mutex<ImeState>>,
 }
 
 impl Window {
@@ -830,7 +958,11 @@ impl Window {
     ) -> Result<Self, error::OsError> {
         // FIXME this ignores requested window attributes
 
-        Ok(Self { app: el.app.clone(), redraw_requester: el.redraw_requester.clone() })
+        Ok(Self {
+            app: el.app.clone(),
+            redraw_requester: el.redraw_requester.clone(),
+            ime: el.ime.clone(),
+        })
     }
 
     pub(crate) fn maybe_queue_on_main(&self, f: impl FnOnce(&Self) + Send + 'static) {
@@ -961,10 +1093,19 @@ impl Window {
 
     pub fn set_ime_allowed(&self, allowed: bool) {
         if allowed {
+            self.ime.lock().unwrap().enable();
+            self.app.set_ime_editor_info(
+                InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_FLAG_MULTI_LINE,
+                TextInputAction::None,
+                ImeOptions::empty(),
+            );
+            self.app.set_text_input_state(Default::default());
             self.app.show_soft_input(true);
         } else {
+            self.ime.lock().unwrap().disable();
             self.app.hide_soft_input(true);
         }
+        self.redraw_requester.request_redraw();
     }
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}

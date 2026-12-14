@@ -199,6 +199,22 @@ pub fn last_input_tool() -> i32 {
     crate::platform_impl::android::last_input_tool()
 }
 
+pub fn last_stylus_tilt() -> f32 {
+    crate::platform_impl::android::last_stylus_tilt()
+}
+
+pub fn last_stylus_orientation() -> f32 {
+    crate::platform_impl::android::last_stylus_orientation()
+}
+
+pub fn last_stylus_buttons() -> i32 {
+    crate::platform_impl::android::last_stylus_buttons()
+}
+
+pub fn last_stylus_eraser() -> bool {
+    crate::platform_impl::android::last_stylus_eraser()
+}
+
 /// Зарегистрировать синхронный обработчик паузы Android (`onPause`).
 pub fn set_pause_callback(callback: fn()) {
     crate::platform_impl::android::set_pause_callback(callback)

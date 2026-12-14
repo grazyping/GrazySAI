@@ -1573,6 +1573,8 @@ struct PaintApp {
     touch_gesture: bool,
     /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
     focused: bool,
+    /// Показана ли системная экранная клавиатура.
+    ime_open: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
     /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
@@ -1953,6 +1955,7 @@ impl PaintApp {
             active_touches: HashSet::new(),
             touch_gesture: false,
             focused: true,
+            ime_open: false,
             touch_source: TouchSource::Unknown,
             stroke_by_touch: false,
             stroke_by_finger: false,
@@ -3250,6 +3253,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Набор идёт прямо на холсте, настройки — на панели инструмента.
     fn begin_text(&mut self, x: f64, y: f64) {
         use paint_formats::sai2_text;
+        #[cfg(target_os = "android")]
+        self.reshow_text_ime();
         self.ensure_text_font();
         if let Some(i) = self.text_edit.as_ref().and_then(|e| text_hit(&self.text_now(e), x, y)) {
             if let Some(e) = self.text_edit.as_mut() {
@@ -3288,6 +3293,17 @@ app.open_canvas_dialog(d == "resolution")
         self.after_structure_quiet(keys);
         self.text_edit = Some(TextEditing { path, x, y, text: String::new(), caret: 0, created: true, orig: None, base: None, changed: false });
         self.text_refresh();
+    }
+
+    /// Повторный тычок по холсту должен заново поднять клавиатуру, даже если
+    /// текстовая правка не закрывалась после системного «назад».
+    #[cfg(target_os = "android")]
+    fn reshow_text_ime(&mut self) {
+        android::show_soft_input();
+        if let Some(ctx) = self.ctx.as_ref() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::IMEAllowed(true));
+        }
+        self.ime_open = true;
     }
 
     /// Надпись, как она выглядит сейчас: текст правки и настройки панели.
@@ -3390,6 +3406,14 @@ app.open_canvas_dialog(d == "resolution")
         let byte = |t: &str, c: usize| t.char_indices().nth(c).map_or(t.len(), |(b, _)| b);
         for ev in events {
             match ev {
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    if !t.is_empty() {
+                        let at = byte(&e.text, e.caret);
+                        e.text.insert_str(at, &t);
+                        e.caret += t.chars().count();
+                        changed = true;
+                    }
+                }
                 egui::Event::Text(t) | egui::Event::Paste(t) => {
                     let t: String = t.chars().filter(|c| !c.is_control() || *c == '\n').collect();
                     if !t.is_empty() {
@@ -6208,13 +6232,38 @@ app.open_canvas_dialog(d == "resolution")
         });
         // наклон и поворот пера — для динамики кисти
         if let Some(live) = self.live.as_mut() {
-            live.stroke.pen = if fresh.is_some() { pose } else { [0.0; 3] };
+            if fresh.is_some() {
+                live.stroke.pen = pose;
+            } else {
+                #[cfg(target_os = "android")]
+                if self.touch_source == TouchSource::Pen {
+                    live.stroke.pen = [android::stylus_tilt(), android::stylus_orientation(), 0.0];
+                } else {
+                    live.stroke.pen = [0.0; 3];
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    live.stroke.pen = [0.0; 3];
+                }
+            }
         }
         let m = self.opts.min_pressure;
         let gate = |p: f32| ((p - m) / (1.0 - m)).max(0.0);
         let (raw, pressure, eraser, source) = match (fresh, self.touch_force) {
             (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "WinTab" { tr("перо (WinTab)") } else { tr("перо (XInput 2)") }),
-            (None, Some(f)) if self.touch_down || (self.stroke_by_touch && (self.live.is_some() || self.line_stroke.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some())) => (f, gate(self.opts.pressure_curve.apply(f)), false, self.touch_source_name()),
+            (None, Some(f)) if self.touch_down || (self.stroke_by_touch && (self.live.is_some() || self.line_stroke.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some())) => {
+                let eraser = {
+                    #[cfg(target_os = "android")]
+                    {
+                        self.touch_source == TouchSource::Pen && android::stylus_eraser()
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        false
+                    }
+                };
+                (f, gate(self.opts.pressure_curve.apply(f)), eraser, self.touch_source_name())
+            },
             _ => (1.0, 1.0, false, if self.touch_source == TouchSource::Unknown { tr("мышь") } else { self.touch_source_name() }),
         };
         // нажим слабее порога — перо будто не касается (мышь не в счёт)
@@ -11495,6 +11544,13 @@ app.open_canvas_dialog(d == "resolution")
             // Мышь/тачпад без отдельных Touch-событий: источник по device id недоступен.
             self.touch_source = TouchSource::Pointer;
         }
+        #[cfg(target_os = "android")]
+        if touches.is_empty() {
+            let source = android::current_source();
+            if source != TouchSource::Unknown {
+                self.touch_source = source;
+            }
+        }
         // указатель над окном поверх холста (опорная картинка, «История», диалоги): колесо и
         // нажатие — этому окну, не холсту; начатый мазок отпускается как обычно
         let covered = pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
@@ -14224,6 +14280,14 @@ impl eframe::App for PaintApp {
         self.ctx = Some(ctx.clone());
         #[cfg(target_os = "android")]
         PAUSE_APP.with(|slot| slot.set(self as *mut PaintApp));
+        #[cfg(target_os = "android")]
+        {
+            let want_ime = self.text_edit.is_some() || ctx.wants_keyboard_input();
+            if want_ime != self.ime_open {
+                ctx.send_viewport_cmd(egui::ViewportCommand::IMEAllowed(want_ime));
+                self.ime_open = want_ime;
+            }
+        }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.focused && !focused {
             self.save_on_pause();

@@ -18,7 +18,7 @@ paint-core = { path = "../paint-core" }
 paint-formats = { path = "../paint-formats" }
 paint-3d = { path = "../paint-3d" }
 glam = "0.34"
-eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence", "android-native-activity"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence", "android-game-activity"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 pollster = "0.3"
 paint-brush = { path = "../paint-brush" }
@@ -39,7 +39,7 @@ raw-window-handle = "0.6"
 x11rb = { version = "0.13", features = ["xinput"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-game-activity"] }
 jni = "0.22"
 fontdb = "0.24"
 
