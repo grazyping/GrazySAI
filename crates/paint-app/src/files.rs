@@ -366,7 +366,17 @@ fn mime_for(ext: &str) -> &'static str {
         "tif" | "tiff" => "image/tiff",
         "gif" => "image/gif",
         "ora" => "image/openraster",
-        "psd" | "psb" | "sai2" | "sai" | "clip" => "application/octet-stream",
+        // Нестандартные расширения: Provider ищет их в MimeTypeMap и для
+        // application/octet-stream подставляет .bin. Для неизвестного
+        // application/x-* расширение из EXTRA_TITLE сохраняется.
+        "sai2" => "application/x-sai2",
+        "sai" => "application/x-sai",
+        "clip" => "application/x-clip",
+        "psd" => "application/x-psd",
+        "psb" => "application/x-psb",
+        "gsbrush" => "application/x-gsbrush",
+        "gsbrushes" => "application/x-gsbrushes",
+        "gsplugin" => "application/x-gsplugin",
         "zip" => "application/zip",
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
@@ -384,5 +394,22 @@ pub fn test_reply(ask: Ask, path: Option<PathBuf>) -> Pending {
 fn empty_export_response_never_falls_back_to_writing() {
     for ask in [Ask::Export("png"), Ask::AnimExport(0), Ask::RecordExport(false), Ask::SaveBrush(0)] {
         assert!(matches!(test_reply(ask, None).poll(), Some(Answer::Cancelled)));
+    }
+}
+
+#[test]
+fn custom_save_formats_use_unregistered_mime_types() {
+    for (ext, mime) in [
+        ("sai2", "application/x-sai2"),
+        ("sai", "application/x-sai"),
+        ("clip", "application/x-clip"),
+        ("psd", "application/x-psd"),
+        ("psb", "application/x-psb"),
+        ("gsbrush", "application/x-gsbrush"),
+        ("gsbrushes", "application/x-gsbrushes"),
+        ("gsplugin", "application/x-gsplugin"),
+    ] {
+        assert_eq!(mime_for(ext), mime);
+        assert_ne!(mime_for(ext), "application/octet-stream");
     }
 }

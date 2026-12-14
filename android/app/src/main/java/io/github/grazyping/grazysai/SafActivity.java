@@ -8,6 +8,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.util.Log;
 
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -82,14 +83,27 @@ public class SafActivity extends GameActivity {
             return;
         }
         String wanted = SAVE_NAMES.remove(request);
-        if (wanted != null && !wanted.isEmpty() && !wanted.equals(displayName(uri))) {
-            try {
-                Uri renamed = DocumentsContract.renameDocument(getContentResolver(), uri, wanted);
-                if (renamed != null) {
-                    uri = renamed;
+        if (wanted != null && !wanted.isEmpty()) {
+            String actual = displayName(uri);
+            if (!wanted.equals(actual)) {
+                if (!canRename(uri)) {
+                    Log.w("GrazySAI", "SAF provider does not support rename: " + actual);
+                } else {
+                    try {
+                        Uri renamed = DocumentsContract.renameDocument(getContentResolver(), uri, wanted);
+                        if (renamed != null) {
+                            uri = renamed;
+                            String after = displayName(uri);
+                            if (!wanted.equals(after)) {
+                                Log.w("GrazySAI", "SAF rename left name " + after + ", wanted " + wanted);
+                            }
+                        } else {
+                            Log.w("GrazySAI", "SAF rename returned null for " + actual);
+                        }
+                    } catch (Exception e) {
+                        Log.w("GrazySAI", "SAF rename failed for " + actual, e);
+                    }
                 }
-            } catch (Exception ignored) {
-                // Провайдер может не поддерживать переименование; содержимое всё равно сохранится.
             }
         }
         try {
@@ -118,6 +132,21 @@ public class SafActivity extends GameActivity {
         }
         String last = uri.getLastPathSegment();
         return last == null || last.isEmpty() ? "document" : last;
+    }
+
+    /** Проверить флаг Provider; если флаги недоступны — попробовать переименовать. */
+    private boolean canRename(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{DocumentsContract.Document.COLUMN_FLAGS}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS);
+                if (i >= 0) {
+                    return (c.getInt(i) & DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0;
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return true;
     }
 
     /** Скопировать выбранный URI в обычный файл; null — успех, иначе текст ошибки. */
