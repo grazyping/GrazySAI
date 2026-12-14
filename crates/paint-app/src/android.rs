@@ -8,8 +8,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JString, JValue};
 use jni::{jni_sig, jni_str, JavaVM};
+use jni::sys::jint;
+use jni::EnvUnowned;
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::activity::WindowManagerFlags;
 use crate::TouchSource;
@@ -140,6 +142,121 @@ pub fn system_locale() -> Option<String> {
     })
     .ok()
     .flatten()
+}
+
+fn saf_call(request: jint, open: bool, mime: &str, name: &str) -> bool {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return false };
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    match vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        let mime: JObject = env.new_string(mime)?.into();
+        let name: JObject = env.new_string(name)?.into();
+        let method = if open { jni_str!("open") } else { jni_str!("save") };
+        env.call_static_method(
+            &class,
+            method,
+            jni_sig!("(Landroid/app/Activity;ILjava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Int(request), JValue::Object(&mime), JValue::Object(&name)],
+        )?;
+        Ok(true)
+    }) {
+        Ok(ok) => ok,
+        Err(e) => {
+            note(&format!("SAF start: {e}"));
+            false
+        }
+    }
+}
+
+fn saf_class<'local>(env: &mut jni::Env<'local>, activity: &JObject<'_>) -> jni::errors::Result<JClass<'local>> {
+    let loader = env.call_method(activity, jni_str!("getClassLoader"), jni_sig!("()Ljava/lang/ClassLoader;"), &[])?.l()?;
+    let name: JObject = env.new_string("io.github.grazyping.grazysai.SafActivity")?.into();
+    let class = env.call_method(
+        &loader,
+        jni_str!("loadClass"),
+        jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+        &[JValue::Object(&name)],
+    )?.l()?;
+    // SAFETY: `loadClass` returned a live `java.lang.Class` reference.
+    Ok(unsafe { JClass::from_raw(env, class.into_raw()) })
+}
+
+pub fn saf_open(request: i32, mime: &str, name: &str) -> bool {
+    saf_call(request, true, mime, name)
+}
+
+pub fn saf_save(request: i32, mime: &str, name: &str) -> bool {
+    saf_call(request, false, mime, name)
+}
+
+fn saf_copy(uri: &str, path: &str, to_path: bool) -> Result<(), String> {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return Err("no Android activity".into()) };
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Result<(), String>> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        let uri: JObject = env.new_string(uri)?.into();
+        let path: JObject = env.new_string(path)?.into();
+        let method = if to_path { jni_str!("copyToPath") } else { jni_str!("copyFromPath") };
+        let out = env.call_static_method(
+            &class,
+            method,
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+            &[JValue::Object(&activity), JValue::Object(&uri), JValue::Object(&path)],
+        )?.l()?;
+        if out.as_raw().is_null() {
+            return Ok(Ok(()));
+        }
+        let out = unsafe { JString::from_raw(env, out.into_raw()) };
+        let text = out.try_to_string(env)?;
+        Ok(if text.is_empty() { Ok(()) } else { Err(text) })
+    })
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
+}
+
+pub fn saf_copy_to_path(uri: &str, path: &std::path::Path) -> Result<(), String> {
+    saf_copy(uri, &path.to_string_lossy(), true)
+}
+
+pub fn saf_copy_from_path(uri: &str, path: &std::path::Path) -> Result<(), String> {
+    saf_copy(uri, &path.to_string_lossy(), false)
+}
+
+/// JNI-колбэк `SafActivity.nativeSafResult`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafResult(
+    mut env: EnvUnowned,
+    _class: JClass,
+    request: jint,
+    uri: JString,
+    name: JString,
+    flags: jint,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        let uri = uri.try_to_string(env).unwrap_or_default();
+        let name = name.try_to_string(env).unwrap_or_default();
+        if uri.is_empty() {
+            crate::files::saf_cancel(request);
+        } else {
+            crate::files::saf_result(request, uri, name, flags);
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+/// JNI-колбэк `SafActivity.nativeSafCancel`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafCancel(
+    _env: EnvUnowned,
+    _class: JClass,
+    request: jint,
+) {
+    crate::files::saf_cancel(request);
 }
 
 fn input_kind_from_event(source: i32, tool: i32) -> TouchSource {

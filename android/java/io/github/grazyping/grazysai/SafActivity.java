@@ -1,0 +1,157 @@
+package io.github.grazyping.grazysai;
+
+import android.app.Activity;
+import android.app.NativeActivity;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** NativeActivity с системным SAF-пикером и возвратом результата в Rust. */
+public class SafActivity extends NativeActivity {
+    private static final Map<Integer, String> SAVE_NAMES = new ConcurrentHashMap<>();
+
+    static {
+        System.loadLibrary("grazysai");
+    }
+
+    private static native void nativeSafResult(int request, String uri, String name, int flags);
+    private static native void nativeSafCancel(int request);
+
+    public static void open(Activity activity, int request, String mimeTypes, String suggested) {
+        activity.runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            if (mimeTypes != null && !mimeTypes.isEmpty()) {
+                String[] parts = mimeTypes.split(",");
+                if (parts.length == 1) {
+                    intent.setType(parts[0]);
+                } else {
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, parts);
+                }
+            }
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try {
+                activity.startActivityForResult(intent, request);
+            } catch (RuntimeException e) {
+                nativeSafCancel(request);
+            }
+        });
+    }
+
+    public static void save(Activity activity, int request, String mimeType, String suggested) {
+        SAVE_NAMES.put(request, suggested);
+        activity.runOnUiThread(() -> {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(mimeType == null || mimeType.isEmpty() ? "application/octet-stream" : mimeType);
+            if (suggested != null && !suggested.isEmpty()) {
+                intent.putExtra(Intent.EXTRA_TITLE, suggested);
+            }
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try {
+                activity.startActivityForResult(intent, request);
+            } catch (RuntimeException e) {
+                nativeSafCancel(request);
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        Uri uri = data == null ? null : data.getData();
+        if (result != RESULT_OK || uri == null) {
+            SAVE_NAMES.remove(request);
+            nativeSafCancel(request);
+            return;
+        }
+        String wanted = SAVE_NAMES.remove(request);
+        if (wanted != null && !wanted.isEmpty() && !wanted.equals(displayName(uri))) {
+            try {
+                Uri renamed = DocumentsContract.renameDocument(getContentResolver(), uri, wanted);
+                if (renamed != null) {
+                    uri = renamed;
+                }
+            } catch (Exception ignored) {
+                // Провайдер может не поддерживать переименование; содержимое всё равно сохранится.
+            }
+        }
+        try {
+            int flags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            getContentResolver().takePersistableUriPermission(uri, flags);
+        } catch (RuntimeException ignored) {
+            // Не все провайдеры поддерживают persistable-разрешения; на время сеанса хватает выданного.
+        }
+        nativeSafResult(request, uri.toString(), displayName(uri), data.getFlags());
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0) {
+                    String name = c.getString(i);
+                    if (name != null && !name.isEmpty()) {
+                        return name;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return last == null || last.isEmpty() ? "document" : last;
+    }
+
+    /** Скопировать выбранный URI в обычный файл; null — успех, иначе текст ошибки. */
+    public static String copyToPath(Context context, String uri, String path) {
+        try (InputStream in = context.getContentResolver().openInputStream(Uri.parse(uri));
+             OutputStream out = new FileOutputStream(path)) {
+            if (in == null) {
+                return "input stream is null";
+            }
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return null;
+        } catch (Exception e) {
+            return e.toString();
+        }
+    }
+
+    /** Скопировать обычный файл в URI, созданный ACTION_CREATE_DOCUMENT; null — успех. */
+    public static String copyFromPath(Context context, String uri, String path) {
+        try (InputStream in = new FileInputStream(path);
+             OutputStream out = context.getContentResolver().openOutputStream(Uri.parse(uri), "wt")) {
+            if (out == null) {
+                return "output stream is null";
+            }
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return null;
+        } catch (Exception e) {
+            return e.toString();
+        }
+    }
+}

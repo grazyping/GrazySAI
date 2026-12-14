@@ -68,10 +68,10 @@ target_sdk_version = 36
 
 [package.metadata.android.application]
 label = "GrazySAI"
-has_code = false
+has_code = true
 theme = "@android:style/Theme.NoTitleBar.Fullscreen"
 
 [package.metadata.android.application.activity]
-name = "android.app.NativeActivity"
+name = "io.github.grazyping.grazysai.SafActivity"
 config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation|touchscreen|fontScale|locale|layoutDirection|colorMode"
 orientation = "sensorLandscape"

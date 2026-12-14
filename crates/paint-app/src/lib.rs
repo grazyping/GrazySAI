@@ -4439,7 +4439,10 @@ app.open_canvas_dialog(d == "resolution")
             None => self.brushes.iter().map(|b| (&b.brush, b.full_name())).collect(),
         };
         self.status = match paint_brush::save(&path, &list) {
-            Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
+            Ok(()) => match files::saf_flush(&path) {
+                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            },
             Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
         };
     }
@@ -5593,12 +5596,19 @@ app.open_canvas_dialog(d == "resolution")
             self.status = tr("Отмена").to_string();
             return;
         }
+        let flush_after = matches!(ask, files::Ask::AnimExport(_) | files::Ask::RecordExport(_));
+        let saf_path = path.clone();
         match ask {
             files::Ask::SaveAs => self.save_to(path),
             files::Ask::Export(ext) => self.export_to(path, ext),
             files::Ask::AnimExport(k) => self.run_anim_export(k, path),
             files::Ask::RecordExport(_) => self.run_record_export(path),
             _ => unreachable!(),
+        }
+        if flush_after {
+            if let Err(e) = files::saf_flush(&saf_path) {
+                self.status = trf("Не удалось сохранить {0}: {1}", &[&saf_path.display(), &e]);
+            }
         }
     }
 
@@ -5676,6 +5686,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         match result {
             Ok(()) => {
+                if let Err(e) = files::saf_flush(&path) {
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]);
+                    return;
+                }
                 self.status = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
                 self.remember_recent(&path);
                 self.recording_saved_as(&path);
@@ -5734,7 +5748,10 @@ app.open_canvas_dialog(d == "resolution")
             }
         };
         self.status = match result {
-            Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
+            Ok(()) => match files::saf_flush(&path) {
+                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            },
             Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
         };
     }
