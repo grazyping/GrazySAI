@@ -852,19 +852,23 @@ struct TabView {
 /// в пределах кадра и не зависит от того, сколько панелей уже добавлено.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LayoutClass {
-    /// Телефон (<600 точек): бургер-меню, сворачиваемые панели, компактный пикер.
+    /// Телефон (меньшая сторона <600): бургер-меню, сворачиваемые панели, компактный пикер,
+    /// нижний док. Срабатывает в ЛЮБОЙ ориентации — телефон лёжа (напр. 850×400) тоже Phone.
     Phone,
-    /// Маленький планшет / телефон в ландшафте (600–840).
+    /// Маленький планшет (меньшая сторона 600–840): десктопная раскладка.
     Tablet,
-    /// Планшет / десктоп (≥840): десктопная раскладка.
+    /// Планшет / десктоп (меньшая сторона ≥840): десктопная раскладка.
     Desktop,
 }
 
 impl LayoutClass {
-    fn from_width(w: f32) -> Self {
-        if w < 600.0 {
+    /// Класс по меньшей стороне вьюпорта: телефон в ландшафте (напр. 850×400) имеет
+    /// меньшую сторону 400 < 600 — остаётся Phone, а не Desktop (иначе ландшафт ломал
+    /// мобильную раскладку).
+    fn from_min_side(min: f32) -> Self {
+        if min < 600.0 {
             Self::Phone
-        } else if w < 840.0 {
+        } else if min < 840.0 {
             Self::Tablet
         } else {
             Self::Desktop
@@ -872,9 +876,11 @@ impl LayoutClass {
     }
 }
 
-/// Класс раскладки по текущей ширине вьюпорта.
+/// Класс раскладки по меньшей стороне вьюпорта — не зависит от ориентации экрана:
+/// телефон и портретно, и горизонтально получает мобильную раскладку.
 fn layout_class(ctx: &egui::Context) -> LayoutClass {
-    LayoutClass::from_width(ctx.screen_rect().width())
+    let r = ctx.screen_rect();
+    LayoutClass::from_min_side(r.width().min(r.height()))
 }
 
 /// Меню «Окно», как в SAI 2017.
@@ -9507,6 +9513,87 @@ app.open_canvas_dialog(d == "resolution")
         });
     }
 
+    /// Телефон (фаза 3): нижний тач-док — основные инструменты под большим пальцем (48px),
+    /// чтобы не открывать оверлейную панель инструментов. docs/mobile-adaptation-plan.md, фаза 3.
+    fn mobile_tool_dock(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(48.0);
+        ui.horizontal(|ui| {
+            if sai_ui::icon_button(
+                ui,
+                b,
+                self.tool == Tool::Brush,
+                true,
+                tr("Кисть"),
+                |p, r, c| sai_ui::glyph(p, r, c, "brush"),
+            )
+            .clicked()
+            {
+                self.tool = Tool::Brush;
+            }
+            if sai_ui::icon_button(
+                ui,
+                b,
+                self.tool == Tool::Fill,
+                true,
+                tr("Заливка"),
+                |p, r, c| sai_ui::glyph(p, r, c, "bucket"),
+            )
+            .clicked()
+            {
+                self.tool = Tool::Fill;
+            }
+            if sai_ui::icon_button(
+                ui,
+                b,
+                self.tool == Tool::Picker,
+                true,
+                tr("Пипетка"),
+                |p, r, c| sai_ui::glyph(p, r, c, "picker"),
+            )
+            .clicked()
+            {
+                self.tool = Tool::Picker;
+            }
+            if sai_ui::icon_button(
+                ui,
+                b,
+                self.tool == Tool::Move,
+                true,
+                tr("Перемещение"),
+                |p, r, c| sai_ui::glyph(p, r, c, "move"),
+            )
+            .clicked()
+            {
+                self.tool = Tool::Move;
+            }
+            if sai_ui::icon_button(
+                ui,
+                b,
+                self.tool == Tool::Hand,
+                true,
+                tr("Рука (панорама)"),
+                |p, r, c| sai_ui::glyph(p, r, c, "hand"),
+            )
+            .clicked()
+            {
+                self.tool = Tool::Hand;
+            }
+            ui.separator();
+            if sai_ui::icon_button(
+                ui,
+                b,
+                false,
+                self.doc.can_undo(),
+                &keys::hint(tr("Отменить (Ctrl+Z)")),
+                |p, r, c| sai_ui::glyph(p, r, c, "undo"),
+            )
+            .clicked()
+            {
+                self.undo();
+            }
+        });
+    }
+
     /// Отделённые панели (Separate User Interface Panel в SAI) — каждая в своём окне системы;
     /// закрыть окно — панель возвращается на место.
     fn separate_panels(&mut self, ctx: &egui::Context) {
@@ -15183,6 +15270,13 @@ impl eframe::App for PaintApp {
                 });
             });
         });
+        // Телефон (фаза 3): нижний тач-док — основные инструменты под большим пальцем
+        // (docs/mobile-adaptation-plan.md, p3-dock). На десктопе/планшете не рисуется.
+        if layout_class(ctx) == LayoutClass::Phone {
+            egui::TopBottomPanel::bottom("dock").frame(bottom_frame).show(ctx, |ui| {
+                self.mobile_tool_dock(ui);
+            });
+        }
         if (ctx.zoom_factor() - self.win.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.win.ui_scale);
         }
