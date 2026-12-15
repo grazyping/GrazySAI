@@ -106,6 +106,9 @@ fn logcat_e(msg: &str) {
     }
     const TAG: &[u8] = b"grazysai\0";
     if let Ok(text) = std::ffi::CString::new(msg) {
+        // SAFETY: TAG — нуль-терминированный байтовый строковый срез (b"grazysai\0"),
+        // text — CString (тоже нуль-терминированный). __android_log_write читает их как
+        // C-строки только на время вызова и ничего не запоминает после возврата.
         unsafe {
             // 6 = ANDROID_LOG_ERROR — проходит любой фильтр verbosity logcat.
             __android_log_write(6, TAG.as_ptr() as *const i8, text.as_ptr() as *const i8);

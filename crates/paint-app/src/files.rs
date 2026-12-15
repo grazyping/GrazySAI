@@ -232,7 +232,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
     #[cfg(target_os = "android")]
     {
         let request = SAF_NEXT.fetch_add(1, Ordering::Relaxed);
-        let suggested_name = name.clone().unwrap_or_default();
+        let suggested_name = name.unwrap_or_default();
         let read = matches!(
             ask,
             Ask::Open | Ask::Reference | Ask::Tip | Ask::LibraryAdd | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_)
@@ -313,7 +313,7 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
         saf_targets().lock().unwrap().insert(path.clone(), result.uri.clone());
         let location = if result.location.is_empty() { name } else { result.location };
         saf_locations().lock().unwrap().insert(path.clone(), location);
-        return Answer::Path(path);
+        Answer::Path(path)
     }
     #[cfg(not(target_os = "android"))]
     {
