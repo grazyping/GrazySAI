@@ -1936,9 +1936,13 @@ struct PaintApp {
     /// Опорные картинки поверх холста.
     refs: Vec<RefImage>,
     next_ref: u64,
-    /// Где открыта палитра по правому щелчку (точка экрана) и в каком кадре.
+    /// Где открыта палитра (правый щелчок на десктопе или long-press на мобильном) и в каком кадре.
     popup_at: Option<Pos2>,
     popup_frame: u64,
+    /// Детектор long-press (план @58): начало неподвижного удержания, позиция, открыто ли уже меню.
+    lp_start: Option<std::time::Instant>,
+    lp_pos: Pos2,
+    lp_fired: bool,
     /// Симметрия: 0 — нет, 1 — ось по вертикали (лево ↔ право), 2 — по горизонтали, 3 — обе.
     symmetry: u8,
     /// Симметрия по кругу (`symmetry == 4`): частей 1–20, с отражением, угол первой оси (°),
@@ -2243,6 +2247,9 @@ impl PaintApp {
             next_ref: 0,
             popup_at: None,
             popup_frame: 0,
+            lp_start: None,
+            lp_pos: Pos2::ZERO,
+            lp_fired: false,
             symmetry: 0,
             sym_n: 6,
             sym_mirror: true,
@@ -11879,6 +11886,40 @@ app.open_canvas_dialog(d == "resolution")
             self.popup_frame = ui.ctx().cumulative_pass_nr();
             ui.ctx().request_repaint();
         }
+        // Long-press → быстрая палитра (план @58): неподвижное удержание одним пальцем ~450 мс
+        // на телефоне. Движение отменяет удержание (это рисование); при срабатывании открываем
+        // popup_at (та же палитра, что и по правому клику) и отменяем штрих, чтобы не осталась точка.
+        // Десктоп не делаем — там есть правый клик, а пауза мышой при штрихе не должна звать меню.
+        if layout_class(ui.ctx()) == LayoutClass::Phone {
+            let lp_down = ui.input(|i| i.pointer.primary_down());
+            let lp_at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+            if lp_down {
+                if let Some(pp) = lp_at {
+                    match self.lp_start {
+                        None => {
+                            self.lp_start = Some(std::time::Instant::now());
+                            self.lp_pos = pp;
+                            self.lp_fired = false;
+                        }
+                        Some(t) if !self.lp_fired => {
+                            if (pp - self.lp_pos).length() > 12.0 {
+                                self.lp_start = None; // сдвинулся — это рисование, не long-press
+                            } else if t.elapsed() >= std::time::Duration::from_millis(450) {
+                                self.lp_fired = true;
+                                self.popup_at = Some(pp);
+                                self.popup_frame = ui.ctx().cumulative_pass_nr();
+                                self.cancel_touch_stroke();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                self.lp_start = None;
+                self.lp_fired = false;
+            }
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, sai_ui::field());
         let (w, h) = (self.doc.width as f32, self.doc.height as f32);
@@ -14105,8 +14146,13 @@ impl PaintApp {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut pick: Option<Color32> = None;
         let mut tool: Option<usize> = None;
+        // Быстрые элементы для long-press меню (план @58): размер кисти + пипетка.
+        let mut size_val = self.brushes[self.brush].params.size;
+        let mut size_changed = false;
+        let mut eyedropper = false;
         let swatches: Vec<Color32> = self.swatches.iter().flatten().copied().take(32).collect();
         let names: Vec<String> = self.brushes.iter().map(|b| b.custom.clone().unwrap_or_else(|| tr(b.name).to_string())).collect();
+        let (size_lo, size_hi) = { let r = SIZE_RANGES[(self.size_range as usize).min(SIZE_RANGES.len() - 1)]; (r.1, r.2) };
         let area = egui::Area::new(egui::Id::new("popup_palette")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(16.0 * 12.0);
@@ -14122,6 +14168,19 @@ impl PaintApp {
                     }
                     ui.add_space(3.0);
                 }
+                ui.separator();
+                // Размер кисти + пипетка (быстрое long-press меню).
+                ui.horizontal(|ui| {
+                    ui.label(tr("Размер"));
+                    let text = if size_val < 10.0 { format!("{:.1}", size_val) } else { format!("{:.0}", size_val) };
+                    if sai_ui::bar(ui, &mut size_val, size_lo, size_hi, text, 80.0, true).changed() {
+                        size_changed = true;
+                    }
+                    let tip = tr("Пипетка");
+                    if sai_ui::icon_button(ui, Vec2::splat(20.0), self.tool == Tool::Picker, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "picker")).clicked() {
+                        eyedropper = true;
+                    }
+                });
                 ui.separator();
                 egui::Grid::new("popup_tools").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
                     for (i, n) in names.iter().enumerate() {
@@ -14147,6 +14206,14 @@ impl PaintApp {
         if let Some(i) = tool {
             self.tool = Tool::Brush;
             self.brush = i;
+            close = true;
+        }
+        if size_changed {
+            let step = if size_hi <= 10.0 { 0.1 } else if size_hi <= 100.0 { 0.5 } else { 1.0 };
+            self.brushes[self.brush].params.size = ((size_val / step).round() * step).clamp(size_lo, size_hi);
+        }
+        if eyedropper {
+            self.tool = Tool::Picker;
             close = true;
         }
         if close {
