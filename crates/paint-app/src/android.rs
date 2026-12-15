@@ -260,6 +260,25 @@ pub fn show_soft_input() {
     });
 }
 
+/// Открыть URL системным браузером через `ACTION_VIEW`.
+pub fn open_url(url: &str) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        let url: JObject = env.new_string(url)?.into();
+        env.call_static_method(
+            &class,
+            jni_str!("openUrl"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&url)],
+        )?;
+        Ok(())
+    });
+}
+
 /// JNI-колбэк `SafActivity.nativeSafResult`.
 #[no_mangle]
 pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafResult(
@@ -268,15 +287,17 @@ pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafRe
     request: jint,
     uri: JString,
     name: JString,
+    location: JString,
     flags: jint,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         let uri = uri.try_to_string(env).unwrap_or_default();
         let name = name.try_to_string(env).unwrap_or_default();
+        let location = location.try_to_string(env).unwrap_or_default();
         if uri.is_empty() {
             crate::files::saf_cancel(request);
         } else {
-            crate::files::saf_result(request, uri, name, flags);
+            crate::files::saf_result(request, uri, name, location, flags);
         }
         Ok(())
     })

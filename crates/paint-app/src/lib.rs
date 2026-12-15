@@ -68,13 +68,19 @@ const MAX_SIDE: u32 = 30_000;
 pub(crate) enum TouchSource {
     #[default]
     Unknown,
+    #[cfg(target_os = "android")]
     Touch,
+    #[cfg(target_os = "android")]
     Pen,
     /// Устройство умеет и палец, и перо (общий touchpanel): решаем по нажиму.
+    #[cfg(target_os = "android")]
     Hybrid,
+    #[cfg(target_os = "android")]
     Mouse,
+    #[cfg(target_os = "android")]
     Touchpad,
     /// Указатель без отдельных touch-событий: mouse/touchpad неразличимы.
+    #[cfg(target_os = "android")]
     Pointer,
 }
 
@@ -1575,7 +1581,7 @@ struct PaintApp {
     /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
     focused: bool,
     /// Показана ли системная экранная клавиатура.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "читается только в Android-коде"))]
+    #[cfg(target_os = "android")]
     ime_open: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
@@ -1592,7 +1598,7 @@ struct PaintApp {
     /// Безопасные отступы от системных скруглений экрана (точки egui):
     /// [верх-лево, верх-право, низ-право, низ-лево].
     safe_corners: [f32; 4],
-    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "читается только в Android-коде"))]
+    #[cfg(target_os = "android")]
     safe_screen: Vec2,
     show_open: bool,
     show_new: bool,
@@ -1958,6 +1964,7 @@ impl PaintApp {
             active_touches: HashSet::new(),
             touch_gesture: false,
             focused: true,
+            #[cfg(target_os = "android")]
             ime_open: false,
             touch_source: TouchSource::Unknown,
             stroke_by_touch: false,
@@ -1966,6 +1973,7 @@ impl PaintApp {
             last_source: tr("мышь"),
             view: Rect::NOTHING,
             safe_corners: [0.0; 4],
+            #[cfg(target_os = "android")]
             safe_screen: Vec2::ZERO,
             show_open: false,
             show_new: false,
@@ -4475,10 +4483,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.status = match paint_brush::save(&path, &list) {
             Ok(()) => match files::saf_flush(&path) {
-                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
-                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+                Ok(()) => trf("Сохранено: {0}", &[&files::display_path(&path)]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
             },
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         };
     }
 
@@ -5166,7 +5174,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = warnings;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                        &[&path.display(), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                        &[&files::display_path(&path), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
                     // .clip пока не записываем: первое сохранение предлагает .sai2.
@@ -5179,7 +5187,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate_all();
                     self.resume_recording();
                 }
-                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
             }
             return;
         }
@@ -5195,7 +5203,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = loaded.warnings;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                        &[&path.display(), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                        &[&files::display_path(&path), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
                     self.file = Some(path);
@@ -5207,7 +5215,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate_all();
                     self.resume_recording();
                 }
-                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
             }
             return;
         }
@@ -5225,7 +5233,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.notes = loaded.warnings;
                 self.status = trf(
                     "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
-                    &[&path.display(), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                    &[&files::display_path(&path), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                 );
                 self.remember_recent(&path);
                 self.file = Some(path);
@@ -5237,7 +5245,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.invalidate_all();
                 self.resume_recording();
             }
-            Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+            Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&files::display_path(&path), &e]),
         }
     }
 
@@ -5642,7 +5650,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         if flush_after {
             if let Err(e) = files::saf_flush(&saf_path) {
-                self.status = trf("Не удалось сохранить {0}: {1}", &[&saf_path.display(), &e]);
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&saf_path), &e]);
             }
         }
     }
@@ -5722,10 +5730,10 @@ app.open_canvas_dialog(d == "resolution")
         match result {
             Ok(()) => {
                 if let Err(e) = files::saf_flush(&path) {
-                    self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]);
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]);
                     return;
                 }
-                self.status = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
+                self.status = trf("Сохранено: {0} (за {1} с)", &[&files::display_path(&path), &format!("{:.1}", started.elapsed().as_secs_f32())]);
                 self.remember_recent(&path);
                 self.recording_saved_as(&path);
                 self.file = Some(path);
@@ -5733,7 +5741,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.canvas.clear();
                 self.had_vectors = false;
             }
-            Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         }
     }
 
@@ -5784,10 +5792,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.status = match result {
             Ok(()) => match files::saf_flush(&path) {
-                Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
-                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+                Ok(()) => trf("Сохранено: {0}", &[&files::display_path(&path)]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
             },
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
         };
     }
 
@@ -6225,11 +6233,17 @@ app.open_canvas_dialog(d == "resolution")
 
     fn touch_source_name(&self) -> &'static str {
         match self.touch_source {
+            #[cfg(target_os = "android")]
             TouchSource::Pen => tr("перо (Android)"),
+            #[cfg(target_os = "android")]
             TouchSource::Touch => tr("касание"),
+            #[cfg(target_os = "android")]
             TouchSource::Hybrid => tr("касание"),
+            #[cfg(target_os = "android")]
             TouchSource::Mouse => tr("мышь"),
+            #[cfg(target_os = "android")]
             TouchSource::Touchpad => tr("тачпад"),
+            #[cfg(target_os = "android")]
             TouchSource::Pointer => tr("мышь/тачпад"),
             TouchSource::Unknown => tr("перо (Windows Ink)"),
         }
@@ -6341,7 +6355,14 @@ app.open_canvas_dialog(d == "resolution")
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
         self.stroke_by_touch = self.touch_down;
-        self.stroke_by_finger = self.touch_source == TouchSource::Touch;
+        #[cfg(target_os = "android")]
+        {
+            self.stroke_by_finger = self.touch_source == TouchSource::Touch;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.stroke_by_finger = false;
+        }
         let shap = self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")
         });
@@ -13491,7 +13512,7 @@ impl PaintApp {
         if let Some((_, _, path)) = &self.confirm_write {
             let mut answer = None;
             egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(path.display().to_string());
+                ui.label(files::display_path(path));
                 ui.label(tr("Такой файл уже есть — он будет заменён."));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Заменить")).clicked() {
@@ -13520,7 +13541,7 @@ impl PaintApp {
                 let path = save_target(&self.save_path);
                 let exists = path.exists();
                 if exists {
-                    ui.label(path.display().to_string());
+                    ui.label(files::display_path(&path));
                     ui.colored_label(egui::Color32::from_rgb(170, 60, 20), tr("Такой файл уже есть — он будет заменён."));
                 }
                 ui.horizontal(|ui| {
@@ -14186,8 +14207,31 @@ fn disk_use(dir: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
-/// Занятая память процесса и вся память, байт (Linux; на других системах — нули).
+/// Память процесса (VmRSS) и всей физической памяти (MemTotal) из Linux procfs, байт.
+/// `status` — содержимое `/proc/self/status`, `meminfo` — `/proc/meminfo`.
+#[cfg(any(target_os = "android", test))]
+fn proc_memory_use(status: &str, meminfo: &str) -> (u64, u64) {
+    let kib = |text: &str, key: &str| {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    (kib(status, "VmRSS:"), kib(meminfo, "MemTotal:"))
+}
+
+/// Занятая память процесса и вся память, байт.
 fn memory_use() -> (u64, u64) {
+    #[cfg(target_os = "android")]
+    {
+        // Android основан на Linux, procfs доступен приложению. VmRSS и MemTotal
+        // заданы в kB и не зависят от размера страницы (Android 15+ — 16 KB).
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        proc_memory_use(&status, &meminfo)
+    }
     #[cfg(xdg)]
     {
         let rss = std::fs::read_to_string("/proc/self/statm")
@@ -14212,7 +14256,7 @@ fn memory_use() -> (u64, u64) {
             * 1024;
         (rss, total)
     }
-    #[cfg(not(xdg))]
+    #[cfg(not(any(target_os = "android", xdg)))]
     {
         (0, 0)
     }
@@ -15278,7 +15322,7 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>, android_app: Opti
     }
     #[cfg(target_os = "android")]
     {
-        let app = android_app.expect("AndroidApp обязателен для Android"); // не перевод
+        let app = android_app.expect("AndroidApp is required on Android");
         options.run_and_return = false;
         options.event_loop_builder = Some(Box::new(move |builder| {
             use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -16354,7 +16398,38 @@ mod input_tests {
         let lag = |out: &[Pos2], k: usize| out[k].distance(at(k as f32 / (out.len() - 1) as f32));
         assert!(lag(&raw, 10) > 50.0, "без дополнения сглаживание сильнее: {}", lag(&raw, 10));
     }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_touch_source_stays_unknown() {
+        assert_eq!(TouchSource::default(), TouchSource::Unknown);
+    }
 }
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn proc_memory_use_reads_process_rss_and_total_ram() {
+        let (used, total) = proc_memory_use(
+            "Name:\tGrazySAI\nVmRSS:\t   12345 kB\n",
+            "MemTotal:       16777216 kB\nMemFree:   1024 kB\n",
+        );
+        assert_eq!(used, 12_345 * 1024);
+        assert_eq!(total, 16_777_216 * 1024);
+    }
+
+    #[test]
+    fn process_memory_usage_is_available_for_status_bar() {
+        #[cfg(any(xdg, target_os = "android"))]
+        {
+            let (used, total) = memory_use();
+            assert!(used > 0, "process RSS must be positive");
+            assert!(total >= used, "physical memory must be at least process RSS");
+        }
+    }
+}
