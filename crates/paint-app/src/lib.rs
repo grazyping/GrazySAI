@@ -8552,7 +8552,7 @@ app.open_canvas_dialog(d == "resolution")
         // горизонтальная панель меню не влезает в 360–430px — заменяем бургером,
         // который раскрывает те же пункты. Десктоп/планшет — горизонтальная панель как прежде.
         if layout_class(ui.ctx()) == LayoutClass::Phone {
-            ui.menu_button(egui::RichText::new("☰  Меню").strong(), |ui| self.menu_items(ui));
+            ui.menu_button(egui::RichText::new(format!("☰  {}", tr("Меню"))).strong(), |ui| self.menu_items(ui));
         } else {
             egui::menu::bar(ui, |ui| self.menu_items(ui));
         }
@@ -13861,7 +13861,7 @@ impl PaintApp {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
                 // Метка сборки (время + коммит) ставится в build.rs — меняется при каждой
                 // пересборке, поэтому видно, что стоит новый APK, а не старая сборка с тем же 1.5.0.
-                ui.label(format!("Сборка: {}", option_env!("PAINT_BUILD_MARKER").unwrap_or("?")));
+                ui.label(trf("Сборка: {0}", &[&option_env!("PAINT_BUILD_MARKER").unwrap_or("?")]));
                 ui.horizontal(|ui| {
                     ui.label(tr("Исходный код:"));
                     if ui.link("github.com/grazyping/GrazySAI").clicked() {
@@ -14254,6 +14254,22 @@ impl PaintApp {
                         }
                     });
                 }).response.on_hover_text(tr("Кто сведает слои при показе холста: процессор, видеокарта или авто по замеру. На слабом процессоре видеокарта разгружает ядра и убирает джиттер. Сохранение всегда считает процессор."));
+                // Palm rejection (план @59-61): стилус vs палец. Только Android — там различие
+                // палец/перо; на десктопе настройка не показывается (на палец не влияет).
+                #[cfg(target_os = "android")]
+                {
+                    let modes = [FingerMode::UntilPenUsed, FingerMode::Always, FingerMode::Never];
+                    let mode_names = [tr("Палец до первого пера"), tr("Только перо"), tr("Палец всегда")];
+                    let cur_mode = modes.iter().position(|m| *m == o.finger_mode).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Стилус и палец:"));
+                        egui::ComboBox::from_id_salt("finger_mode").selected_text(mode_names[cur_mode]).show_ui(ui, |ui| {
+                            for (k, m) in modes.iter().enumerate() {
+                                ui.selectable_value(&mut o.finger_mode, *m, mode_names[k]);
+                            }
+                        });
+                    }).response.on_hover_text(tr("Палец рисует, пока не использовано перо; после мазок достаётся перу."));
+                }
             }); // конец ScrollArea
             ui.add_space(6.0);
             ui.horizontal(|ui| {

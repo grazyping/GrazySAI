@@ -1565,3 +1565,15 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 тачпад = Touchpad
 
 мышь/тачпад = Maus/Touchpad
+
+# Palm rejection (stylus vs finger)
+Стилус и палец: = Stift und Finger:
+Палец до первого пера = Finger bis zum ersten Stift
+Только перо = Nur Stift
+Палец всегда = Finger immer
+Палец рисует, пока не использовано перо; после мазок достаётся перу. = Der Finger zeichnet, bis der Stift verwendet wird; danach zeichnet der Stift.
+
+# i18n: hand tool (pan), burger menu, build marker
+Рука (панорама) = Hand (Verschieben)
+Меню = Menü
+Сборка: {0} = Build: {0}

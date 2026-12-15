@@ -1565,3 +1565,15 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 тачпад = pavé tactile
 
 мышь/тачпад = souris/pavé tactile
+
+# Palm rejection (stylus vs finger)
+Стилус и палец: = Stylet et doigt :
+Палец до первого пера = Doigt jusqu'au premier stylet
+Только перо = Stylet uniquement
+Палец всегда = Doigt toujours
+Палец рисует, пока не использовано перо; после мазок достаётся перу. = Le doigt dessine jusqu'à ce que le stylet soit utilisé ; ensuite le stylet dessine.
+
+# i18n: hand tool (pan), burger menu, build marker
+Рука (панорама) = Main (déplacement)
+Меню = Menu
+Сборка: {0} = Compilation : {0}
