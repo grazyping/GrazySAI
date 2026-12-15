@@ -84,6 +84,36 @@ pub(crate) enum TouchSource {
     Pointer,
 }
 
+/// Стикус vs палец (palm rejection, план @59-61): может ли палец рисовать мазок, или он
+/// достаётся перу. Хранится в настройках (`opt.finger_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FingerMode {
+    /// Палец рисует, ПОКА не использовано перо; после мазок отдаётся перу (palm rejection).
+    #[default]
+    UntilPenUsed,
+    /// Перо всегда рисует, палец — нет (только жесты двумя пальцами: pan/zoom).
+    Always,
+    /// Палец рисует всегда (перо тоже) — без palm rejection.
+    Never,
+}
+
+impl FingerMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UntilPenUsed => "until_pen",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::UntilPenUsed,
+        }
+    }
+}
+
 /// Ширина окна, вписывающаяся в экран: десктопные `default_width(460..900)` на телефоне
 /// (360–430px) торчат за края. Обрезаем до 94% ширины экрана.
 pub(crate) fn fit_win_w(ctx: &egui::Context, desired: f32) -> f32 {
@@ -766,11 +796,13 @@ struct Options {
     renderer_wgpu: bool,
     /// Кто сведает плитки показа: процессор, видеокарта или авто по замеру (OPT-07). Действует сразу.
     composite_backend: gpu_composite::Backend,
+    /// Стикус vs палец (palm rejection): может ли палец рисовать мазок. План @59-61.
+    finger_mode: FingerMode,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1656,6 +1688,9 @@ struct PaintApp {
     ime_open: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
+    /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
+    #[cfg(target_os = "android")]
+    last_pen_use: Option<std::time::Instant>,
     /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
     /// касание уже кончилось — иначе последняя точка при отрыве шла бы с нажимом мыши 1,0.
     stroke_by_touch: bool,
@@ -2039,6 +2074,8 @@ impl PaintApp {
             #[cfg(target_os = "android")]
             ime_open: false,
             touch_source: TouchSource::Unknown,
+            #[cfg(target_os = "android")]
+            last_pen_use: None,
             stroke_by_touch: false,
             stroke_by_finger: false,
             last_pressure: 1.0,
@@ -2475,6 +2512,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         o.renderer_wgpu = s.str(renderer_setting_key()).map_or(!cfg!(windows), |v| v == "wgpu");
         o.composite_backend = s.str("opt.composite_backend").map_or(gpu_composite::Backend::Auto, gpu_composite::Backend::parse);
+        o.finger_mode = s.str("opt.finger_mode").map_or(FingerMode::UntilPenUsed, FingerMode::parse);
         self.gpu_race.set_backend(o.composite_backend);
         if let Some(v) = s.bool("opt.wintab") {
             o.wintab = v;
@@ -2817,6 +2855,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("opt.wintab", o.wintab as u8);
         s.set(renderer_setting_key(), if o.renderer_wgpu { "wgpu" } else { "glow" });
         s.set("opt.composite_backend", o.composite_backend.as_str());
+        s.set("opt.finger_mode", o.finger_mode.as_str());
         s.set("opt.btn_middle", o.btn_middle);
         s.set("opt.btn_right", o.btn_right);
         s.set("layers_right", w.layers_right as u8);
@@ -6428,6 +6467,27 @@ app.open_canvas_dialog(d == "resolution")
     fn reset_ruler(&mut self) {
         let (c, min) = self.view_frame();
         self.ruler.reset(c, min);
+    }
+
+    /// Palm rejection (план @59-61): отвергнуть ли это касание как ладонь. Только палец
+    /// (Android); перо/указатель всегда рисуют. На десктопе — всегда false.
+    #[cfg(target_os = "android")]
+    fn finger_rejected(&self) -> bool {
+        // Отвергается только палец; перо и указатель рисуют всегда.
+        if self.touch_source != TouchSource::Touch {
+            return false;
+        }
+        match self.opts.finger_mode {
+            FingerMode::Never => false,
+            FingerMode::Always => true,
+            // Палец рисует, ПОКА не использовано перо; после — рисует перо (план @60).
+            FingerMode::UntilPenUsed => self.last_pen_use.is_some(),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    fn finger_rejected(&self) -> bool {
+        // Десктоп: различия палец/перо нет — palm rejection не применяется.
+        false
     }
 
     fn begin_stroke(&mut self, p: InputPoint, eraser_end: bool) {
@@ -11910,6 +11970,10 @@ app.open_canvas_dialog(d == "resolution")
                     other => other,
                 };
                 self.touch_source = source;
+                // Palm rejection (план @61): запоминаем момент использования ПЕРА.
+                if self.touch_source == TouchSource::Pen {
+                    self.last_pen_use = Some(std::time::Instant::now());
+                }
             }
             #[cfg(not(target_os = "android"))]
             let _ = device_id;
@@ -12293,7 +12357,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.pending_start = Some(eraser_end);
             } else if self.line_plot.is_some() && response.double_clicked() {
                 self.finish_plot();
-            } else if pressed && response.hovered() {
+            } else if pressed && response.hovered() && !self.finger_rejected() {
                 if let Some(pos) = pointer {
                     self.raw_last = Some((pos, pressure));
                     self.begin_stroke(point(pos, self.zoom, self.offset), eraser_end);
