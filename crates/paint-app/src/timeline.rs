@@ -2,7 +2,7 @@
 //! анимации, кадры, проигрывание, Onion skin), вывод в GIF, APNG, PNG-кадры и видео (ffmpeg).
 
 use crate::i18n::{tr, trf};
-use crate::{files, menu_icons, sai_ui, PaintApp};
+use crate::{fit_win_w, files, menu_icons, sai_ui, PaintApp};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use paint_core::anim::AnimTrack;
 use paint_core::layer::Layer;
@@ -385,7 +385,7 @@ impl PaintApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(640.0).default_pos([440.0, 600.0]).resizable(true).show(ctx, |ui| self.timeline_panel(ui));
+        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).resizable(true).show(ctx, |ui| self.timeline_panel(ui));
         if !open {
             self.timeline.show = false;
         }

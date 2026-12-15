@@ -84,6 +84,18 @@ pub(crate) enum TouchSource {
     Pointer,
 }
 
+/// Ширина окна, вписывающаяся в экран: десктопные `default_width(460..900)` на телефоне
+/// (360–430px) торчат за края. Обрезаем до 94% ширины экрана.
+pub(crate) fn fit_win_w(ctx: &egui::Context, desired: f32) -> f32 {
+    desired.min(ctx.screen_rect().width() * 0.94)
+}
+
+/// Размер окна [w, h], вписывающийся в экран (94% по ширине, 90% по высоте).
+pub(crate) fn fit_win_size(ctx: &egui::Context, w: f32, h: f32) -> [f32; 2] {
+    let s = ctx.screen_rect();
+    [w.min(s.width() * 0.94), h.min(s.height() * 0.90)]
+}
+
 fn running_as_sosai() -> bool {
     static LEGACY_NAME: OnceLock<bool> = OnceLock::new();
     *LEGACY_NAME.get_or_init(|| {
@@ -3561,7 +3573,7 @@ app.open_canvas_dialog(d == "resolution")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(380.0)
+            .default_width(fit_win_w(ctx, 380.0))
             .show(ctx, |ui| {
                 ui.label(trf("Установлена версия {0}.", &[&update::current()]));
                 let release = match &state {
@@ -3710,7 +3722,7 @@ app.open_canvas_dialog(d == "resolution")
         let Some(mut w) = self.assets.take() else { return };
         let mut open = true;
         let mut status: Option<String> = None;
-        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(560.0).show(ctx, |ui| {
+        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(fit_win_w(ctx, 560.0)).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(170.0);
@@ -4365,7 +4377,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.show_plugins {
             let mut open = true;
             let mut remove = None;
-            egui::Window::new(tr("Плагины")).open(&mut open).default_width(420.0).show(ctx, |ui| {
+            egui::Window::new(tr("Плагины")).open(&mut open).default_width(fit_win_w(ctx, 420.0)).show(ctx, |ui| {
                 if self.plugins.is_empty() {
                     ui.label(tr("Плагинов нет. Установить — «Файл → Открыть» файл .gsplugin или перетащить его в окно."));
                 }
@@ -4757,7 +4769,7 @@ app.open_canvas_dialog(d == "resolution")
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("brush_library"), builder, |ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     let mut open = true;
-                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size([900.0, 560.0]).show(ctx, |ui| self.library_ui(ui));
+                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
                     closed = !open;
                 } else {
                     if raise {
@@ -4769,7 +4781,7 @@ app.open_canvas_dialog(d == "resolution")
             });
         } else {
             let mut open = true;
-            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size([900.0, 560.0]).show(ctx, |ui| self.library_ui(ui));
+            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
             closed = !open;
         }
         if closed {
@@ -11682,7 +11694,9 @@ app.open_canvas_dialog(d == "resolution")
             zoom_delta = 1.0;
             pressed = false;
         }
-        for (phase, force, device_id, id) in touches {
+        // `.iter()` + `&`-паттерн (все элементы Copy) — чтобы `touches` не перемещался:
+        // диагностика касания ниже читает его уже после цикла.
+        for &(phase, force, device_id, id) in touches.iter() {
             #[cfg(target_os = "android")]
             if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
                 let raw = android::touch_source(device_id.0);
@@ -12045,6 +12059,27 @@ app.open_canvas_dialog(d == "resolution")
             }
         } else if !panning {
             let (pressure, eraser_end) = self.pressure();
+            // Диагностика касания: в момент опускания пальца печатает состояние всех гейтов старта
+            // мазка (одна строка на касание — не спамит). На Android stdout/stderr → logcat:
+            //   adb logcat | grep touch-dbg
+            // Нужно, чтобы понять, почему палец не рисует: какой гейт (pressed / hovered /
+            // below_min / covered / gesture) блокирует. TouchSource::Touch и т.п. — только Android.
+            #[cfg(target_os = "android")]
+            if touches.iter().any(|t| t.0 == egui::TouchPhase::Start) {
+                eprintln!(
+                    "[touch-dbg] pressed={pressed} hovered={} ptr={pointer:?} touches={}\
+                     \n  active={} force={:?} below_min={} covered={covered}\
+                     \n  gesture={} live={} isTouch={}",
+                    response.hovered(),
+                    touches.len(),
+                    self.active_touches.len(),
+                    self.touch_force,
+                    self.below_min,
+                    self.touch_gesture,
+                    self.live.is_some(),
+                    self.touch_source == TouchSource::Touch,
+                );
+            }
             // точка пера — середина пикселя экрана под ним, как в SAI (позиция указателя — угол)
             let half = Vec2::splat(0.5 / self.ppp);
             let point = |p: Pos2, zoom: f32, offset: Vec2| {
@@ -13872,7 +13907,7 @@ impl PaintApp {
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
         let screen_h = ctx.screen_rect().height();
         let scroll_h = (screen_h - 150.0).max(220.0);
-        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
@@ -15118,7 +15153,7 @@ impl eframe::App for PaintApp {
             // плавающий вид рисуется тем же холстом со своим масштабом, сдвигом и поворотом
             let mut open = true;
             let main = (self.zoom, self.offset, self.view_angle, self.view_flip, self.view);
-            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size([480.0, 360.0]).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
+            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
                 (self.zoom, self.offset, self.view_angle, self.view_flip) = (fv.zoom, fv.offset, fv.angle, fv.flip);
                 self.drawing_view = 1;
                 ui.set_min_size(Vec2::new(160.0, 120.0));

@@ -4,7 +4,7 @@
 
 use crate::actions::FILTERS;
 use crate::i18n::{tr, trf};
-use crate::{filter_title, keys, menu_icons, FilterKind, PaintApp};
+use crate::{fit_win_size, filter_title, keys, menu_icons, FilterKind, PaintApp};
 use eframe::egui;
 
 /// Команда для поиска и быстрого доступа.
@@ -321,7 +321,7 @@ impl PaintApp {
         let mut run: Option<Cmd> = None;
         let mut close = false;
         let title = if add { tr("Добавить в быстрый доступ") } else { tr("Поиск команд") };
-        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size([420.0, 360.0]).show(ctx, |ui| {
+        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size(fit_win_size(ctx, 420.0, 360.0)).show(ctx, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Начните вводить название команды")).desired_width(400.0));
             r.request_focus();
             if r.changed() {
