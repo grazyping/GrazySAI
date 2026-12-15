@@ -847,6 +847,36 @@ struct TabView {
     view: FloatView,
 }
 
+/// Адаптивный класс раскладки по ширине вьюпорта (мобильная адаптация,
+/// docs/mobile-adaptation-plan.md §1). Считается от `screen_rect().width()` — он стабилен
+/// в пределах кадра и не зависит от того, сколько панелей уже добавлено.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutClass {
+    /// Телефон (<600 точек): бургер-меню, сворачиваемые панели, компактный пикер.
+    Phone,
+    /// Маленький планшет / телефон в ландшафте (600–840).
+    Tablet,
+    /// Планшет / десктоп (≥840): десктопная раскладка.
+    Desktop,
+}
+
+impl LayoutClass {
+    fn from_width(w: f32) -> Self {
+        if w < 600.0 {
+            Self::Phone
+        } else if w < 840.0 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        }
+    }
+}
+
+/// Класс раскладки по текущей ширине вьюпорта.
+fn layout_class(ctx: &egui::Context) -> LayoutClass {
+    LayoutClass::from_width(ctx.screen_rect().width())
+}
+
 /// Меню «Окно», как в SAI 2017.
 #[derive(Clone, Copy, PartialEq)]
 struct WindowOpts {
@@ -8448,7 +8478,20 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::menu::bar(ui, |ui| {
+        // Мобильная адаптация (docs/mobile-adaptation-plan.md, фаза 2): на телефоне
+        // горизонтальная панель меню не влезает в 360–430px — заменяем бургером,
+        // который раскрывает те же пункты. Десктоп/планшет — горизонтальная панель как прежде.
+        if layout_class(ui.ctx()) == LayoutClass::Phone {
+            ui.menu_button(egui::RichText::new("☰  Меню").strong(), |ui| self.menu_items(ui));
+        } else {
+            egui::menu::bar(ui, |ui| self.menu_items(ui));
+        }
+    }
+
+    /// Верхнеуровневые пункты меню (Файл/Правка/…/Помощь) — общие для десктопной
+    /// горизонтальной панели и мобильного бургера (раскрывающееся меню с теми же
+    /// menu_button).
+    fn menu_items(&mut self, ui: &mut egui::Ui) {
             ui.menu_button(keys::hint(tr("Файл(F)")), |ui| {
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
@@ -9325,7 +9368,6 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             });
-        });
     }
 
     /// Быстрая панель над холстом: отмена, выделение, масштаб, угол, сглаживание.
