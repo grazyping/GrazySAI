@@ -13612,6 +13612,9 @@ impl PaintApp {
             let mut open = true;
             egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
+                // Метка сборки (время + коммит) ставится в build.rs — меняется при каждой
+                // пересборке, поэтому видно, что стоит новый APK, а не старая сборка с тем же 1.5.0.
+                ui.label(format!("Сборка: {}", option_env!("PAINT_BUILD_MARKER").unwrap_or("?")));
                 ui.horizontal(|ui| {
                     ui.label(tr("Исходный код:"));
                     if ui.link("github.com/grazyping/GrazySAI").clicked() {

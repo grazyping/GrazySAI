@@ -8,6 +8,20 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Метка сборки для диалога «О программе»: любая правка в src/ обновляет время,
+    // поэтому пересобранный APK отличается от прошлого даже при том же versionName.
+    println!("cargo:rerun-if-changed=src");
+    let time = std::process::Command::new("date").args(["+%d.%m.%Y %H:%M"])
+        .output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let commit = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"])
+        .output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=PAINT_BUILD_MARKER={time} {commit}");
     println!("cargo::rustc-check-cfg=cfg(xdg)");
     if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "freebsd")) {
         println!("cargo:rustc-cfg=xdg");
