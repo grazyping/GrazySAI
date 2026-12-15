@@ -14537,12 +14537,15 @@ impl eframe::App for PaintApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_safe_corners(ctx);
         // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
-        // всю ширину); заново открыть можно меню «Вид». Флаг не персистится — на каждый запуск.
+        // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
+        // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
         if !self.phone_canvas_first && layout_class(ctx) == LayoutClass::Phone {
             self.phone_canvas_first = true;
             for v in self.win.show.iter_mut().take(4) {
                 *v = false;
             }
+            // Компактный колор-пикер: только образцы цвета [круг, RGB, HSV, смеситель, образцы, черновик]
+            self.color_views = [false, false, false, false, true, false];
         }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
