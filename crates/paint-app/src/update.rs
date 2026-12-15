@@ -102,6 +102,14 @@ fn run(mut c: Command) -> Result<Vec<u8>, String> {
 
 /// Открыть адрес в браузере.
 pub fn open_url(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            crate::android::open_url(url);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     #[cfg(windows)]
     let c = {
         let mut c = tool("rundll32");
@@ -116,6 +124,7 @@ pub fn open_url(url: &str) {
     };
     let mut c = c;
     let _ = c.spawn();
+    }
 }
 
 /// Проверить в фоне; по окончании — перерисовка окна.
