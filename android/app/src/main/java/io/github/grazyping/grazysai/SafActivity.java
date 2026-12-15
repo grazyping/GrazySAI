@@ -30,6 +30,21 @@ public class SafActivity extends GameActivity {
     private static native void nativeSafResult(int request, String uri, String name, String location, int flags);
     private static native void nativeSafCancel(int request);
 
+    public static void openUrl(Activity activity, String url) {
+        if (activity == null || url == null || url.isEmpty()) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                activity.startActivity(intent);
+            } catch (RuntimeException e) {
+                Log.w("GrazySAI", "Cannot open URL: " + url, e);
+            }
+        });
+    }
+
     public static void open(Activity activity, int request, String mimeTypes, String suggested) {
         activity.runOnUiThread(() -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);

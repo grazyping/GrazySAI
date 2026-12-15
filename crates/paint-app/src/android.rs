@@ -260,6 +260,25 @@ pub fn show_soft_input() {
     });
 }
 
+/// Открыть URL системным браузером через `ACTION_VIEW`.
+pub fn open_url(url: &str) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `read_corners`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        let url: JObject = env.new_string(url)?.into();
+        env.call_static_method(
+            &class,
+            jni_str!("openUrl"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&url)],
+        )?;
+        Ok(())
+    });
+}
+
 /// JNI-колбэк `SafActivity.nativeSafResult`.
 #[no_mangle]
 pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafResult(
