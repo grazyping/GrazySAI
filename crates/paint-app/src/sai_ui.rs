@@ -343,6 +343,14 @@ pub fn icon_button(
     tip: &str,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
+    // Мобильная адаптация (docs/mobile-adaptation-plan.md, фаза 2): на телефоне (вьюпорт
+    // <600 точек) увеличиваем иконки под палец — тач-цель не меньше 32px (влезает даже
+    // в плотный ряд из 6 кнопок 236px оверлея). Десктоп/планшет — размер как передан.
+    let size = if ui.ctx().screen_rect().width() < 600.0 {
+        size.max(Vec2::splat(32.0))
+    } else {
+        size
+    };
     let (rect, response) = ui.allocate_exact_size(
         size,
         if enabled {
