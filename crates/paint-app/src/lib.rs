@@ -96,6 +96,23 @@ pub(crate) fn fit_win_size(ctx: &egui::Context, w: f32, h: f32) -> [f32; 2] {
     [w.min(s.width() * 0.94), h.min(s.height() * 0.90)]
 }
 
+/// Пишет сообщение в Android-logcat (тег `grazysai`). stderr Rust-приложения на
+/// Android не редиректится в logcat, поэтому `eprintln!` там невидим —
+/// используем `__android_log_write` из liblog (она уже слинкована в приложение).
+#[cfg(target_os = "android")]
+fn logcat_e(msg: &str) {
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const i8, text: *const i8) -> i32;
+    }
+    const TAG: &[u8] = b"grazysai\0";
+    if let Ok(text) = std::ffi::CString::new(msg) {
+        unsafe {
+            // 6 = ANDROID_LOG_ERROR — проходит любой фильтр verbosity logcat.
+            __android_log_write(6, TAG.as_ptr() as *const i8, text.as_ptr() as *const i8);
+        }
+    }
+}
+
 fn running_as_sosai() -> bool {
     static LEGACY_NAME: OnceLock<bool> = OnceLock::new();
     *LEGACY_NAME.get_or_init(|| {
@@ -12066,10 +12083,8 @@ app.open_canvas_dialog(d == "resolution")
             // below_min / covered / gesture) блокирует. TouchSource::Touch и т.п. — только Android.
             #[cfg(target_os = "android")]
             if touches.iter().any(|t| t.0 == egui::TouchPhase::Start) {
-                eprintln!(
-                    "[touch-dbg] pressed={pressed} hovered={} ptr={pointer:?} touches={}\
-                     \n  active={} force={:?} below_min={} covered={covered}\
-                     \n  gesture={} live={} isTouch={}",
+                logcat_e(&format!(
+                    "[touch-dbg] pressed={pressed} hovered={} ptr={pointer:?} touches={} active={} force={:?} below_min={} covered={covered} gesture={} live={} isTouch={}",
                     response.hovered(),
                     touches.len(),
                     self.active_touches.len(),
@@ -12078,7 +12093,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.touch_gesture,
                     self.live.is_some(),
                     self.touch_source == TouchSource::Touch,
-                );
+                ));
             }
             // точка пера — середина пикселя экрана под ним, как в SAI (позиция указателя — угол)
             let half = Vec2::splat(0.5 / self.ppp);
