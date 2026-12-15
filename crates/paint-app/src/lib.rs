@@ -61,6 +61,11 @@ const DT: i32 = 256;
 /// Наибольшая сторона холста в окне программы.
 const MAX_SIDE: u32 = 30_000;
 
+/// Длительность и допуск панорамирования для тапа несколькими пальцами (план @57):
+/// быстрый жест без пана/зума считается тапом (2 пальца = undo, 3 = redo).
+const TAP_MAX: std::time::Duration = std::time::Duration::from_millis(300);
+const TAP_PAN_MAX: f32 = 24.0;
+
 /// Откуда пришло касание на Android: палец, перо, мышь или тачпад.
 /// На настольных системах остаётся `Unknown` (ввод идёт через мышь/планшет).
 #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "варианты конструируются только на Android"))]
@@ -1681,6 +1686,12 @@ struct PaintApp {
     active_touches: HashSet<u64>,
     /// Был ли начат многоточечный жест; жест блокирует рисование до поднятия всех пальцев.
     touch_gesture: bool,
+    /// Жест-детектор тапов (план @57): начало, макс. число пальцев, накопленный пан, был ли зум.
+    /// Быстрый жест без пана/зума — тап: 2 пальца = undo, 3 = redo.
+    gesture_start: Option<std::time::Instant>,
+    gesture_fingers: usize,
+    gesture_pan: f32,
+    gesture_zoomed: bool,
     /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
     focused: bool,
     /// Показана ли системная экранная клавиатура.
@@ -2070,6 +2081,10 @@ impl PaintApp {
             touch_down: false,
             active_touches: HashSet::new(),
             touch_gesture: false,
+            gesture_start: None,
+            gesture_fingers: 0,
+            gesture_pan: 0.0,
+            gesture_zoomed: false,
             focused: true,
             #[cfg(target_os = "android")]
             ime_open: false,
@@ -12009,12 +12024,39 @@ app.open_canvas_dialog(d == "resolution")
             self.touch_gesture = true;
             self.pending_start = None;
             self.cancel_touch_stroke();
+            // Начало жеста для детектора тапов (план @57).
+            self.gesture_start = Some(std::time::Instant::now());
+            self.gesture_fingers = self.active_touches.len();
+            self.gesture_pan = 0.0;
+            self.gesture_zoomed = false;
         }
         if self.touch_gesture {
             // Жест двумя пальцами: не начинаем и не продолжаем рисование.
             pressed = false;
             released = false;
             moves.clear();
+            // Трекинг для детекции тапа: число пальцев, пан, зум (план @57).
+            self.gesture_fingers = self.gesture_fingers.max(self.active_touches.len());
+            self.gesture_pan += multi_translation.length();
+            if zoom_delta != 1.0 {
+                self.gesture_zoomed = true;
+            }
+        }
+        // Многоточечный жест закончился (все пальцы подняты): быстрый и без пана/зума — тап
+        // (план @57). 2 пальца = undo, 3 = redo. Иначе это была панорама/зум — ничего не делаем.
+        if self.touch_gesture && self.active_touches.is_empty() {
+            let tapped = !self.gesture_zoomed
+                && self.gesture_pan < TAP_PAN_MAX
+                && self.gesture_start.is_some_and(|t| t.elapsed() < TAP_MAX);
+            if tapped {
+                match self.gesture_fingers {
+                    2 => self.undo(),
+                    3 => self.redo(),
+                    _ => {}
+                }
+            }
+            self.touch_gesture = false;
+            self.gesture_start = None;
         }
         if !covered && multi_translation != Vec2::ZERO {
             // Две ладони/пальца тянут холст как плоскость; масштаб считается отдельно ниже.
