@@ -774,6 +774,13 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
                 Stroke::new(1.5_f32, c),
             );
         }
+        "touch" => {
+            // Палец касается экрана: точка контакта + круги-волны (тап). Кнопка режима пальца (Dev4).
+            let c0 = ctr + Vec2::new(0.0, k * 0.2);
+            p.circle_filled(c0, k * 0.26, c);
+            p.circle_stroke(c0, k * 0.55, Stroke::new(1.2_f32, c));
+            p.circle_stroke(c0, k * 0.85, Stroke::new(0.9_f32, c));
+        }
         "pen" => {
             p.line_segment(
                 [

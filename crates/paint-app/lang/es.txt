@@ -1578,3 +1578,9 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Меню = Menú
 Сборка: {0} = Compilación: {0}
 Миниатюра = Miniatura
+
+# i18n: телефонный док — блокировка ориентации + режим пальца (Dev3/Dev4)
+Разблокировать ориентацию = Desbloquear orientación
+Заблокировать ориентацию = Bloquear orientación
+Палец двигает холст — коснуться, чтобы палец рисовал = El dedo desplaza el lienzo — toca para que el dedo dibuje
+Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = El dedo dibuja — toca para que el dedo desplace (dos dedos)

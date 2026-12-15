@@ -289,6 +289,27 @@ pub fn open_url(url: &str) {
     });
 }
 
+/// Заблокировать (заморозить текущую) или снять блокировку ориентации экрана (Dev3).
+/// Вызывается из кнопки дока на телефоне; на десктопе не используется.
+pub fn lock_orientation(locked: bool) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `open_url`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        env.call_static_method(
+            &class,
+            jni_str!("lockOrientation"),
+            jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(&activity), JValue::Bool(locked)],
+        )?;
+        Ok(())
+    });
+}
+
 /// JNI-колбэк `SafActivity.nativeSafResult`.
 #[no_mangle]
 pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafResult(

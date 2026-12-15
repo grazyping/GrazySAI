@@ -1495,6 +1495,23 @@ const SWATCHES: usize = 104;
 /// Сколько недавних цветов помнить.
 const RECENT_COLORS: usize = 16;
 
+/// Базовая палитра для телефона: заполняет образцы цвета, чтобы палитра не была пустой
+/// (иначе на телефоне цвета взять неоткуда — круг свёрнут, образцы пусты). Только phone-гейт.
+const DEFAULT_PALETTE: [Color32; 32] = [
+    // Светлые (радуга)
+    Color32::from_rgb(230, 40, 40), Color32::from_rgb(240, 130, 30), Color32::from_rgb(245, 215, 40), Color32::from_rgb(160, 220, 40),
+    Color32::from_rgb(50, 190, 60), Color32::from_rgb(40, 210, 150), Color32::from_rgb(40, 200, 220), Color32::from_rgb(40, 150, 230),
+    // Сине-фиолетовые и тёплые
+    Color32::from_rgb(50, 90, 220), Color32::from_rgb(120, 70, 220), Color32::from_rgb(200, 60, 210), Color32::from_rgb(235, 70, 150),
+    Color32::from_rgb(140, 85, 45), Color32::from_rgb(205, 165, 110), Color32::from_rgb(130, 130, 50), Color32::from_rgb(30, 50, 110),
+    // Тёмные
+    Color32::from_rgb(140, 25, 25), Color32::from_rgb(150, 80, 20), Color32::from_rgb(150, 130, 25), Color32::from_rgb(25, 110, 40),
+    Color32::from_rgb(20, 110, 110), Color32::from_rgb(25, 50, 130), Color32::from_rgb(70, 40, 130), Color32::from_rgb(120, 35, 120),
+    // Нейтральные
+    Color32::from_rgb(255, 255, 255), Color32::from_rgb(200, 200, 200), Color32::from_rgb(130, 130, 130), Color32::from_rgb(70, 70, 70),
+    Color32::from_rgb(20, 20, 20), Color32::from_rgb(245, 180, 200), Color32::from_rgb(150, 205, 240), Color32::from_rgb(245, 235, 205),
+];
+
 
 /// Масштабы в списке быстрой панели, %.
 const ZOOMS: [f32; 14] = [
@@ -1702,6 +1719,10 @@ struct PaintApp {
     /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
     #[cfg(target_os = "android")]
     last_pen_use: Option<std::time::Instant>,
+    /// Блокировка ориентации (Dev3): заморозить текущую ориентацию экрана. Android — кнопка
+    /// дока; десктоп не используется. Не персистится — при запуске всегда свободная ориентация.
+    #[cfg(target_os = "android")]
+    orientation_locked: bool,
     /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
     /// касание уже кончилось — иначе последняя точка при отрыве шла бы с нажимом мыши 1,0.
     stroke_by_touch: bool,
@@ -2093,6 +2114,8 @@ impl PaintApp {
             #[cfg(target_os = "android")]
             ime_open: false,
             touch_source: TouchSource::Unknown,
+            #[cfg(target_os = "android")]
+            orientation_locked: false,
             #[cfg(target_os = "android")]
             last_pen_use: None,
             stroke_by_touch: false,
@@ -9617,70 +9640,26 @@ app.open_canvas_dialog(d == "resolution")
         });
     }
 
-    /// Телефон (фаза 3): кнопки дока — 6 основных инструментов (общие для портрета и
-    /// ландшафта). `b` — размер кнопки-иконки. docs/mobile-adaptation-plan.md, фаза 3 (p3-dock).
-    fn tool_dock_buttons(&mut self, ui: &mut egui::Ui, b: Vec2) {
+    /// Кнопка дока «инструмент» (Кисть/Заливка/Пипетка/Перемещение/Рука): ставит активный
+    /// инструмент. Общая для портретного (ряды) и ландшафтного (колонка) докуков — иначе
+    /// два ряда дублировали бы тело каждой кнопки.
+    fn dock_tool(&mut self, ui: &mut egui::Ui, b: Vec2, tool: Tool, label: &'static str, glyph: &'static str) {
         if sai_ui::icon_button(
             ui,
             b,
-            self.tool == Tool::Brush,
+            self.tool == tool,
             true,
-            tr("Кисть"),
-            |p, r, c| sai_ui::glyph(p, r, c, "brush"),
+            tr(label),
+            |p, r, c| sai_ui::glyph(p, r, c, glyph),
         )
         .clicked()
         {
-            self.tool = Tool::Brush;
+            self.tool = tool;
         }
-        if sai_ui::icon_button(
-            ui,
-            b,
-            self.tool == Tool::Fill,
-            true,
-            tr("Заливка"),
-            |p, r, c| sai_ui::glyph(p, r, c, "bucket"),
-        )
-        .clicked()
-        {
-            self.tool = Tool::Fill;
-        }
-        if sai_ui::icon_button(
-            ui,
-            b,
-            self.tool == Tool::Picker,
-            true,
-            tr("Пипетка"),
-            |p, r, c| sai_ui::glyph(p, r, c, "picker"),
-        )
-        .clicked()
-        {
-            self.tool = Tool::Picker;
-        }
-        if sai_ui::icon_button(
-            ui,
-            b,
-            self.tool == Tool::Move,
-            true,
-            tr("Перемещение"),
-            |p, r, c| sai_ui::glyph(p, r, c, "move"),
-        )
-        .clicked()
-        {
-            self.tool = Tool::Move;
-        }
-        if sai_ui::icon_button(
-            ui,
-            b,
-            self.tool == Tool::Hand,
-            true,
-            tr("Рука (панорама)"),
-            |p, r, c| sai_ui::glyph(p, r, c, "hand"),
-        )
-        .clicked()
-        {
-            self.tool = Tool::Hand;
-        }
-        ui.separator();
+    }
+
+    /// Кнопка дока «Отменить».
+    fn dock_undo(&mut self, ui: &mut egui::Ui, b: Vec2) {
         if sai_ui::icon_button(
             ui,
             b,
@@ -9695,17 +9674,111 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Телефон портрет: док снизу — горизонтальный ряд 48px (зона большого пальца).
+    /// Режим телефона (Dev3): блокировка ориентации экрана — только Android (cfg).
+    #[cfg(target_os = "android")]
+    fn dock_lock(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        let locked = self.orientation_locked;
+        if sai_ui::icon_button(
+            ui,
+            b,
+            locked,
+            true,
+            if locked {
+                tr("Разблокировать ориентацию")
+            } else {
+                tr("Заблокировать ориентацию")
+            },
+            |p, r, c| sai_ui::glyph(p, r, c, "lock_all"),
+        )
+        .clicked()
+        {
+            self.orientation_locked = !locked;
+            android::lock_orientation(self.orientation_locked);
+        }
+    }
+
+    /// Режим телефона (Dev4): палец рисует/двигает холст — только Android (cfg).
+    #[cfg(target_os = "android")]
+    fn dock_finger(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        let finger_pans = self.opts.finger_mode == FingerMode::Always;
+        if sai_ui::icon_button(
+            ui,
+            b,
+            finger_pans,
+            true,
+            if finger_pans {
+                tr("Палец двигает холст — коснуться, чтобы палец рисовал")
+            } else {
+                tr("Палец рисует — коснуться, чтобы палец двигал холст (два пальца)")
+            },
+            |p, r, c| sai_ui::glyph(p, r, c, "touch"),
+        )
+        .clicked()
+        {
+            self.opts.finger_mode = if finger_pans {
+                FingerMode::UntilPenUsed
+            } else {
+                FingerMode::Always
+            };
+        }
+    }
+
+    /// Телефон (фаза 3): кнопки дока — ландшафт одной вертикальной колонкой (40px).
+    /// Портрет собирает два ряда из тех же helper'ов (см. mobile_tool_dock).
+    /// docs/mobile-adaptation-plan.md, фаза 3 (p3-dock).
+    fn tool_dock_buttons(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
+        self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
+        self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
+        self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
+        self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
+        ui.separator();
+        self.dock_undo(ui, b);
+        // Режимы телефона (Dev3+Dev4) — только Android: блокировка ориентации + режим пальца.
+        // Десктоп не затронут (cfg). Разделитель отделяет системные переключатели от инструментов.
+        #[cfg(target_os = "android")]
+        {
+            ui.separator();
+            self.dock_lock(ui, b);
+            self.dock_finger(ui, b);
+        }
+    }
+
+    /// Телефон портрет: док снизу — два ряда по 4 кнопки × 48px (зона большого пальца).
+    /// 8 кнопок × 48px не влезают в один ряд на экран 384dp, поэтому два ряда
+    /// (решение автора 15.12.2026): все инструменты видны сразу, без прокрутки.
     fn mobile_tool_dock(&mut self, ui: &mut egui::Ui) {
         let b = Vec2::splat(48.0);
-        ui.horizontal(|ui| self.tool_dock_buttons(ui, b));
+        ui.vertical(|ui| {
+            // Ряд 1: инструменты.
+            ui.horizontal(|ui| {
+                self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
+                self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
+                self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
+                self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
+            });
+            // Ряд 2: рука, отмена + режимы телефона (блокировка ориентации, палец).
+            ui.horizontal(|ui| {
+                self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
+                self.dock_undo(ui, b);
+                #[cfg(target_os = "android")]
+                {
+                    self.dock_lock(ui, b);
+                    self.dock_finger(ui, b);
+                }
+            });
+        });
     }
 
     /// Телефон ландшафт: док сбоку — вертикальная колонка компактных 40px кнопок
-    /// (план @62: «ландшафт → тулбар сбоку»; 6×40+отступы ≈272px влезает в высоту панели).
+    /// (план @62: «ландшафт → тулбар сбоку»). 8×40px могут не влезть в высоту панели
+    /// на компактном ландшафте (меню-бар сверху её урезает) — ScrollArea как страховка:
+    /// прокрутка вместо обрезки; если влезает, скроллбар не показывается.
     fn mobile_tool_dock_side(&mut self, ui: &mut egui::Ui) {
         let b = Vec2::splat(40.0);
-        ui.vertical(|ui| self.tool_dock_buttons(ui, b));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.tool_dock_buttons(ui, b));
     }
 
     /// Отделённые панели (Separate User Interface Panel в SAI) — каждая в своём окне системы;
@@ -14881,8 +14954,15 @@ impl eframe::App for PaintApp {
             for v in self.win.show.iter_mut().take(4) {
                 *v = false;
             }
-            // Компактный колор-пикер: только образцы цвета [круг, RGB, HSV, смеситель, образцы, черновик]
-            self.color_views = [false, false, false, false, true, false];
+            // Компактный колор-пикер: круг + образцы цвета [круг, RGB, HSV, смеситель, образцы, черновик].
+            // Круг включён — на телефоне есть полноценный пикер; образцы заполнены палитрой ниже.
+            self.color_views = [true, false, false, false, true, false];
+            // Дефолтная палитра в образцы: иначе на телефоне цвета неоткуда брать (swatches пусты).
+            if self.swatches.iter().all(|s| s.is_none()) {
+                for (i, slot) in self.swatches.iter_mut().enumerate() {
+                    *slot = DEFAULT_PALETTE.get(i).copied();
+                }
+            }
         }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
