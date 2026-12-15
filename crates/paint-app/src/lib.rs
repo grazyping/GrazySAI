@@ -6316,6 +6316,13 @@ app.open_canvas_dialog(d == "resolution")
                         false
                     }
                 };
+                // Палец не имеет значимого нажима: на многих устройствах getPressure()=0,
+                // и мазок кисти выходил бы нулевой толщины (невидимый). Рисуем палец с
+                // полным нажимом; перо (Pen) сохраняет настоящий нажим. Десктоп не задет
+                // (TouchSource::Touch существует только на Android; virtual_pen льёт force
+                // при touch_source=Unknown и идёт этой же веткой с сырым f).
+                #[cfg(target_os = "android")]
+                let f = if self.touch_source != TouchSource::Pen { 1.0 } else { f };
                 (f, gate(self.opts.pressure_curve.apply(f)), eraser, self.touch_source_name())
             },
             _ => (1.0, 1.0, false, if self.touch_source == TouchSource::Unknown { tr("мышь") } else { self.touch_source_name() }),
