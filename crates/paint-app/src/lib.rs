@@ -1533,6 +1533,9 @@ struct PaintApp {
     /// Стыкуемые панели рисуются, а дерево вкладок вынуто: сохранение настроек — отложить.
     panels_busy: std::cell::Cell<bool>,
     save_later: std::cell::Cell<bool>,
+    /// Телефон: холст-первым — один раз на запуск закрываем боковые панели (флаг не
+    /// персистится, действует на каждый запуск; заново открыть можно меню «Вид»).
+    phone_canvas_first: bool,
     /// Окно «Марионетка» и булавки на холсте.
     puppet: puppet_ui::PuppetUi,
     s3d_mode: scene3d::MouseMode,
@@ -1956,6 +1959,7 @@ impl PaintApp {
             dock_windows: Vec::new(),
             panels_busy: Default::default(),
             save_later: Default::default(),
+            phone_canvas_first: false,
             puppet: Default::default(),
             s3d_mode: scene3d::MouseMode::Camera,
             layer_drag: None,
@@ -9509,6 +9513,36 @@ app.open_canvas_dialog(d == "resolution")
         self.separate_panels_inner(ctx);
     }
 
+    /// Телефон: боковые панели как плавающие оверлеи поверх холста (холст занимает всю
+    /// ширину, панели места не резервируют). Открытие/закрытие — через show[i]: крестик на
+    /// окне закрывает, меню «Вид» открывает заново. (docs/mobile-adaptation-plan.md, фаза 2.)
+    fn mobile_panel_overlays(&mut self, ctx: &egui::Context) {
+        for i in [3usize, 2, 1, 0] {
+            if !self.win.show[i] {
+                continue;
+            }
+            let title = tr(SHOW_NAMES[i]);
+            let mut vis = true;
+            egui::Window::new(title)
+                .id(egui::Id::new(("mobile_panel", i)))
+                .open(&mut vis)
+                .default_size([236.0, 340.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("mobile_panel_scroll", i))
+                        .show(ui, |ui| {
+                            if i >= 2 {
+                                self.left_panel(ui, i == 2, i == 3);
+                            } else {
+                                self.right_panel(ui, i == 0, i == 1);
+                            }
+                        });
+                });
+            self.win.show[i] = vis;
+        }
+    }
+
     /// Конец показа стыкуемых панелей (дерево вкладок на это время вынуто): отложенное
     /// сохранение настроек.
     fn finish_panels(&mut self) {
@@ -14502,6 +14536,14 @@ impl eframe::App for PaintApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_safe_corners(ctx);
+        // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
+        // всю ширину); заново открыть можно меню «Вид». Флаг не персистится — на каждый запуск.
+        if !self.phone_canvas_first && layout_class(ctx) == LayoutClass::Phone {
+            self.phone_canvas_first = true;
+            for v in self.win.show.iter_mut().take(4) {
+                *v = false;
+            }
+        }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
         }
@@ -15143,7 +15185,15 @@ impl eframe::App for PaintApp {
         }
         let side = |right: bool, id: &'static str| if right { egui::SidePanel::right(id) } else { egui::SidePanel::left(id) };
         let docked = self.win.dock && !self.win.panels_hidden;
-        if !self.win.panels_hidden {
+        if layout_class(ctx) == LayoutClass::Phone {
+            // Телефон: холст получает всю ширину — боковые панели становятся плавающими
+            // оверлеями поверх него (место не занимают); открытие/закрытие — через show[i]
+            // (крестик на окне, меню «Вид»). docs/mobile-adaptation-plan.md, фаза 2.
+            self.mobile_panel_overlays(ctx);
+            if self.win.show[4] {
+                egui::TopBottomPanel::top("quick").show(ctx, |ui| self.quick_bar(ui));
+            }
+        } else if !self.win.panels_hidden {
             let full = self.win.show;
             // отделённые панели — в своих окнах, в главном их место освобождается
             self.separate_panels(ctx);
