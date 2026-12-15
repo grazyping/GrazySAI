@@ -9513,85 +9513,95 @@ app.open_canvas_dialog(d == "resolution")
         });
     }
 
-    /// Телефон (фаза 3): нижний тач-док — основные инструменты под большим пальцем (48px),
-    /// чтобы не открывать оверлейную панель инструментов. docs/mobile-adaptation-plan.md, фаза 3.
+    /// Телефон (фаза 3): кнопки дока — 6 основных инструментов (общие для портрета и
+    /// ландшафта). `b` — размер кнопки-иконки. docs/mobile-adaptation-plan.md, фаза 3 (p3-dock).
+    fn tool_dock_buttons(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == Tool::Brush,
+            true,
+            tr("Кисть"),
+            |p, r, c| sai_ui::glyph(p, r, c, "brush"),
+        )
+        .clicked()
+        {
+            self.tool = Tool::Brush;
+        }
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == Tool::Fill,
+            true,
+            tr("Заливка"),
+            |p, r, c| sai_ui::glyph(p, r, c, "bucket"),
+        )
+        .clicked()
+        {
+            self.tool = Tool::Fill;
+        }
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == Tool::Picker,
+            true,
+            tr("Пипетка"),
+            |p, r, c| sai_ui::glyph(p, r, c, "picker"),
+        )
+        .clicked()
+        {
+            self.tool = Tool::Picker;
+        }
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == Tool::Move,
+            true,
+            tr("Перемещение"),
+            |p, r, c| sai_ui::glyph(p, r, c, "move"),
+        )
+        .clicked()
+        {
+            self.tool = Tool::Move;
+        }
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == Tool::Hand,
+            true,
+            tr("Рука (панорама)"),
+            |p, r, c| sai_ui::glyph(p, r, c, "hand"),
+        )
+        .clicked()
+        {
+            self.tool = Tool::Hand;
+        }
+        ui.separator();
+        if sai_ui::icon_button(
+            ui,
+            b,
+            false,
+            self.doc.can_undo(),
+            &keys::hint(tr("Отменить (Ctrl+Z)")),
+            |p, r, c| sai_ui::glyph(p, r, c, "undo"),
+        )
+        .clicked()
+        {
+            self.undo();
+        }
+    }
+
+    /// Телефон портрет: док снизу — горизонтальный ряд 48px (зона большого пальца).
     fn mobile_tool_dock(&mut self, ui: &mut egui::Ui) {
         let b = Vec2::splat(48.0);
-        ui.horizontal(|ui| {
-            if sai_ui::icon_button(
-                ui,
-                b,
-                self.tool == Tool::Brush,
-                true,
-                tr("Кисть"),
-                |p, r, c| sai_ui::glyph(p, r, c, "brush"),
-            )
-            .clicked()
-            {
-                self.tool = Tool::Brush;
-            }
-            if sai_ui::icon_button(
-                ui,
-                b,
-                self.tool == Tool::Fill,
-                true,
-                tr("Заливка"),
-                |p, r, c| sai_ui::glyph(p, r, c, "bucket"),
-            )
-            .clicked()
-            {
-                self.tool = Tool::Fill;
-            }
-            if sai_ui::icon_button(
-                ui,
-                b,
-                self.tool == Tool::Picker,
-                true,
-                tr("Пипетка"),
-                |p, r, c| sai_ui::glyph(p, r, c, "picker"),
-            )
-            .clicked()
-            {
-                self.tool = Tool::Picker;
-            }
-            if sai_ui::icon_button(
-                ui,
-                b,
-                self.tool == Tool::Move,
-                true,
-                tr("Перемещение"),
-                |p, r, c| sai_ui::glyph(p, r, c, "move"),
-            )
-            .clicked()
-            {
-                self.tool = Tool::Move;
-            }
-            if sai_ui::icon_button(
-                ui,
-                b,
-                self.tool == Tool::Hand,
-                true,
-                tr("Рука (панорама)"),
-                |p, r, c| sai_ui::glyph(p, r, c, "hand"),
-            )
-            .clicked()
-            {
-                self.tool = Tool::Hand;
-            }
-            ui.separator();
-            if sai_ui::icon_button(
-                ui,
-                b,
-                false,
-                self.doc.can_undo(),
-                &keys::hint(tr("Отменить (Ctrl+Z)")),
-                |p, r, c| sai_ui::glyph(p, r, c, "undo"),
-            )
-            .clicked()
-            {
-                self.undo();
-            }
-        });
+        ui.horizontal(|ui| self.tool_dock_buttons(ui, b));
+    }
+
+    /// Телефон ландшафт: док сбоку — вертикальная колонка компактных 40px кнопок
+    /// (план @62: «ландшафт → тулбар сбоку»; 6×40+отступы ≈272px влезает в высоту панели).
+    fn mobile_tool_dock_side(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(40.0);
+        ui.vertical(|ui| self.tool_dock_buttons(ui, b));
     }
 
     /// Отделённые панели (Separate User Interface Panel в SAI) — каждая в своём окне системы;
@@ -15270,12 +15280,24 @@ impl eframe::App for PaintApp {
                 });
             });
         });
-        // Телефон (фаза 3): нижний тач-док — основные инструменты под большим пальцем
-        // (docs/mobile-adaptation-plan.md, p3-dock). На десктопе/планшете не рисуется.
+        // Телефон (фаза 3): тач-док с основными инструментами. Портрет — снизу (ряд под
+        // большим пальцем); ландшафт — сбоку (вертикаль, зона большого пальца при горизонтальном
+        // держании; план @62 «ландшафт → тулбар сбоку»). Десктоп/планшет — не рисуется.
         if layout_class(ctx) == LayoutClass::Phone {
-            egui::TopBottomPanel::bottom("dock").frame(bottom_frame).show(ctx, |ui| {
-                self.mobile_tool_dock(ui);
-            });
+            let r = ctx.screen_rect();
+            if r.width() > r.height() {
+                egui::SidePanel::right("dock")
+                    .frame(bottom_frame)
+                    .resizable(false)
+                    .exact_width(58.0)
+                    .show(ctx, |ui| {
+                        self.mobile_tool_dock_side(ui);
+                    });
+            } else {
+                egui::TopBottomPanel::bottom("dock").frame(bottom_frame).show(ctx, |ui| {
+                    self.mobile_tool_dock(ui);
+                });
+            }
         }
         if (ctx.zoom_factor() - self.win.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.win.ui_scale);
