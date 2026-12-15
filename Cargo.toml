@@ -31,3 +31,8 @@ todo = "warn"
 # Своя копия egui-wgpu 0.29.1 с одной правкой (vendor/egui-wgpu/PATCHED.md)
 [patch.crates-io]
 egui-wgpu = { path = "vendor/egui-wgpu" }
+# vendor/winit — копия winit 0.30.13 с Android-дополнениями (stylus/pause/
+# input-source). Без этого патча `winit = "0.30"` уходит на crates.io, где нет
+# platform::android::{set_pause_callback,last_stylus_eraser,...}, и Android-
+# сборка paint-app не компилируется. Десктоп не затронут: бэкенды те же 0.30.13.
+winit = { path = "vendor/winit" }
