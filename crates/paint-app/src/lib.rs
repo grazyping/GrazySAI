@@ -2295,6 +2295,19 @@ app.open_canvas_dialog(d == "resolution")
             Ok("artistic") => app.open_filter(FilterKind::Artistic),
             _ => {}
         }
+        // Для проверок мобильной раскладки: PAINT_SHOW_PANEL=0..3 — открыть панель-шторку
+        // (Навигатор/Слои/Цвет/Инструменты) при запуске. phone_canvas_first=true, чтобы
+        // Phone-инит первого кадра (canvas-first) не закрыл её.
+        if let Some(i) = std::env::var("PAINT_SHOW_PANEL").ok().and_then(|v| v.parse::<usize>().ok()) {
+            if i < 4 {
+                app.phone_canvas_first = true;
+                // Эксклюзивно, как меню «Показать»: открыть панель i, остальные [0..3] закрыть
+                // (иначе bottom sheets из старых настроек наложились бы друг на друга).
+                for (j, slot) in app.win.show.iter_mut().enumerate().take(4) {
+                    *slot = j == i;
+                }
+            }
+        }
         // Для проверок: PAINT_TOOL=move|marquee|lasso|wand — инструмент при запуске;
         // PAINT_SELECT=x0,y0,x1,y1 — готовое выделение прямоугольником.
         // для замеров: размер кисти (PAINT_BRUSH_SIZE) и новый холст ШxВ (PAINT_CANVAS)
@@ -9293,6 +9306,15 @@ app.open_canvas_dialog(d == "resolution")
                 ui.menu_button(menu_icons::label("Показать"), |ui| {
                     for (i, name) in SHOW_NAMES.iter().enumerate() {
                         if sai_ui::menu_checkbox(ui, &mut self.win.show[i], tr(name)).changed() {
+                            // На Phone нижние шторки эксклюзивны: одна панель за раз (план @52),
+                            // иначе несколько bottom sheets наложились бы друг на друга.
+                            if self.win.show[i] && i < 4 && layout_class(ui.ctx()) == LayoutClass::Phone {
+                                for (j, slot) in self.win.show.iter_mut().enumerate().take(4) {
+                                    if j != i {
+                                        *slot = false;
+                                    }
+                                }
+                            }
                             self.save_settings();
                         }
                     }
@@ -9692,31 +9714,52 @@ app.open_canvas_dialog(d == "resolution")
         self.separate_panels_inner(ctx);
     }
 
-    /// Телефон: боковые панели как плавающие оверлеи поверх холста (холст занимает всю
-    /// ширину, панели места не резервируют). Открытие/закрытие — через show[i]: крестик на
-    /// окне закрывает, меню «Вид» открывает заново. (docs/mobile-adaptation-plan.md, фаза 2.)
+    /// Телефон: боковые панели — нижние шторки (bottom sheets), выезжающие снизу поверх холста
+    /// (холст занимает всю ширину и всегда видим). Закрытие — ✕ в шапке или меню «Вид». На Phone
+    /// шторки эксклюзивны: одна за раз (меню «Показать» закрывает остальные).
+    /// (docs/mobile-adaptation-plan.md @52, фаза 3.)
     fn mobile_panel_overlays(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let sheet_w = (screen.width() * 0.94).min(440.0);
         for i in [3usize, 2, 1, 0] {
             if !self.win.show[i] {
                 continue;
             }
             let title = tr(SHOW_NAMES[i]);
             let mut vis = true;
-            egui::Window::new(title)
-                .id(egui::Id::new(("mobile_panel", i)))
-                .open(&mut vis)
-                .default_size([236.0, 340.0])
-                .resizable(true)
+            egui::Area::new(egui::Id::new(("mobile_sheet", i)))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -6.0])
+                .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("mobile_panel_scroll", i))
-                        .show(ui, |ui| {
-                            if i >= 2 {
-                                self.left_panel(ui, i == 2, i == 3);
-                            } else {
-                                self.right_panel(ui, i == 0, i == 1);
-                            }
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(sheet_w);
+                        // Шапка: название слева, ✕ справа.
+                        ui.horizontal(|ui| {
+                            ui.strong(title);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let close = sai_ui::icon_button(ui, Vec2::splat(22.0), false, true, tr("Закрыть"), |p, r, c| {
+                                    let pad = 5.0;
+                                    let stroke = egui::Stroke::new(1.6_f32, c);
+                                    p.line_segment([r.left_top() + Vec2::splat(pad), r.right_bottom() - Vec2::splat(pad)], stroke);
+                                    p.line_segment([r.right_top() + Vec2::new(-pad, pad), r.left_bottom() + Vec2::new(pad, -pad)], stroke);
+                                });
+                                if close.clicked() {
+                                    vis = false;
+                                }
+                            });
                         });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("mobile_sheet_scroll", i))
+                            .max_height(340.0)
+                            .show(ui, |ui| {
+                                if i >= 2 {
+                                    self.left_panel(ui, i == 2, i == 3);
+                                } else {
+                                    self.right_panel(ui, i == 0, i == 1);
+                                }
+                            });
+                    });
                 });
             self.win.show[i] = vis;
         }
@@ -11189,7 +11232,15 @@ app.open_canvas_dialog(d == "resolution")
         let mut changed = false;
         let show_nav = nav;
         if show_nav {
-            self.navigator(ui);
+            // На Phone миниатюра (150px) отъедает много места в шторке — сворачиваемая
+            // секция, свёрнута по умолчанию; на десктопе видна всегда.
+            if layout_class(ui.ctx()) == LayoutClass::Phone {
+                if sai_ui::section(ui, "nav_thumb", tr("Миниатюра")) {
+                    self.navigator(ui);
+                }
+            } else {
+                self.navigator(ui);
+            }
         }
         let lw = sai_ui::label_w(ui, 44.0, &[tr("Масштаб"), tr("Угол")]);
         let lw_fx = sai_ui::label_w(

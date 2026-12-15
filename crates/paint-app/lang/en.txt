@@ -1578,3 +1578,4 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Рука (панорама) = Hand (pan)
 Меню = Menu
 Сборка: {0} = Build: {0}
+Миниатюра = Thumbnail
