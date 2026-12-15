@@ -9822,9 +9822,12 @@ app.open_canvas_dialog(d == "resolution")
                             });
                         });
                         ui.separator();
+                        // Высота под экран: на портретном телефоне в color-панели все секции,
+                        // поэтому показываем больше без лишней прокрутки; ландшафт — не ниже 340.
+                        let sheet_h = (screen.height() * 0.55).clamp(340.0, 560.0);
                         egui::ScrollArea::vertical()
                             .id_salt(("mobile_sheet_scroll", i))
-                            .max_height(340.0)
+                            .max_height(sheet_h)
                             .show(ui, |ui| {
                                 if i >= 2 {
                                     self.left_panel(ui, i == 2, i == 3);
@@ -9889,10 +9892,23 @@ app.open_canvas_dialog(d == "resolution")
     /// окне и во вкладке — одна).
     fn left_panel(&mut self, ui: &mut egui::Ui, color: bool, tools: bool) {
         if color {
+        let phone = layout_class(ui.ctx()) == LayoutClass::Phone;
+        // Недавние цвета мазков (только телефон): ряд ячеек вверху панели, как в быстрой палитре,
+        // новые первыми; щелчок — взять цвет. Десктоп не трогаем: там недавние в quick-палитре.
+        if phone && !self.recent_colors.is_empty() {
+            let n = self.recent_colors.len();
+            let cell = ((ui.available_width() - 2.0) / n as f32).floor().clamp(10.0, 24.0);
+            if let Some(c) = sai_ui::recent_row(ui, &self.recent_colors, cell) {
+                self.set_color(c);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
         // Переключатели панели цвета, как у образца: круг, ползунки RGB, ползунки HSV — каждый
-        // показывается или прячется отдельно.
+        // показывается или прячется отдельно. На телефоне кнопки крупнее (40 px) под палец.
         ui.horizontal(|ui| {
-            let b = Vec2::splat(18.0);
+            let b = if phone { Vec2::splat(40.0) } else { Vec2::splat(18.0) };
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
                 p.circle_stroke(r.center(), r.width() / 2.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
             })
@@ -14954,9 +14970,9 @@ impl eframe::App for PaintApp {
             for v in self.win.show.iter_mut().take(4) {
                 *v = false;
             }
-            // Компактный колор-пикер: круг + образцы цвета [круг, RGB, HSV, смеситель, образцы, черновик].
-            // Круг включён — на телефоне есть полноценный пикер; образцы заполнены палитрой ниже.
-            self.color_views = [true, false, false, false, true, false];
+            // Полная панель цвета, как на десктопе: все секции включены [круг, RGB, HSV, смеситель,
+            // образцы, черновик]. Лишнее сворачивается крупными тумблерами над панелью.
+            self.color_views = [true; 6];
             // Дефолтная палитра в образцы: иначе на телефоне цвета неоткуда брать (swatches пусты).
             if self.swatches.iter().all(|s| s.is_none()) {
                 for (i, slot) in self.swatches.iter_mut().enumerate() {
