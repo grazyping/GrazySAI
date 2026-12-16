@@ -12399,7 +12399,9 @@ app.open_canvas_dialog(d == "resolution")
                     if let (Some((anchor, start_zoom)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
                         let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
                         if zoom != self.zoom {
-                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset);
+                            // Якорь притянут к документу: зум мимо холста не уводит его
+                            // за пределы интерфейса (проблема #126).
+                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
                             self.zoom = zoom;
                             self.offset += canvas_anchor - to_canvas(anchor, self.zoom, self.offset);
                         }
@@ -12411,7 +12413,9 @@ app.open_canvas_dialog(d == "resolution")
             }
             if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let anchor = to_canvas(pos, self.zoom, self.offset);
+                    // Якорь притянут к документу: зум мимо холста не уводит его
+                    // за пределы интерфейса (проблема #126).
+                    let anchor = to_canvas(pos, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
                     let out = ui.input(|i| i.modifiers.alt);
                     self.zoom = (if out {
                         self.zoom / 1.5
