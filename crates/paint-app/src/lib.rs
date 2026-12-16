@@ -9495,34 +9495,31 @@ app.open_canvas_dialog(d == "resolution")
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
                 // Как у цветового круга: красный слева вверху, тон растёт по часовой.
                 let center = r.center();
-                let outer = r.width() / 2.0 + 1.0;
-                let inner = r.width() / 2.0 - 1.0;
-                let n = 48;
-                let last = (hue_stops.len() - 1) as f32;
-                let mut mesh = egui::Mesh::default();
-                for i in 0..=n {
-                    let t = i as f32 / n as f32;
-                    let f = t * last;
+                let start = -0.75 * std::f32::consts::PI;
+                let color_at = move |t: f32| -> Color32 {
+                    let f = t.rem_euclid(1.0) * (hue_stops.len() - 1) as f32;
                     let k = (f.floor() as usize).min(hue_stops.len() - 1);
                     let f = f - k as f32;
                     let c0 = hue_stops[k];
                     let c1 = hue_stops[(k + 1).min(hue_stops.len() - 1)];
-                    let color = Color32::from_rgb(
+                    Color32::from_rgb(
                         (c0.r() as f32 + (c1.r() as f32 - c0.r() as f32) * f).round() as u8,
                         (c0.g() as f32 + (c1.g() as f32 - c0.g() as f32) * f).round() as u8,
                         (c0.b() as f32 + (c1.b() as f32 - c0.b() as f32) * f).round() as u8,
-                    );
-                    let angle = -0.75 * std::f32::consts::PI + t * std::f32::consts::TAU;
-                    let dir = Vec2::new(angle.cos(), angle.sin());
-                    mesh.colored_vertex(center + dir * outer, color);
-                    mesh.colored_vertex(center + dir * inner, color);
-                    if i > 0 {
-                        let v = (i * 2) as u32;
-                        mesh.add_triangle(v - 2, v - 1, v);
-                        mesh.add_triangle(v - 1, v + 1, v);
-                    }
-                }
-                p.add(egui::Shape::mesh(mesh));
+                    )
+                };
+                let stroke = egui::epaint::PathStroke::new_uv(2.0_f32, move |_, pos| {
+                    let t = ((pos - center).angle() - start) / std::f32::consts::TAU;
+                    color_at(t)
+                });
+                let n = 96;
+                let points: Vec<Pos2> = (0..n)
+                    .map(|i| {
+                        let a = start + std::f32::consts::TAU * i as f32 / n as f32;
+                        center + Vec2::new(a.cos(), a.sin()) * (r.width() / 2.0)
+                    })
+                    .collect();
+                p.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(points, stroke)));
             })
             .clicked()
             {
