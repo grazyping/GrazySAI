@@ -9513,9 +9513,15 @@ app.open_canvas_dialog(d == "resolution")
                 self.color_views[3] = !self.color_views[3];
             }
             if sai_ui::icon_button(ui, b, self.color_views[4], true, tr("Образцы цвета"), |p, r, c| {
+                let gap = 1.0;
+                let cell = (r.width() - 2.0 * gap) / 3.0;
+                let step = cell + gap;
                 for k in 0..3 {
                     for j in 0..3 {
-                        let q = Rect::from_min_size(r.min + Vec2::new(j as f32 * 6.0, k as f32 * 6.0), Vec2::splat(4.5));
+                        let q = Rect::from_min_size(
+                            r.min + Vec2::new(j as f32 * step, k as f32 * step),
+                            Vec2::splat(cell),
+                        );
                         p.rect_filled(q, 0.0, c);
                     }
                 }
