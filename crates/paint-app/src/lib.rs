@@ -1667,6 +1667,9 @@ struct PaintApp {
     nav_dirty: HashSet<Key>,
     /// Когда смотрели занятость диска и что увидели.
     disk_seen: Option<(Instant, Option<(u64, u64)>)>,
+    /// Память процесса/системы — кэш на секунду: чтение procfs каждый кадр
+    /// это лишние системные вызовы в статус-баре (как диск ниже — раз в 5 секунд).
+    mem_seen: Option<(Instant, (u64, u64))>,
     /// Библиотека кистей, её окно и образцы мазков для карточек.
     lib: Option<library::Library>,
     lib_win: LibWindow,
@@ -2083,6 +2086,7 @@ impl PaintApp {
             nav: None,
             nav_dirty: HashSet::new(),
             disk_seen: None,
+            mem_seen: None,
             lib: library::Library::open(),
             lib_win: LibWindow::default(),
             lib_tex: HashMap::new(),
@@ -15596,7 +15600,11 @@ impl eframe::App for PaintApp {
                     ui.weak(note);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (used, total) = memory_use();
+                    // Память — раз в секунду, не каждый кадр (procfs-чтения дорожают).
+                    if self.mem_seen.is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(1)) {
+                        self.mem_seen = Some((Instant::now(), memory_use()));
+                    }
+                    let (used, total) = self.mem_seen.map(|(_, m)| m).unwrap_or((0, 0));
                     let mut v = if total > 0 {
                         used as f32 / total as f32 * 100.0
                     } else {
