@@ -1780,6 +1780,8 @@ struct PaintApp {
     rot_last: Option<Pos2>,
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
     zoom_drag_anchor: Option<(Pos2, f32)>,
+    /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
+    size_drag: Option<(Pos2, f32)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
     line_from: Option<InputPoint>,
@@ -2163,6 +2165,7 @@ impl PaintApp {
             pick_layer: false,
             rot_last: None,
             zoom_drag_anchor: None,
+            size_drag: None,
             line_from: None,
             last_point: None,
             last_end: None,
@@ -12353,6 +12356,22 @@ app.open_canvas_dialog(d == "resolution")
             if released || !ui.input(|i| i.pointer.primary_down()) {
                 self.ruler_drag = None;
             }
+        } else if self.size_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && ctrl && ui.input(|i| i.modifiers.alt)) {
+            // Ctrl+Alt + перетаскивание — размер кисти (как в SAI): вправо крупнее,
+            // влево мельче. Ветка стоит до «Перемещения» (Ctrl+Alt не тянет слой)
+            // и до пипетки (Alt+клик не пипеткой, когда нажат и Ctrl).
+            if self.size_drag.is_none() {
+                if let Some(pos) = pointer {
+                    self.size_drag = Some((pos, self.brushes[self.brush].params.size));
+                }
+            } else if let Some((anchor, start)) = self.size_drag {
+                if let Some(pos) = pointer {
+                    self.brushes[self.brush].params.size = size_drag_value(start, pos.x - anchor.x);
+                }
+            }
+            if released || !ui.input(|i| i.pointer.primary_down()) {
+                self.size_drag = None;
+            }
         } else if self.move_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && (self.tool == Tool::Move || (ctrl && !self.move_guarded()))) {
             // Перемещение: инструмент «Перемещение» или Ctrl + перетаскивание (как в SAI).
             if self.move_drag.is_none() {
@@ -16232,9 +16251,29 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
     ui.checkbox(&mut sc.each_shape, tr("К каждой форме")).on_hover_text(tr("Свой цвет у каждой формы; без флажка — один на весь мазок"));
 }
 
+/// Размер кисти для жеста Ctrl+Alt + перетаскивание (как в SAI): экспоненциальный
+/// рост от горизонтального смещения — 100 px вправо ≈ ×2.7, влево — обратно.
+/// Границы те же, что у клавиш «[» и «]».
+fn size_drag_value(start: f32, dx: f32) -> f32 {
+    (start * (dx / 100.0).exp()).clamp(0.1, 5000.0)
+}
+
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn size_drag_changes_brush_size_exponentially_and_clamps() {
+        // Нулевое смещение — размер не меняется.
+        assert!((size_drag_value(10.0, 0.0) - 10.0).abs() < 1e-4);
+        // Вправо — крупнее, влево — мельче; 100 px ≈ ×e.
+        assert!(size_drag_value(10.0, 100.0) > 10.0);
+        assert!(size_drag_value(10.0, -100.0) < 10.0);
+        assert!((size_drag_value(10.0, 100.0) - 10.0 * std::f32::consts::E).abs() < 1e-3);
+        // Границы те же, что у клавиш «[» и «]».
+        assert!((size_drag_value(0.5, -10_000.0) - 0.1).abs() < 1e-6);
+        assert!((size_drag_value(4000.0, 10_000.0) - 5000.0).abs() < 1e-3);
+    }
 
     #[test]
     fn gradient_preview_ignores_outdated_job_and_undoes_latest() {
