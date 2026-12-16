@@ -9503,8 +9503,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             if sai_ui::icon_button(ui, b, self.color_views[3], true, tr("Смеситель цвета"), |p, r, c| {
+                let step = 3.5;
+                let y0 = r.center().y - step * 1.5;
                 for k in 0..4 {
-                    let y = r.top() + 2.0 + k as f32 * 3.5;
+                    let y = y0 + k as f32 * step;
                     p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
                 }
             })
