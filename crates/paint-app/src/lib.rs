@@ -9490,17 +9490,53 @@ app.open_canvas_dialog(d == "resolution")
             {
                 self.color_views[0] = !self.color_views[0];
             }
-            for (i, tip) in [(1, tr("Ползунки RGB")), (2, tr("Ползунки HSV"))] {
-                if sai_ui::icon_button(ui, b, self.color_views[i], true, tip, |p, r, c| {
-                    for k in 0..3 {
-                        let y = r.top() + 2.0 + k as f32 * 4.0;
-                        p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
-                    }
-                })
-                .clicked()
-                {
-                    self.color_views[i] = !self.color_views[i];
+            if sai_ui::icon_button(ui, b, self.color_views[1], true, tr("Ползунки RGB"), |p, r, _| {
+                let colors = [
+                    Color32::from_rgb(235, 80, 80),
+                    Color32::from_rgb(90, 205, 100),
+                    Color32::from_rgb(90, 150, 255),
+                ];
+                for (k, color) in colors.into_iter().enumerate() {
+                    let y = r.top() + 2.0 + k as f32 * 4.0;
+                    p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, color));
                 }
+            })
+            .clicked()
+            {
+                self.color_views[1] = !self.color_views[1];
+            }
+            if sai_ui::icon_button(ui, b, self.color_views[2], true, tr("Ползунки HSV"), |p, r, c| {
+                let stops = [
+                    Color32::from_rgb(235, 80, 80),
+                    Color32::from_rgb(235, 210, 70),
+                    Color32::from_rgb(90, 210, 100),
+                    Color32::from_rgb(70, 210, 220),
+                    Color32::from_rgb(90, 140, 255),
+                    Color32::from_rgb(220, 90, 220),
+                    Color32::from_rgb(235, 80, 80),
+                ];
+                let y = r.top() + 2.0;
+                let mut mesh = egui::Mesh::default();
+                let last = (stops.len() - 1) as f32;
+                for (i, color) in stops.into_iter().enumerate() {
+                    let x = r.left() + r.width() * i as f32 / last;
+                    mesh.colored_vertex(Pos2::new(x, y - 0.75), color);
+                    mesh.colored_vertex(Pos2::new(x, y + 0.75), color);
+                    if i > 0 {
+                        let v = (i * 2) as u32;
+                        mesh.add_triangle(v - 2, v - 1, v);
+                        mesh.add_triangle(v - 1, v + 1, v);
+                    }
+                }
+                p.add(egui::Shape::mesh(mesh));
+                for k in 1..3 {
+                    let y = r.top() + 2.0 + k as f32 * 4.0;
+                    p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
+                }
+            })
+            .clicked()
+            {
+                self.color_views[2] = !self.color_views[2];
             }
             if sai_ui::icon_button(ui, b, self.color_views[3], true, tr("Смеситель цвета"), |p, r, c| {
                 let step = 3.5;
