@@ -1692,6 +1692,8 @@ struct PaintApp {
     tile_pixels: Vec<Color32>,
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
+    /// Допуск клика egui расширен для пера — один раз на первый кадр.
+    input_opts_tuned: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
@@ -2098,6 +2100,7 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
+            input_opts_tuned: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
@@ -14966,6 +14969,15 @@ impl eframe::App for PaintApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_safe_corners(ctx);
+        // Перо (issue #126, пункт 3): допуск клика egui по умолчанию 6 точек —
+        // дрожание руки и параллакс при касании пера часто превышают его, и
+        // нажатие кнопки не засчитывается («выбор не срабатывает, нужно кликнуть
+        // ещё раз»). Расширен до 16 точек; намеренные перетаскивания заметно
+        // крупнее, поведение мыши почти не меняется.
+        if !self.input_opts_tuned {
+            self.input_opts_tuned = true;
+            ctx.options_mut(|opts| opts.input_options.max_click_dist = 16.0);
+        }
         // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
         // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
         // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
