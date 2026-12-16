@@ -9479,12 +9479,50 @@ app.open_canvas_dialog(d == "resolution")
     /// окне и во вкладке — одна).
     fn left_panel(&mut self, ui: &mut egui::Ui, color: bool, tools: bool) {
         if color {
+        let hue_stops = [
+            Color32::from_rgb(235, 80, 80),
+            Color32::from_rgb(235, 210, 70),
+            Color32::from_rgb(90, 210, 100),
+            Color32::from_rgb(70, 210, 220),
+            Color32::from_rgb(90, 140, 255),
+            Color32::from_rgb(220, 90, 220),
+            Color32::from_rgb(235, 80, 80),
+        ];
         // Переключатели панели цвета, как у образца: круг, ползунки RGB, ползунки HSV — каждый
         // показывается или прячется отдельно.
         ui.horizontal(|ui| {
             let b = Vec2::splat(18.0);
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
-                p.circle_stroke(r.center(), r.width() / 2.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
+                // Как у цветового круга: красный слева вверху, тон растёт по часовой.
+                let center = r.center();
+                let outer = r.width() / 2.0 + 1.0;
+                let inner = r.width() / 2.0 - 1.0;
+                let n = 48;
+                let last = (hue_stops.len() - 1) as f32;
+                let mut mesh = egui::Mesh::default();
+                for i in 0..=n {
+                    let t = i as f32 / n as f32;
+                    let f = t * last;
+                    let k = (f.floor() as usize).min(hue_stops.len() - 1);
+                    let f = f - k as f32;
+                    let c0 = hue_stops[k];
+                    let c1 = hue_stops[(k + 1).min(hue_stops.len() - 1)];
+                    let color = Color32::from_rgb(
+                        (c0.r() as f32 + (c1.r() as f32 - c0.r() as f32) * f).round() as u8,
+                        (c0.g() as f32 + (c1.g() as f32 - c0.g() as f32) * f).round() as u8,
+                        (c0.b() as f32 + (c1.b() as f32 - c0.b() as f32) * f).round() as u8,
+                    );
+                    let angle = -0.75 * std::f32::consts::PI + t * std::f32::consts::TAU;
+                    let dir = Vec2::new(angle.cos(), angle.sin());
+                    mesh.colored_vertex(center + dir * outer, color);
+                    mesh.colored_vertex(center + dir * inner, color);
+                    if i > 0 {
+                        let v = (i * 2) as u32;
+                        mesh.add_triangle(v - 2, v - 1, v);
+                        mesh.add_triangle(v - 1, v + 1, v);
+                    }
+                }
+                p.add(egui::Shape::mesh(mesh));
             })
             .clicked()
             {
@@ -9506,15 +9544,6 @@ app.open_canvas_dialog(d == "resolution")
                 self.color_views[1] = !self.color_views[1];
             }
             if sai_ui::icon_button(ui, b, self.color_views[2], true, tr("Ползунки HSV"), |p, r, _| {
-                let hue = [
-                    Color32::from_rgb(235, 80, 80),
-                    Color32::from_rgb(235, 210, 70),
-                    Color32::from_rgb(90, 210, 100),
-                    Color32::from_rgb(70, 210, 220),
-                    Color32::from_rgb(90, 140, 255),
-                    Color32::from_rgb(220, 90, 220),
-                    Color32::from_rgb(235, 80, 80),
-                ];
                 let gradient = |p: &egui::Painter, y: f32, colors: &[Color32]| {
                     let mut mesh = egui::Mesh::default();
                     let last = (colors.len() - 1) as f32;
@@ -9530,7 +9559,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                     p.add(egui::Shape::mesh(mesh));
                 };
-                gradient(p, r.top() + 2.0, &hue);
+                gradient(p, r.top() + 2.0, &hue_stops);
                 gradient(p, r.top() + 6.0, &[Color32::WHITE, Color32::from_rgb(235, 80, 80)]);
                 gradient(p, r.top() + 10.0, &[Color32::BLACK, Color32::from_rgb(235, 80, 80)]);
             })
