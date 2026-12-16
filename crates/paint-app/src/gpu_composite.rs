@@ -548,7 +548,10 @@ mod tests {
 
     fn composer(pages: u32) -> Option<Composer> {
         let backends = wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..Default::default() });
+        // Без валидационного слоя по умолчанию: в debug-сборке `InstanceDescriptor::default()`
+        // включает VALIDATION, и параллельные тесты падали SIGSEGV внутри libVkLayer_khronos_validation
+        // на radv. Включить обратно: `WGPU_VALIDATION=1 cargo test`.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, flags: wgpu::InstanceFlags::empty().with_env(), ..Default::default() });
         let name = std::env::var("PAINT_GPU_TEST_NAME").unwrap_or_default();
         let adapter = instance.enumerate_adapters(backends).into_iter().find(|a| a.get_info().name.contains(&name))?;
         eprintln!("устройство: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
