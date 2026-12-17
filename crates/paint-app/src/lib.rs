@@ -24,6 +24,7 @@ mod clip;
 mod self_test;
 mod plugins;
 mod recording;
+mod stages;
 mod recovery;
 mod scene3d;
 mod actions;
@@ -1968,6 +1969,8 @@ struct PaintApp {
     keymap: keys::Keymap,
     show_keys: bool,
     key_capture: Option<keys::Action>,
+    stages_enabled: bool,
+    stages: stages::Writer,
     recovery_at: Instant,
     recovery_job: Option<std::thread::JoinHandle<Vec<String>>>,
     recovery_found: VecDeque<Arc<recovery::Slot>>,
@@ -2300,6 +2303,8 @@ impl PaintApp {
             keymap: keys::defaults(),
             show_keys: false,
             key_capture: None,
+            stages_enabled: false,
+            stages: Default::default(),
             recovery_at: Instant::now(),
             recovery_job: None,
             recovery_found: VecDeque::new(),
@@ -2608,6 +2613,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.str("viewer.view").and_then(|v| v.parse::<u16>().ok()) {
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
+        s.read_bool("opt.stages", &mut self.stages_enabled);
         let o = &mut self.opts;
         for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.palette_gesture", &mut o.palette_gesture), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
@@ -2859,6 +2865,27 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn restore_stage(&mut self, path: &std::path::Path) {
+        match read_guarded(|| paint_formats::sai2_doc::load(path).map_err(Into::into)) {
+            Ok(loaded) if !self.shows(loaded.document.width, loaded.document.height) => {}
+            Ok(loaded) => {
+                self.prepare_tab();
+                self.stop_recording();
+                self.doc = loaded.document;
+                self.nav = None;
+                self.nav_dirty.clear();
+                self.notes = loaded.warnings;
+                self.file = None;
+                self.had_vectors = false;
+                self.dirty = true;
+                self.selected = first_raster(&self.doc.layers).unwrap_or_default();
+                self.fit_pending = true;
+                self.invalidate_all();
+            }
+            Err(e) => self.status = trf("Не удалось восстановить: {0}", &[&e]),
+        }
+    }
+
     fn answer_recovery(&mut self, restore: bool) {
         let Some(slot) = self.recovery_found.pop_front() else { return };
         if !restore {
@@ -2947,6 +2974,7 @@ app.open_canvas_dialog(d == "resolution")
         let w = &self.win;
         s.set("menu_size", w.menu_size);
         s.set("ui_scale", w.ui_scale);
+        s.set("opt.stages", self.stages_enabled as u8);
         s.set("tools_right", w.tools_right as u8);
         for (i, k) in SHOW_KEYS.iter().enumerate() {
             s.set(k, w.show[i] as u8);
@@ -7244,8 +7272,14 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         self.last_end = self.last_point;
+        let mark = self.doc.history_mark();
         let keys = self.doc.live_finish(live);
         self.invalidate(keys);
+        if self.stages_enabled && self.doc.history_mark() != mark {
+            if let Some(dir) = settings::dir() {
+                self.stages.submit(dir.join("stroke-versions"), self.file_name(), self.doc.snapshot());
+            }
+        }
     }
 
     /// Инструмент слоя контура в точке `p` (ластик, толщина, цвет — по пути под точкой; узлы и
@@ -8947,6 +8981,23 @@ app.open_canvas_dialog(d == "resolution")
     /// menu_button).
     fn menu_items(&mut self, ui: &mut egui::Ui) {
             ui.menu_button_scrolled(keys::hint(tr("Файл(F)")), |ui| {
+                ui.menu_button_scrolled(menu_icons::label("Версии рисунков"), |ui| {
+                    ui.checkbox(&mut self.stages_enabled, tr("Хранить до 20 копий после мазков на диске"));
+                    if let Some(dir) = settings::dir() {
+                        let paths = stages::list(&dir.join("stroke-versions"));
+                        if paths.is_empty() { ui.weak("—"); }
+                        for (i, path) in paths.iter().enumerate() {
+                            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                            let seconds = path.metadata().and_then(|m| m.modified()).ok()
+                                .and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+                            let title = name.splitn(4, '-').nth(3).unwrap_or(&name);
+                            if ui.button(format!("#{}  {}  (−{}:{:02}:{:02})", i + 1, title, seconds / 3600, seconds / 60 % 60, seconds % 60)).clicked() {
+                                self.restore_stage(path);
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
                     ui.close_menu();
@@ -15786,6 +15837,12 @@ impl eframe::App for PaintApp {
         self.focused = focused;
         self.poll_file_dialog();
         self.check_exit(ctx);
+        if self.stages.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if let Some(error) = self.stages.poll() {
+            self.status = error;
+        }
         self.autosave();
         self.check_studio(ctx);
         self.recording_tick(ctx);

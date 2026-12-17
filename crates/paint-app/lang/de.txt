@@ -403,6 +403,8 @@ S-кривая = S-Kurve
 Сглаживание края = Kantenglättung
 
 # Трансформация: режимы и перспектива (0.8.15)
+Версии рисунков = Zeichnungsversionen
+Хранить до 20 копий после мазков на диске = Bis zu 20 Kopien nach Pinselstrichen speichern
 Изменить размер = Größe ändern
 Деформация = Verformen
 Поворот = Drehen

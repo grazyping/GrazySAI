@@ -403,6 +403,8 @@ S-кривая = Courbe en S
 Сглаживание края = Anticrénelage
 
 # Трансформация: режимы и перспектива (0.8.15)
+Версии рисунков = Versions des dessins
+Хранить до 20 копий после мазков на диске = Garder jusqu’à 20 copies après les traits
 Изменить размер = Redimensionner
 Деформация = Déformer
 Поворот = Rotation

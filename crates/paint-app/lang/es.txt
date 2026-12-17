@@ -403,6 +403,8 @@ S-кривая = Curva en S
 Сглаживание края = Suavizado de bordes
 
 # Трансформация: режимы и перспектива (0.8.15)
+Версии рисунков = Versiones de dibujos
+Хранить до 20 копий после мазков на диске = Guardar hasta 20 copias tras los trazos
 Изменить размер = Cambiar tamaño
 Деформация = Deformar
 Поворот = Girar
