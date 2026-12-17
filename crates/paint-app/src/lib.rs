@@ -6499,7 +6499,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Текущий нажим и признак «ластик на обратном конце пера».
     fn pressure(&mut self) -> (f32, bool) {
         let (fresh, pose, api) = self.pen.lock().ok().map_or((None, [0.0; 3], ""), |s| {
-            let fresh = s.at.filter(|t| self.click_focus_since.is_none_or(|focus| t >= focus) && t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
+            let fresh = s.at.filter(|t| t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
             (fresh, [s.tilt, s.tilt_heading, s.rotation], s.api)
         });
         // наклон и поворот пера — для динамики кисти
@@ -15234,7 +15234,7 @@ impl eframe::App for PaintApp {
         }
         // Pick the tolerance before egui processes the press. Keep it through Up.
         let ink = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. }));
-        let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| t.elapsed() < Duration::from_millis(250)));
+        let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| self.click_focus_since.is_none_or(|focus| t >= focus) && t.elapsed() < Duration::from_millis(250)));
         let mut tolerant = self.pen_click_active;
         for event in &raw.events {
             if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
