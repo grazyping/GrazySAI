@@ -12914,12 +12914,16 @@ app.open_canvas_dialog(d == "resolution")
         }
 
         let primary_down = ui.input(|i| i.pointer.primary_down());
+        static EARLY_TILES: OnceLock<bool> = OnceLock::new();
+        let early = *EARLY_TILES.get_or_init(|| std::env::var_os("PAINT_NO_EARLY_TILES").is_none());
+        let mut prepared = false;
         // Build freshly painted tiles before recording the canvas meshes.
         // Otherwise the first dab on a blank layer can miss this frame.
-        if (pressed || primary_down || released) && (self.live.is_some() || released)
+        if early && (pressed || primary_down || released) && (self.live.is_some() || released)
             && !self.queue.is_empty() && self.tool == Tool::Brush && response.contains_pointer() {
             let started = Instant::now();
-            if self.render_pending(Duration::ZERO) {
+            prepared = self.render_pending(Duration::ZERO);
+            if prepared {
                 ui.ctx().request_repaint();
             }
             if let Some(stats) = &self.frame_stats {
@@ -13289,7 +13293,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         if self.frame_stats.is_some() && self.tool == Tool::Brush && response.contains_pointer() {
             if let Some(start) = ui.ctx().data_mut(|d| d.remove_temp::<Option<Instant>>(egui::Id::new("stroke_input_time")).flatten()) {
-                eprintln!("brush frame={} hook_to_overlay_us={} pointer={pointer:?} down={primary_down} pending={} focused={}",
+                eprintln!("brush frame={} hook_to_overlay_us={} pointer={pointer:?} down={primary_down} early={early} prepared={prepared} pending={} focused={}",
                     ui.ctx().cumulative_pass_nr(), start.elapsed().as_micros(), self.queue.len(), ui.input(|i| i.focused));
             }
         }
@@ -15245,8 +15249,9 @@ impl eframe::App for PaintApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
-        if self.frame_stats.is_some() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })) {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), Some(Instant::now())));
+        if self.frame_stats.is_some() {
+            let sample = raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), sample.then(Instant::now)));
         }
         if !ctx.wants_keyboard_input() {
             raw.events.retain(|e| match e {
