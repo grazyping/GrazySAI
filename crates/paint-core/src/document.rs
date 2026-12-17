@@ -230,6 +230,34 @@ impl Document {
         Some((first, keys))
     }
 
+    /// Step every selected root by one row without packing disjoint ranges together.
+    /// Validate the whole step before applying it as one undo entry.
+    pub fn step_picked(&mut self, ids: &std::collections::HashSet<u64>, up: bool)
+        -> Option<(Vec<usize>, Vec<Key>)>
+    {
+        let mut roots = self.picked_roots(ids);
+        let mut first = roots.first()?.clone();
+        let (_, parent) = first.split_last()?;
+        let len = if parent.is_empty() { self.layers.len() } else { self.layer(parent)?.children.as_ref()?.len() };
+        // Moving the leading edge first keeps each remaining source index valid.
+        if up { roots.reverse(); }
+        let delta = if up { 1 } else { -1 };
+        let mut ops = Vec::with_capacity(roots.len() * 2);
+        for src in roots {
+            let (i, stack) = src.split_last()?;
+            let to = i.checked_add_signed(delta)?;
+            let layer = self.layer(&src)?;
+            if stack != parent || to >= len || layer.lock_all || layer.lock_move { return None; }
+            let mut dst = parent.to_vec();
+            dst.push(to);
+            ops.push(Op::Remove { path: src });
+            ops.push(Op::Insert { path: dst, layer: Box::new(layer.clone()) });
+        }
+        let index = first.last_mut()?;
+        *index = index.checked_add_signed(delta)?;
+        Some((first, self.perform(ops)))
+    }
+
     pub fn move_picked_to(&mut self, ids: &std::collections::HashSet<u64>, parent: &[usize], index: usize)
         -> Option<(Vec<usize>, Vec<Key>)>
     {
