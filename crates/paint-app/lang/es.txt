@@ -198,6 +198,7 @@ PSD (со слоями) = PSD (con capas)
 [ Нет ] = [ Ninguno ]
 Кайма = Ribete
 Двухцветный = Bicolor
+Выборочная коррекция цвета = Corrección selectiva de color
 Эффект = Efecto
 Ширина = Anchura
 Сила = Intensidad
@@ -1595,4 +1596,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Caché privado
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Selector de color — rueda y colores recientes
-Выборочная коррекция цвета = Corrección selectiva de color

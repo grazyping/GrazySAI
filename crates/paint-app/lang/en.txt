@@ -198,6 +198,7 @@ PSD (со слоями) = PSD (with layers)
 Слой ниже = Layer Below
 [ Нет ] = [ None ]
 Кайма = Fringe
+Выборочная коррекция цвета = Selective color
 Двухцветный = Binary Color
 Эффект = Effect
 Ширина = Width
@@ -1596,4 +1597,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Private cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Color picker — wheel and recent colors
-Выборочная коррекция цвета = Selective color
