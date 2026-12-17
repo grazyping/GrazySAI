@@ -20,6 +20,8 @@ thread_local! {
     static APP: RefCell<Option<AndroidApp>> = const { RefCell::new(None) };
     static CORNERS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
     static CORNER_TRIES: Cell<u8> = const { Cell::new(0) };
+    static INSETS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
+    static INSET_TRIES: Cell<u8> = const { Cell::new(0) };
     static TOUCH_DEVICES: RefCell<Option<HashMap<u64, TouchSource>>> = const { RefCell::new(None) };
 }
 
@@ -88,6 +90,49 @@ pub fn corner_radii() -> [u32; 4] {
             [0; 4]
         }
     }
+}
+
+/// Инсеты системных баров (строк состояния/навигации) и выреза отображения в физических
+/// пикселях: `[лево, верх, право, низ]`. `0` — система не сообщила (или бар скрыт). Нужны
+/// для edge-to-edge (windowFullscreen + shortEdges): панели не должны уходить под системные
+/// бары. Кэшируется как `corner_radii`; при смене ориентации кэш сбрасывает `update_safe_corners`.
+pub fn system_insets() -> [u32; 4] {
+    if let Some(r) = INSETS.with(|c| c.get()) {
+        return r;
+    }
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return [0; 4] };
+    match read_system_insets(&app) {
+        Ok(Some(r)) => {
+            INSETS.with(|c| c.set(Some(r)));
+            note(&format!("insets_px={r:?}"));
+            r
+        }
+        Ok(None) => {
+            // WindowInsets ещё не готовы: окно появляется после android_main. Пробуем
+            // ограниченное число кадров, потом считаем, что баров нет.
+            let n = INSET_TRIES.with(|c| {
+                let n = c.get().saturating_add(1);
+                c.set(n);
+                n
+            });
+            if n >= 120 {
+                INSETS.with(|c| c.set(Some([0; 4])));
+            }
+            [0; 4]
+        }
+        Err(e) => {
+            note(&format!("insets: {e}"));
+            INSETS.with(|c| c.set(Some([0; 4])));
+            [0; 4]
+        }
+    }
+}
+
+/// Сбросить кэш инсетов — при смене ориентации системные бары перераспределяются (низ ↔ бок),
+/// поэтому кэшированные значения устаревают.
+pub fn reset_insets_cache() {
+    INSETS.with(|c| c.set(None));
+    INSET_TRIES.with(|c| c.set(0));
 }
 
 /// Тип устройства по хешу `TouchDeviceId` из egui-winit.
@@ -455,6 +500,48 @@ fn read_corners(app: &AndroidApp) -> jni::errors::Result<Option<[u32; 4]>> {
             }
             let radius = env.call_method(&corner, jni_str!("getRadius"), jni_sig!("()I"), &[])?.i()?;
             *slot = radius.max(0) as u32;
+        }
+        Ok(Some(out))
+    })
+}
+
+fn read_system_insets(app: &AndroidApp) -> jni::errors::Result<Option<[u32; 4]>> {
+    // SAFETY: as in `read_corners`: `vm_as_ptr` returns a valid JavaVM for this `AndroidApp`;
+    // the thread is the activity's UI thread, `activity_as_ptr` a JNI global reference valid
+    // while `app` lives.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<[u32; 4]>> {
+        let sdk_class = env.find_class(jni_str!("android/os/Build$VERSION"))?;
+        let sdk = env.get_static_field(&sdk_class, jni_str!("SDK_INT"), jni_sig!("I"))?.i()?;
+        if sdk < 30 {
+            return Ok(Some([0; 4]));
+        }
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let window = env.call_method(&activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+        let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+        let insets = env.call_method(&decor, jni_str!("getRootWindowInsets"), jni_sig!("()Landroid/view/WindowInsets;"), &[])?.l()?;
+        if insets.as_raw().is_null() {
+            return Ok(None);
+        }
+        // System bars: `insets.getInsets(WindowInsets.Type.systemBars())` -> Insets{left,top,right,bottom}.
+        let type_class = env.find_class(jni_str!("android/view/WindowInsets$Type"))?;
+        let mask = env.call_static_method(&type_class, jni_str!("systemBars"), jni_sig!("()I"), &[])?.i()?;
+        let sys = env.call_method(&insets, jni_str!("getInsets"), jni_sig!("(I)Landroid/graphics/Insets;"), &[JValue::Int(mask)])?.l()?;
+        let mut out = [0u32; 4];
+        out[0] = env.get_field(&sys, jni_str!("left"), jni_sig!("I"))?.i()?.max(0) as u32;
+        out[1] = env.get_field(&sys, jni_str!("top"), jni_sig!("I"))?.i()?.max(0) as u32;
+        out[2] = env.get_field(&sys, jni_str!("right"), jni_sig!("I"))?.i()?.max(0) as u32;
+        out[3] = env.get_field(&sys, jni_str!("bottom"), jni_sig!("I"))?.i()?.max(0) as u32;
+        // Display cutout (notch): `shortEdges` lets the window reach into the cutout area, so
+        // take the per-side maximum of the safe insets — otherwise the camera covers panel buttons.
+        let cutout = env.call_method(&insets, jni_str!("getDisplayCutout"), jni_sig!("()Landroid/view/DisplayCutout;"), &[])?.l()?;
+        if !cutout.as_raw().is_null() {
+            out[0] = out[0].max(env.call_method(&cutout, jni_str!("getSafeInsetLeft"), jni_sig!("()I"), &[])?.i()?.max(0) as u32);
+            out[1] = out[1].max(env.call_method(&cutout, jni_str!("getSafeInsetTop"), jni_sig!("()I"), &[])?.i()?.max(0) as u32);
+            out[2] = out[2].max(env.call_method(&cutout, jni_str!("getSafeInsetRight"), jni_sig!("()I"), &[])?.i()?.max(0) as u32);
+            out[3] = out[3].max(env.call_method(&cutout, jni_str!("getSafeInsetBottom"), jni_sig!("()I"), &[])?.i()?.max(0) as u32);
         }
         Ok(Some(out))
     })

@@ -1749,6 +1749,10 @@ struct PaintApp {
     /// Безопасные отступы от системных скруглений экрана (точки egui):
     /// [верх-лево, верх-право, низ-право, низ-лево].
     safe_corners: [f32; 4],
+    /// Инсеты системных баров (строка состояния/навигации) и выреза (точки egui):
+    /// [лево, верх, право, низ]. На Android читаются через JNI (`android::system_insets`),
+    /// на десктопе всегда 0 — панели не уходят под системные бары в edge-to-edge режиме.
+    safe_insets: [f32; 4],
     #[cfg(target_os = "android")]
     safe_screen: Vec2,
     show_open: bool,
@@ -2142,6 +2146,7 @@ impl PaintApp {
             last_source: tr("мышь"),
             view: Rect::NOTHING,
             safe_corners: [0.0; 4],
+            safe_insets: [0.0; 4],
             #[cfg(target_os = "android")]
             safe_screen: Vec2::ZERO,
             show_open: false,
@@ -9638,7 +9643,10 @@ app.open_canvas_dialog(d == "resolution")
     /// Быстрая панель над холстом: отмена, выделение, масштаб, угол, сглаживание.
     fn quick_bar(&mut self, ui: &mut egui::Ui) {
         let b = Vec2::splat(20.0);
-        ui.horizontal(|ui| {
+        // На узком телефоне (~384dp) контролов больше, чем влезает в ряд (~850px контента) —
+        // horizontal_wrapped переносит хвост на вторую-третью строку, все кнопки видны и
+        // достижимы (раньше правые уходили за край). На десктопе — одна строка без переноса.
+        ui.horizontal_wrapped(|ui| {
             if sai_ui::icon_button(
                 ui,
                 b,
@@ -9851,6 +9859,21 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Кнопка дока — образец текущего цвета: тап открывает шторку «Цвет» (круговой выбор +
+    /// недавние + образцы), как на десктопе. Рисуем закрашенный круглый прямоугольник текущим
+    /// цветом с обводкой; подпись — «Выбор цвета».
+    fn dock_color(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        let cur = self.color();
+        let resp = sai_ui::icon_button(ui, b, false, true, tr("Выбор цвета — круг и недавние"), |p, r, c| {
+            let rect = r.shrink(5.0);
+            p.rect_filled(rect, 7.0, cur);
+            p.rect_stroke(rect, 7.0, egui::Stroke::new(1.6_f32, c));
+        });
+        if resp.clicked() {
+            self.win.show[2] = true;
+        }
+    }
+
     /// Телефон портрет: док снизу — два ряда по 4 кнопки × 48px (зона большого пальца).
     /// 8 кнопок × 48px не влезают в один ряд на экран 384dp, поэтому два ряда
     /// (решение автора 15.12.2026): все инструменты видны сразу, без прокрутки.
@@ -9864,10 +9887,11 @@ app.open_canvas_dialog(d == "resolution")
                 self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
                 self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
             });
-            // Ряд 2: рука, отмена + режимы телефона (блокировка ориентации, палец).
+            // Ряд 2: рука, отмена, образец цвета + режимы телефона (блокировка ориентации, палец).
             ui.horizontal(|ui| {
                 self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
                 self.dock_undo(ui, b);
+                self.dock_color(ui, b);
                 #[cfg(target_os = "android")]
                 {
                     self.dock_lock(ui, b);
@@ -9896,10 +9920,12 @@ app.open_canvas_dialog(d == "resolution")
                         self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
                         self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
                     });
-                    // Колонка 2: рука, отмена + режимы телефона (блокировка ориентации, палец).
+                    // Колонка 2: рука, отмена, образец цвета + режимы телефона (блокировка
+                    // ориентации, палец).
                     ui.vertical(|ui| {
                         self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
                         self.dock_undo(ui, b);
+                        self.dock_color(ui, b);
                         #[cfg(target_os = "android")]
                         {
                             self.dock_lock(ui, b);
@@ -9929,8 +9955,11 @@ app.open_canvas_dialog(d == "resolution")
             }
             let title = tr(SHOW_NAMES[i]);
             let mut vis = true;
+            // Шторка у нижнего края: в edge-to-edge под ней панель навигации — поднимаем на
+            // нижний инсет, чтобы кнопки шторки не уходили за системную панель.
+            let bottom_off = -6.0 - self.safe_insets[3];
             egui::Area::new(egui::Id::new(("mobile_sheet", i)))
-                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -6.0])
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, bottom_off])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -15124,18 +15153,30 @@ fn first_raster(layers: &[Layer]) -> Option<Vec<usize>> {
 }
 
 impl PaintApp {
-    /// На Android системные скругления экрана перекрывают углы. Сдвигаем содержимое
-    /// верхней и нижней панелей внутрь; размеры — в точках egui.
+    /// На Android системные скругления экрана перекрывают углы, а системные бары (строка
+    /// состояния / навигация / вырез) — края панелей в edge-to-edge режиме. Сдвигаем содержимое
+    /// верхней, нижней и боковой панелей внутрь; размеры — в точках egui.
     fn update_safe_corners(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "android")]
         {
             let size = ctx.screen_rect().size();
+            let resized = (size - self.safe_screen).length() > 0.5;
             let zero = self.safe_corners == [0.0; 4];
-            if zero || (size - self.safe_screen).length() > 0.5 {
+            // Ориентация/размер сменились: системные бары перераспределяются (низ ↔ бок),
+            // кэшированные инсеты устаревают — сбрасываем кэш и читаем заново.
+            if resized {
                 self.safe_screen = size;
-                let ppp = ctx.pixels_per_point().max(0.1);
+                android::reset_insets_cache();
+            }
+            let ppp = ctx.pixels_per_point().max(0.1);
+            if zero || resized {
                 let r = android::corner_radii();
                 self.safe_corners = r.map(|v| if v == 0 { 0.0 } else { v as f32 / ppp + 2.0 });
+            }
+            // Инсеты: первый кадр, смена ориентации и пока ещё нули (система могла ещё не
+            // сообщить на первом кадре). Чтение из кэша дёшево; android.rs ретраит до 120 кадров.
+            if zero || resized || self.safe_insets == [0.0; 4] {
+                self.safe_insets = android::system_insets().map(|v| v as f32 / ppp);
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -15848,14 +15889,18 @@ impl eframe::App for PaintApp {
         }
         let top_base = egui::Frame::side_top_panel(&ctx.style());
         let top_margin = top_base.inner_margin;
+        // Верхняя панель (меню/бургер): отступ сверху — под строку состояния/вырез; слева/справа —
+        // под вырез в ландшафте. Нижняя (док/статус/вкладки): снизу — над панелью навигации.
         let top_frame = top_base.inner_margin(egui::Margin {
-            left: top_margin.left + self.safe_corners[0],
-            right: top_margin.right + self.safe_corners[1],
+            left: top_margin.left + self.safe_corners[0] + self.safe_insets[0],
+            right: top_margin.right + self.safe_corners[1] + self.safe_insets[2],
+            top: top_margin.top + self.safe_insets[1],
             ..top_margin
         });
         let bottom_frame = top_base.inner_margin(egui::Margin {
-            left: top_margin.left + self.safe_corners[3],
-            right: top_margin.right + self.safe_corners[2],
+            left: top_margin.left + self.safe_corners[3] + self.safe_insets[0],
+            right: top_margin.right + self.safe_corners[2] + self.safe_insets[2],
+            bottom: top_margin.bottom + self.safe_insets[3],
             ..top_margin
         });
         egui::TopBottomPanel::top("menu").frame(top_frame).show(ctx, |ui| self.menu_bar(ui));
@@ -15925,10 +15970,16 @@ impl eframe::App for PaintApp {
                 // Боковой док — между меню-баром и статус-баром, к скруглённым углам экрана не
                 // прилегает, поэтому угловые safe_corners ему не нужны (они только зажали бы
                 // две колонки). Ширина: 2 колонки × 40px + интервал + поля рамки.
+                // Боковой док у правого края: в ландшафте там может быть вырез камеры или
+                // навигация — отступаем на правый инсет и расширяем панель на эту же величину,
+                // чтобы две колонки кнопок не сжались.
                 egui::SidePanel::right("dock")
-                    .frame(top_base)
+                    .frame(top_base.inner_margin(egui::Margin {
+                        right: top_margin.right + self.safe_insets[2],
+                        ..top_margin
+                    }))
                     .resizable(false)
-                    .exact_width(104.0)
+                    .exact_width(104.0 + self.safe_insets[2])
                     .show(ctx, |ui| {
                         self.mobile_tool_dock_side(ui);
                     });

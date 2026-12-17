@@ -1593,3 +1593,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 
 Просмотреть приватный кэш = Explorar cache privado
 Приватный кэш = Cache privado
+# i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
+Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes
