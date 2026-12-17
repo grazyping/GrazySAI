@@ -876,32 +876,41 @@ fn delete(path: &Path) -> Result<(), String> {
     #[cfg(xdg)]
     {
         let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("Trash");
-        let (files, info) = (base.join("files"), base.join("info"));
-        std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-        let name = path.file_name().ok_or("нет имени")?.to_string_lossy().into_owned();
-        let mut target = name.clone();
-        let mut n = 1;
-        while files.join(&target).exists() || info.join(format!("{target}.trashinfo")).exists() {
-            n += 1;
-            target = format!("{name}.{n}");
-        }
-        let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let when = date(now).replace(' ', "T");
-        let enc: String = abs.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-        std::fs::write(info.join(format!("{target}.trashinfo")), format!("[Trash Info]\nPath={enc}\nDeletionDate={when}\n")).map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::rename(path, files.join(&target)) {
-            let _ = std::fs::remove_file(info.join(format!("{target}.trashinfo")));
-            return Err(trf("Не удалось переместить в корзину: {0}", &[&e]));
-        }
-        Ok(())
+        delete_to_trash(path, &base)
     }
     #[cfg(not(xdg))]
     {
         let r = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
-        r.map_err(|e| e.to_string())
+        r.map_err(|e: std::io::Error| e.to_string())
     }
+}
+
+/// Переместить файл в корзину `base` (freedesktop.org: `files/` + `info/*.trashinfo`).
+/// Корзина передаётся аргументом: тесты не переписывают `XDG_DATA_HOME` через
+/// `set_var` — это гонка с getenv других потоков (glibc освобождает строку
+/// environ во время обхода — intermittent SIGSEGV всего набора тестов).
+#[cfg(xdg)]
+fn delete_to_trash(path: &Path, base: &Path) -> Result<(), String> {
+    let (files, info) = (base.join("files"), base.join("info"));
+    std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    let name = path.file_name().ok_or("нет имени")?.to_string_lossy().into_owned();
+    let mut target = name.clone();
+    let mut n = 1;
+    while files.join(&target).exists() || info.join(format!("{target}.trashinfo")).exists() {
+        n += 1;
+        target = format!("{name}.{n}");
+    }
+    let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let when = date(now).replace(' ', "T");
+    let enc: String = abs.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    std::fs::write(info.join(format!("{target}.trashinfo")), format!("[Trash Info]\nPath={enc}\nDeletionDate={when}\n")).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(path, files.join(&target)) {
+        let _ = std::fs::remove_file(info.join(format!("{target}.trashinfo")));
+        return Err(trf("Не удалось переместить в корзину: {0}", &[&e]));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -909,15 +918,16 @@ mod tests {
     use super::*;
 
     /// В Linux удаление — в корзину по freedesktop.org: файл в `Trash/files`, рядом `.trashinfo`.
+    /// Корзина передаётся аргументом: `set_var("XDG_DATA_HOME")` в тестах гоняется с getenv
+    /// других потоков набора (glibc освобождает environ во время обхода) — intermittent SIGSEGV.
     #[cfg(xdg)]
     #[test]
     fn deleting_moves_to_the_trash() {
         let d = std::env::temp_dir().join(format!("grazysai-trash-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::env::set_var("XDG_DATA_HOME", d.join("data"));
         let f = d.join("рисунок 1.png");
         std::fs::write(&f, b"x").unwrap();
-        delete(&f).unwrap();
+        delete_to_trash(&f, &d.join("data/Trash")).unwrap();
         assert!(!f.exists());
         let trash = d.join("data/Trash");
         assert!(trash.join("files/рисунок 1.png").exists());

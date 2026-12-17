@@ -104,6 +104,15 @@ fn from_euler(e: [f32; 3]) -> Quat {
     Quat::from_euler(EulerRot::XYZ, e[0].to_radians(), e[1].to_radians(), e[2].to_radians())
 }
 
+/// Равенство с учётом общего Arc: ассеты делятся между снимком и слоем (при правках позы
+/// и камеры не копируются), поэтому побайтовое сравнение моделей на мегабайты каждый кадр
+/// было бы перегрузкой. Разные Arc — полная сверка (например, отмена повторного импорта).
+fn scene3d_same(a: &Scene3dData, b: &Scene3dData) -> bool {
+    a.state == b.state
+        && a.assets.len() == b.assets.len()
+        && a.assets.iter().zip(&b.assets).all(|(x, y)| Arc::ptr_eq(x, y) || *x == *y)
+}
+
 impl PaintApp {
     /// Выбранный слой — слой 3D? Тогда начать (или продолжить) его правку; иначе закончить.
     pub(crate) fn s3d_sync(&mut self) {
@@ -123,7 +132,7 @@ impl PaintApp {
             let e = self.s3d.as_ref().unwrap();
             if e.changed_at.is_none() && e.job.is_none() {
                 if let Some(d) = self.doc.layer(&e.path).and_then(|l| l.scene3d.as_deref()) {
-                    if *d != e.orig {
+                    if !scene3d_same(d, &e.orig) {
                         // начать заново (режим мыши и выбранный сустав остаются)
                         let (path, obj, node) = (e.path.clone(), e.obj, e.node);
                         self.s3d_begin(path);

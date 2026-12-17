@@ -61,6 +61,11 @@ const DT: i32 = 256;
 /// Наибольшая сторона холста в окне программы.
 const MAX_SIDE: u32 = 30_000;
 
+/// Длительность и допуск панорамирования для тапа несколькими пальцами (план @57):
+/// быстрый жест без пана/зума считается тапом (2 пальца = undo, 3 = redo).
+const TAP_MAX: std::time::Duration = std::time::Duration::from_millis(300);
+const TAP_PAN_MAX: f32 = 24.0;
+
 /// Откуда пришло касание на Android: палец, перо, мышь или тачпад.
 /// На настольных системах остаётся `Unknown` (ввод идёт через мышь/планшет).
 #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "варианты конструируются только на Android"))]
@@ -82,6 +87,68 @@ pub(crate) enum TouchSource {
     /// Указатель без отдельных touch-событий: mouse/touchpad неразличимы.
     #[cfg(target_os = "android")]
     Pointer,
+}
+
+/// Стикус vs палец (palm rejection, план @59-61): может ли палец рисовать мазок, или он
+/// достаётся перу. Хранится в настройках (`opt.finger_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FingerMode {
+    /// Палец рисует, ПОКА не использовано перо; после мазок отдаётся перу (palm rejection).
+    #[default]
+    UntilPenUsed,
+    /// Перо всегда рисует, палец — нет (только жесты двумя пальцами: pan/zoom).
+    Always,
+    /// Палец рисует всегда (перо тоже) — без palm rejection.
+    Never,
+}
+
+impl FingerMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UntilPenUsed => "until_pen",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::UntilPenUsed,
+        }
+    }
+}
+
+/// Ширина окна, вписывающаяся в экран: десктопные `default_width(460..900)` на телефоне
+/// (360–430px) торчат за края. Обрезаем до 94% ширины экрана.
+pub(crate) fn fit_win_w(ctx: &egui::Context, desired: f32) -> f32 {
+    desired.min(ctx.screen_rect().width() * 0.94)
+}
+
+/// Размер окна [w, h], вписывающийся в экран (94% по ширине, 90% по высоте).
+pub(crate) fn fit_win_size(ctx: &egui::Context, w: f32, h: f32) -> [f32; 2] {
+    let s = ctx.screen_rect();
+    [w.min(s.width() * 0.94), h.min(s.height() * 0.90)]
+}
+
+/// Пишет сообщение в Android-logcat (тег `grazysai`). stderr Rust-приложения на
+/// Android не редиректится в logcat, поэтому `eprintln!` там невидим —
+/// используем `__android_log_write` из liblog (она уже слинкована в приложение).
+#[cfg(target_os = "android")]
+fn logcat_e(msg: &str) {
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const i8, text: *const i8) -> i32;
+    }
+    const TAG: &[u8] = b"grazysai\0";
+    if let Ok(text) = std::ffi::CString::new(msg) {
+        // SAFETY: TAG — нуль-терминированный байтовый строковый срез (b"grazysai\0"),
+        // text — CString (тоже нуль-терминированный). __android_log_write читает их как
+        // C-строки только на время вызова и ничего не запоминает после возврата.
+        unsafe {
+            // 6 = ANDROID_LOG_ERROR — проходит любой фильтр verbosity logcat.
+            __android_log_write(6, TAG.as_ptr() as *const i8, text.as_ptr() as *const i8);
+        }
+    }
 }
 
 fn running_as_sosai() -> bool {
@@ -734,11 +801,13 @@ struct Options {
     renderer_wgpu: bool,
     /// Кто сведает плитки показа: процессор, видеокарта или авто по замеру (OPT-07). Действует сразу.
     composite_backend: gpu_composite::Backend,
+    /// Стикус vs палец (palm rejection): может ли палец рисовать мазок. План @59-61.
+    finger_mode: FingerMode,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -813,6 +882,42 @@ struct FloatView {
 struct TabView {
     canvas: usize,
     view: FloatView,
+}
+
+/// Адаптивный класс раскладки по ширине вьюпорта (мобильная адаптация,
+/// docs/mobile-adaptation-plan.md §1). Считается от `screen_rect().width()` — он стабилен
+/// в пределах кадра и не зависит от того, сколько панелей уже добавлено.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutClass {
+    /// Телефон (меньшая сторона <600): бургер-меню, сворачиваемые панели, компактный пикер,
+    /// нижний док. Срабатывает в ЛЮБОЙ ориентации — телефон лёжа (напр. 850×400) тоже Phone.
+    Phone,
+    /// Маленький планшет (меньшая сторона 600–840): десктопная раскладка.
+    Tablet,
+    /// Планшет / десктоп (меньшая сторона ≥840): десктопная раскладка.
+    Desktop,
+}
+
+impl LayoutClass {
+    /// Класс по меньшей стороне вьюпорта: телефон в ландшафте (напр. 850×400) имеет
+    /// меньшую сторону 400 < 600 — остаётся Phone, а не Desktop (иначе ландшафт ломал
+    /// мобильную раскладку).
+    fn from_min_side(min: f32) -> Self {
+        if min < 600.0 {
+            Self::Phone
+        } else if min < 840.0 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        }
+    }
+}
+
+/// Класс раскладки по меньшей стороне вьюпорта — не зависит от ориентации экрана:
+/// телефон и портретно, и горизонтально получает мобильную раскладку.
+fn layout_class(ctx: &egui::Context) -> LayoutClass {
+    let r = ctx.screen_rect();
+    LayoutClass::from_min_side(r.width().min(r.height()))
 }
 
 /// Меню «Окно», как в SAI 2017.
@@ -1390,6 +1495,23 @@ const SWATCHES: usize = 104;
 /// Сколько недавних цветов помнить.
 const RECENT_COLORS: usize = 16;
 
+/// Базовая палитра для телефона: заполняет образцы цвета, чтобы палитра не была пустой
+/// (иначе на телефоне цвета взять неоткуда — круг свёрнут, образцы пусты). Только phone-гейт.
+const DEFAULT_PALETTE: [Color32; 32] = [
+    // Светлые (радуга)
+    Color32::from_rgb(230, 40, 40), Color32::from_rgb(240, 130, 30), Color32::from_rgb(245, 215, 40), Color32::from_rgb(160, 220, 40),
+    Color32::from_rgb(50, 190, 60), Color32::from_rgb(40, 210, 150), Color32::from_rgb(40, 200, 220), Color32::from_rgb(40, 150, 230),
+    // Сине-фиолетовые и тёплые
+    Color32::from_rgb(50, 90, 220), Color32::from_rgb(120, 70, 220), Color32::from_rgb(200, 60, 210), Color32::from_rgb(235, 70, 150),
+    Color32::from_rgb(140, 85, 45), Color32::from_rgb(205, 165, 110), Color32::from_rgb(130, 130, 50), Color32::from_rgb(30, 50, 110),
+    // Тёмные
+    Color32::from_rgb(140, 25, 25), Color32::from_rgb(150, 80, 20), Color32::from_rgb(150, 130, 25), Color32::from_rgb(25, 110, 40),
+    Color32::from_rgb(20, 110, 110), Color32::from_rgb(25, 50, 130), Color32::from_rgb(70, 40, 130), Color32::from_rgb(120, 35, 120),
+    // Нейтральные
+    Color32::from_rgb(255, 255, 255), Color32::from_rgb(200, 200, 200), Color32::from_rgb(130, 130, 130), Color32::from_rgb(70, 70, 70),
+    Color32::from_rgb(20, 20, 20), Color32::from_rgb(245, 180, 200), Color32::from_rgb(150, 205, 240), Color32::from_rgb(245, 235, 205),
+];
+
 
 /// Масштабы в списке быстрой панели, %.
 const ZOOMS: [f32; 14] = [
@@ -1471,6 +1593,9 @@ struct PaintApp {
     /// Стыкуемые панели рисуются, а дерево вкладок вынуто: сохранение настроек — отложить.
     panels_busy: std::cell::Cell<bool>,
     save_later: std::cell::Cell<bool>,
+    /// Телефон: холст-первым — один раз на запуск закрываем боковые панели (флаг не
+    /// персистится, действует на каждый запуск; заново открыть можно меню «Вид»).
+    phone_canvas_first: bool,
     /// Окно «Марионетка» и булавки на холсте.
     puppet: puppet_ui::PuppetUi,
     s3d_mode: scene3d::MouseMode,
@@ -1542,6 +1667,9 @@ struct PaintApp {
     nav_dirty: HashSet<Key>,
     /// Когда смотрели занятость диска и что увидели.
     disk_seen: Option<(Instant, Option<(u64, u64)>)>,
+    /// Память процесса/системы — кэш на секунду: чтение procfs каждый кадр
+    /// это лишние системные вызовы в статус-баре (как диск ниже — раз в 5 секунд).
+    mem_seen: Option<(Instant, (u64, u64))>,
     /// Библиотека кистей, её окно и образцы мазков для карточек.
     lib: Option<library::Library>,
     lib_win: LibWindow,
@@ -1567,6 +1695,8 @@ struct PaintApp {
     tile_pixels: Vec<Color32>,
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
+    /// Допуск клика egui расширен для пера — один раз на первый кадр.
+    input_opts_tuned: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
@@ -1578,6 +1708,12 @@ struct PaintApp {
     active_touches: HashSet<u64>,
     /// Был ли начат многоточечный жест; жест блокирует рисование до поднятия всех пальцев.
     touch_gesture: bool,
+    /// Жест-детектор тапов (план @57): начало, макс. число пальцев, накопленный пан, был ли зум.
+    /// Быстрый жест без пана/зума — тап: 2 пальца = undo, 3 = redo.
+    gesture_start: Option<std::time::Instant>,
+    gesture_fingers: usize,
+    gesture_pan: f32,
+    gesture_zoomed: bool,
     /// Прошлый кадр был в фокусе — по потере фокуса сохраняем копию для восстановления.
     focused: bool,
     /// Показана ли системная экранная клавиатура.
@@ -1585,6 +1721,13 @@ struct PaintApp {
     ime_open: bool,
     /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
     touch_source: TouchSource,
+    /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
+    #[cfg(target_os = "android")]
+    last_pen_use: Option<std::time::Instant>,
+    /// Блокировка ориентации (Dev3): заморозить текущую ориентацию экрана. Android — кнопка
+    /// дока; десктоп не используется. Не персистится — при запуске всегда свободная ориентация.
+    #[cfg(target_os = "android")]
+    orientation_locked: bool,
     /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
     /// касание уже кончилось — иначе последняя точка при отрыве шла бы с нажимом мыши 1,0.
     stroke_by_touch: bool,
@@ -1637,6 +1780,8 @@ struct PaintApp {
     rot_last: Option<Pos2>,
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
     zoom_drag_anchor: Option<(Pos2, f32)>,
+    /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
+    size_drag: Option<(Pos2, f32)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
     line_from: Option<InputPoint>,
@@ -1819,9 +1964,13 @@ struct PaintApp {
     /// Опорные картинки поверх холста.
     refs: Vec<RefImage>,
     next_ref: u64,
-    /// Где открыта палитра по правому щелчку (точка экрана) и в каком кадре.
+    /// Где открыта палитра (правый щелчок на десктопе или long-press на мобильном) и в каком кадре.
     popup_at: Option<Pos2>,
     popup_frame: u64,
+    /// Детектор long-press (план @58): начало неподвижного удержания, позиция, открыто ли уже меню.
+    lp_start: Option<std::time::Instant>,
+    lp_pos: Pos2,
+    lp_fired: bool,
     /// Симметрия: 0 — нет, 1 — ось по вертикали (лево ↔ право), 2 — по горизонтали, 3 — обе.
     symmetry: u8,
     /// Симметрия по кругу (`symmetry == 4`): частей 1–20, с отражением, угол первой оси (°),
@@ -1894,6 +2043,7 @@ impl PaintApp {
             dock_windows: Vec::new(),
             panels_busy: Default::default(),
             save_later: Default::default(),
+            phone_canvas_first: false,
             puppet: Default::default(),
             s3d_mode: scene3d::MouseMode::Camera,
             layer_drag: None,
@@ -1938,6 +2088,7 @@ impl PaintApp {
             nav: None,
             nav_dirty: HashSet::new(),
             disk_seen: None,
+            mem_seen: None,
             lib: library::Library::open(),
             lib_win: LibWindow::default(),
             lib_tex: HashMap::new(),
@@ -1955,6 +2106,7 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
+            input_opts_tuned: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
@@ -1963,10 +2115,18 @@ impl PaintApp {
             touch_down: false,
             active_touches: HashSet::new(),
             touch_gesture: false,
+            gesture_start: None,
+            gesture_fingers: 0,
+            gesture_pan: 0.0,
+            gesture_zoomed: false,
             focused: true,
             #[cfg(target_os = "android")]
             ime_open: false,
             touch_source: TouchSource::Unknown,
+            #[cfg(target_os = "android")]
+            orientation_locked: false,
+            #[cfg(target_os = "android")]
+            last_pen_use: None,
             stroke_by_touch: false,
             stroke_by_finger: false,
             last_pressure: 1.0,
@@ -2005,6 +2165,7 @@ impl PaintApp {
             pick_layer: false,
             rot_last: None,
             zoom_drag_anchor: None,
+            size_drag: None,
             line_from: None,
             last_point: None,
             last_end: None,
@@ -2119,6 +2280,9 @@ impl PaintApp {
             next_ref: 0,
             popup_at: None,
             popup_frame: 0,
+            lp_start: None,
+            lp_pos: Pos2::ZERO,
+            lp_fired: false,
             symmetry: 0,
             sym_n: 6,
             sym_mirror: true,
@@ -2163,6 +2327,19 @@ app.open_canvas_dialog(d == "resolution")
             Ok("pencil") => app.open_filter(FilterKind::Pencil),
             Ok("artistic") => app.open_filter(FilterKind::Artistic),
             _ => {}
+        }
+        // Для проверок мобильной раскладки: PAINT_SHOW_PANEL=0..3 — открыть панель-шторку
+        // (Навигатор/Слои/Цвет/Инструменты) при запуске. phone_canvas_first=true, чтобы
+        // Phone-инит первого кадра (canvas-first) не закрыл её.
+        if let Some(i) = std::env::var("PAINT_SHOW_PANEL").ok().and_then(|v| v.parse::<usize>().ok()) {
+            if i < 4 {
+                app.phone_canvas_first = true;
+                // Эксклюзивно, как меню «Показать»: открыть панель i, остальные [0..3] закрыть
+                // (иначе bottom sheets из старых настроек наложились бы друг на друга).
+                for (j, slot) in app.win.show.iter_mut().enumerate().take(4) {
+                    *slot = j == i;
+                }
+            }
         }
         // Для проверок: PAINT_TOOL=move|marquee|lasso|wand — инструмент при запуске;
         // PAINT_SELECT=x0,y0,x1,y1 — готовое выделение прямоугольником.
@@ -2403,6 +2580,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         o.renderer_wgpu = s.str(renderer_setting_key()).map_or(!cfg!(windows), |v| v == "wgpu");
         o.composite_backend = s.str("opt.composite_backend").map_or(gpu_composite::Backend::Auto, gpu_composite::Backend::parse);
+        o.finger_mode = s.str("opt.finger_mode").map_or(FingerMode::UntilPenUsed, FingerMode::parse);
         self.gpu_race.set_backend(o.composite_backend);
         if let Some(v) = s.bool("opt.wintab") {
             o.wintab = v;
@@ -2540,7 +2718,10 @@ app.open_canvas_dialog(d == "resolution")
         if !self.any_dirty() {
             return;
         }
-        let every = std::env::var("PAINT_AUTOSAVE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(self.opts.recovery_min.max(1) as u64 * 60);
+        // env читается один раз: autosave вызывают каждый кадр, а env::var — аллокация и обход environ
+        static AUTOSAVE_ENV_SECS: OnceLock<Option<u64>> = OnceLock::new();
+        let env_secs = *AUTOSAVE_ENV_SECS.get_or_init(|| std::env::var("PAINT_AUTOSAVE_SECS").ok().and_then(|v| v.parse().ok()));
+        let every = env_secs.unwrap_or(self.opts.recovery_min.max(1) as u64 * 60);
         let interval = Duration::from_secs(every);
         if let Some(wait) = interval.checked_sub(self.recovery_at.elapsed()) {
             if let Some(ctx) = &self.ctx {
@@ -2745,6 +2926,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("opt.wintab", o.wintab as u8);
         s.set(renderer_setting_key(), if o.renderer_wgpu { "wgpu" } else { "glow" });
         s.set("opt.composite_backend", o.composite_backend.as_str());
+        s.set("opt.finger_mode", o.finger_mode.as_str());
         s.set("opt.btn_middle", o.btn_middle);
         s.set("opt.btn_right", o.btn_right);
         s.set("layers_right", w.layers_right as u8);
@@ -3561,7 +3743,7 @@ app.open_canvas_dialog(d == "resolution")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(380.0)
+            .default_width(fit_win_w(ctx, 380.0))
             .show(ctx, |ui| {
                 ui.label(trf("Установлена версия {0}.", &[&update::current()]));
                 let release = match &state {
@@ -3710,7 +3892,7 @@ app.open_canvas_dialog(d == "resolution")
         let Some(mut w) = self.assets.take() else { return };
         let mut open = true;
         let mut status: Option<String> = None;
-        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(560.0).show(ctx, |ui| {
+        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(fit_win_w(ctx, 560.0)).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(170.0);
@@ -4365,7 +4547,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.show_plugins {
             let mut open = true;
             let mut remove = None;
-            egui::Window::new(tr("Плагины")).open(&mut open).default_width(420.0).show(ctx, |ui| {
+            egui::Window::new(tr("Плагины")).open(&mut open).default_width(fit_win_w(ctx, 420.0)).show(ctx, |ui| {
                 if self.plugins.is_empty() {
                     ui.label(tr("Плагинов нет. Установить — «Файл → Открыть» файл .gsplugin или перетащить его в окно."));
                 }
@@ -4757,7 +4939,7 @@ app.open_canvas_dialog(d == "resolution")
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("brush_library"), builder, |ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     let mut open = true;
-                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size([900.0, 560.0]).show(ctx, |ui| self.library_ui(ui));
+                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
                     closed = !open;
                 } else {
                     if raise {
@@ -4769,7 +4951,7 @@ app.open_canvas_dialog(d == "resolution")
             });
         } else {
             let mut open = true;
-            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size([900.0, 560.0]).show(ctx, |ui| self.library_ui(ui));
+            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
             closed = !open;
         }
         if closed {
@@ -6287,6 +6469,13 @@ app.open_canvas_dialog(d == "resolution")
                         false
                     }
                 };
+                // Палец не имеет значимого нажима: на многих устройствах getPressure()=0,
+                // и мазок кисти выходил бы нулевой толщины (невидимый). Рисуем палец с
+                // полным нажимом; перо (Pen) сохраняет настоящий нажим. Десктоп не задет
+                // (TouchSource::Touch существует только на Android; virtual_pen льёт force
+                // при touch_source=Unknown и идёт этой же веткой с сырым f).
+                #[cfg(target_os = "android")]
+                let f = if self.touch_source != TouchSource::Pen { 1.0 } else { f };
                 (f, gate(self.opts.pressure_curve.apply(f)), eraser, self.touch_source_name())
             },
             _ => (1.0, 1.0, false, if self.touch_source == TouchSource::Unknown { tr("мышь") } else { self.touch_source_name() }),
@@ -6349,6 +6538,27 @@ app.open_canvas_dialog(d == "resolution")
     fn reset_ruler(&mut self) {
         let (c, min) = self.view_frame();
         self.ruler.reset(c, min);
+    }
+
+    /// Palm rejection (план @59-61): отвергнуть ли это касание как ладонь. Только палец
+    /// (Android); перо/указатель всегда рисуют. На десктопе — всегда false.
+    #[cfg(target_os = "android")]
+    fn finger_rejected(&self) -> bool {
+        // Отвергается только палец; перо и указатель рисуют всегда.
+        if self.touch_source != TouchSource::Touch {
+            return false;
+        }
+        match self.opts.finger_mode {
+            FingerMode::Never => false,
+            FingerMode::Always => true,
+            // Палец рисует, ПОКА не использовано перо; после — рисует перо (план @60).
+            FingerMode::UntilPenUsed => self.last_pen_use.is_some(),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    fn finger_rejected(&self) -> bool {
+        // Десктоп: различия палец/перо нет — palm rejection не применяется.
+        false
     }
 
     fn begin_stroke(&mut self, p: InputPoint, eraser_end: bool) {
@@ -8409,7 +8619,20 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::menu::bar(ui, |ui| {
+        // Мобильная адаптация (docs/mobile-adaptation-plan.md, фаза 2): на телефоне
+        // горизонтальная панель меню не влезает в 360–430px — заменяем бургером,
+        // который раскрывает те же пункты. Десктоп/планшет — горизонтальная панель как прежде.
+        if layout_class(ui.ctx()) == LayoutClass::Phone {
+            ui.menu_button(egui::RichText::new(format!("☰  {}", tr("Меню"))).strong(), |ui| self.menu_items(ui));
+        } else {
+            egui::menu::bar(ui, |ui| self.menu_items(ui));
+        }
+    }
+
+    /// Верхнеуровневые пункты меню (Файл/Правка/…/Помощь) — общие для десктопной
+    /// горизонтальной панели и мобильного бургера (раскрывающееся меню с теми же
+    /// menu_button).
+    fn menu_items(&mut self, ui: &mut egui::Ui) {
             ui.menu_button(keys::hint(tr("Файл(F)")), |ui| {
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
@@ -9119,6 +9342,15 @@ app.open_canvas_dialog(d == "resolution")
                 ui.menu_button(menu_icons::label("Показать"), |ui| {
                     for (i, name) in SHOW_NAMES.iter().enumerate() {
                         if sai_ui::menu_checkbox(ui, &mut self.win.show[i], tr(name)).changed() {
+                            // На Phone нижние шторки эксклюзивны: одна панель за раз (план @52),
+                            // иначе несколько bottom sheets наложились бы друг на друга.
+                            if self.win.show[i] && i < 4 && layout_class(ui.ctx()) == LayoutClass::Phone {
+                                for (j, slot) in self.win.show.iter_mut().enumerate().take(4) {
+                                    if j != i {
+                                        *slot = false;
+                                    }
+                                }
+                            }
                             self.save_settings();
                         }
                     }
@@ -9286,7 +9518,6 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             });
-        });
     }
 
     /// Быстрая панель над холстом: отмена, выделение, масштаб, угол, сглаживание.
@@ -9422,10 +9653,205 @@ app.open_canvas_dialog(d == "resolution")
         });
     }
 
+    /// Кнопка дока «инструмент» (Кисть/Заливка/Пипетка/Перемещение/Рука): ставит активный
+    /// инструмент. Общая для портретного (ряды) и ландшафтного (колонка) докуков — иначе
+    /// два ряда дублировали бы тело каждой кнопки.
+    fn dock_tool(&mut self, ui: &mut egui::Ui, b: Vec2, tool: Tool, label: &'static str, glyph: &'static str) {
+        if sai_ui::icon_button(
+            ui,
+            b,
+            self.tool == tool,
+            true,
+            tr(label),
+            |p, r, c| sai_ui::glyph(p, r, c, glyph),
+        )
+        .clicked()
+        {
+            self.tool = tool;
+        }
+    }
+
+    /// Кнопка дока «Отменить».
+    fn dock_undo(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        if sai_ui::icon_button(
+            ui,
+            b,
+            false,
+            self.doc.can_undo(),
+            &keys::hint(tr("Отменить (Ctrl+Z)")),
+            |p, r, c| sai_ui::glyph(p, r, c, "undo"),
+        )
+        .clicked()
+        {
+            self.undo();
+        }
+    }
+
+    /// Режим телефона (Dev3): блокировка ориентации экрана — только Android (cfg).
+    #[cfg(target_os = "android")]
+    fn dock_lock(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        let locked = self.orientation_locked;
+        if sai_ui::icon_button(
+            ui,
+            b,
+            locked,
+            true,
+            if locked {
+                tr("Разблокировать ориентацию")
+            } else {
+                tr("Заблокировать ориентацию")
+            },
+            |p, r, c| sai_ui::glyph(p, r, c, "lock_all"),
+        )
+        .clicked()
+        {
+            self.orientation_locked = !locked;
+            android::lock_orientation(self.orientation_locked);
+        }
+    }
+
+    /// Режим телефона (Dev4): палец рисует/двигает холст — только Android (cfg).
+    #[cfg(target_os = "android")]
+    fn dock_finger(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        let finger_pans = self.opts.finger_mode == FingerMode::Always;
+        if sai_ui::icon_button(
+            ui,
+            b,
+            finger_pans,
+            true,
+            if finger_pans {
+                tr("Палец двигает холст — коснуться, чтобы палец рисовал")
+            } else {
+                tr("Палец рисует — коснуться, чтобы палец двигал холст (два пальца)")
+            },
+            |p, r, c| sai_ui::glyph(p, r, c, "touch"),
+        )
+        .clicked()
+        {
+            self.opts.finger_mode = if finger_pans {
+                FingerMode::UntilPenUsed
+            } else {
+                FingerMode::Always
+            };
+        }
+    }
+
+    /// Телефон (фаза 3): кнопки дока — ландшафт одной вертикальной колонкой (40px).
+    /// Портрет собирает два ряда из тех же helper'ов (см. mobile_tool_dock).
+    /// docs/mobile-adaptation-plan.md, фаза 3 (p3-dock).
+    fn tool_dock_buttons(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
+        self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
+        self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
+        self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
+        self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
+        ui.separator();
+        self.dock_undo(ui, b);
+        // Режимы телефона (Dev3+Dev4) — только Android: блокировка ориентации + режим пальца.
+        // Десктоп не затронут (cfg). Разделитель отделяет системные переключатели от инструментов.
+        #[cfg(target_os = "android")]
+        {
+            ui.separator();
+            self.dock_lock(ui, b);
+            self.dock_finger(ui, b);
+        }
+    }
+
+    /// Телефон портрет: док снизу — два ряда по 4 кнопки × 48px (зона большого пальца).
+    /// 8 кнопок × 48px не влезают в один ряд на экран 384dp, поэтому два ряда
+    /// (решение автора 15.12.2026): все инструменты видны сразу, без прокрутки.
+    fn mobile_tool_dock(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(48.0);
+        ui.vertical(|ui| {
+            // Ряд 1: инструменты.
+            ui.horizontal(|ui| {
+                self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
+                self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
+                self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
+                self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
+            });
+            // Ряд 2: рука, отмена + режимы телефона (блокировка ориентации, палец).
+            ui.horizontal(|ui| {
+                self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
+                self.dock_undo(ui, b);
+                #[cfg(target_os = "android")]
+                {
+                    self.dock_lock(ui, b);
+                    self.dock_finger(ui, b);
+                }
+            });
+        });
+    }
+
+    /// Телефон ландшафт: док сбоку — вертикальная колонка компактных 40px кнопок
+    /// (план @62: «ландшафт → тулбар сбоку»). 8×40px могут не влезть в высоту панели
+    /// на компактном ландшафте (меню-бар сверху её урезает) — ScrollArea как страховка:
+    /// прокрутка вместо обрезки; если влезает, скроллбар не показывается.
+    fn mobile_tool_dock_side(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(40.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.tool_dock_buttons(ui, b));
+    }
+
     /// Отделённые панели (Separate User Interface Panel в SAI) — каждая в своём окне системы;
     /// закрыть окно — панель возвращается на место.
     fn separate_panels(&mut self, ctx: &egui::Context) {
         self.separate_panels_inner(ctx);
+    }
+
+    /// Телефон: боковые панели — нижние шторки (bottom sheets), выезжающие снизу поверх холста
+    /// (холст занимает всю ширину и всегда видим). Закрытие — ✕ в шапке или меню «Вид». На Phone
+    /// шторки эксклюзивны: одна за раз (меню «Показать» закрывает остальные).
+    /// (docs/mobile-adaptation-plan.md @52, фаза 3.)
+    fn mobile_panel_overlays(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let sheet_w = (screen.width() * 0.94).min(440.0);
+        for i in [3usize, 2, 1, 0] {
+            if !self.win.show[i] {
+                continue;
+            }
+            let title = tr(SHOW_NAMES[i]);
+            let mut vis = true;
+            egui::Area::new(egui::Id::new(("mobile_sheet", i)))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -6.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(sheet_w);
+                        // Шапка: название слева, ✕ справа.
+                        ui.horizontal(|ui| {
+                            ui.strong(title);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let close = sai_ui::icon_button(ui, Vec2::splat(22.0), false, true, tr("Закрыть"), |p, r, c| {
+                                    let pad = 5.0;
+                                    let stroke = egui::Stroke::new(1.6_f32, c);
+                                    p.line_segment([r.left_top() + Vec2::splat(pad), r.right_bottom() - Vec2::splat(pad)], stroke);
+                                    p.line_segment([r.right_top() + Vec2::new(-pad, pad), r.left_bottom() + Vec2::new(pad, -pad)], stroke);
+                                });
+                                if close.clicked() {
+                                    vis = false;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        // Высота под экран: на портретном телефоне в color-панели все секции,
+                        // поэтому показываем больше без лишней прокрутки; ландшафт — не ниже 340.
+                        let sheet_h = (screen.height() * 0.55).clamp(340.0, 560.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("mobile_sheet_scroll", i))
+                            .max_height(sheet_h)
+                            .show(ui, |ui| {
+                                if i >= 2 {
+                                    self.left_panel(ui, i == 2, i == 3);
+                                } else {
+                                    self.right_panel(ui, i == 0, i == 1);
+                                }
+                            });
+                    });
+                });
+            self.win.show[i] = vis;
+        }
     }
 
     /// Конец показа стыкуемых панелей (дерево вкладок на это время вынуто): отложенное
@@ -9488,10 +9914,23 @@ app.open_canvas_dialog(d == "resolution")
             Color32::from_rgb(220, 90, 220),
             Color32::from_rgb(235, 80, 80),
         ];
+        let phone = layout_class(ui.ctx()) == LayoutClass::Phone;
+        // Недавние цвета мазков (только телефон): ряд ячеек вверху панели, как в быстрой палитре,
+        // новые первыми; щелчок — взять цвет. Десктоп не трогаем: там недавние в quick-палитре.
+        if phone && !self.recent_colors.is_empty() {
+            let n = self.recent_colors.len();
+            let cell = ((ui.available_width() - 2.0) / n as f32).floor().clamp(10.0, 24.0);
+            if let Some(c) = sai_ui::recent_row(ui, &self.recent_colors, cell) {
+                self.set_color(c);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
         // Переключатели панели цвета, как у образца: круг, ползунки RGB, ползунки HSV — каждый
-        // показывается или прячется отдельно.
+        // показывается или прячется отдельно. На телефоне кнопки крупнее (40 px) под палец.
         ui.horizontal(|ui| {
-            let b = Vec2::splat(18.0);
+            let b = if phone { Vec2::splat(40.0) } else { Vec2::splat(18.0) };
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
                 // Как у цветового круга: красный слева вверху, тон растёт по часовой.
                 let center = r.center();
@@ -10965,7 +11404,15 @@ app.open_canvas_dialog(d == "resolution")
         let mut changed = false;
         let show_nav = nav;
         if show_nav {
-            self.navigator(ui);
+            // На Phone миниатюра (150px) отъедает много места в шторке — сворачиваемая
+            // секция, свёрнута по умолчанию; на десктопе видна всегда.
+            if layout_class(ui.ctx()) == LayoutClass::Phone {
+                if sai_ui::section(ui, "nav_thumb", tr("Миниатюра")) {
+                    self.navigator(ui);
+                }
+            } else {
+                self.navigator(ui);
+            }
         }
         let lw = sai_ui::label_w(ui, 44.0, &[tr("Масштаб"), tr("Угол")]);
         let lw_fx = sai_ui::label_w(
@@ -11662,6 +12109,40 @@ app.open_canvas_dialog(d == "resolution")
             self.popup_frame = ui.ctx().cumulative_pass_nr();
             ui.ctx().request_repaint();
         }
+        // Long-press → быстрая палитра (план @58): неподвижное удержание одним пальцем ~450 мс
+        // на телефоне. Движение отменяет удержание (это рисование); при срабатывании открываем
+        // popup_at (та же палитра, что и по правому клику) и отменяем штрих, чтобы не осталась точка.
+        // Десктоп не делаем — там есть правый клик, а пауза мышой при штрихе не должна звать меню.
+        if layout_class(ui.ctx()) == LayoutClass::Phone {
+            let lp_down = ui.input(|i| i.pointer.primary_down());
+            let lp_at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+            if lp_down {
+                if let Some(pp) = lp_at {
+                    match self.lp_start {
+                        None => {
+                            self.lp_start = Some(std::time::Instant::now());
+                            self.lp_pos = pp;
+                            self.lp_fired = false;
+                        }
+                        Some(t) if !self.lp_fired => {
+                            if (pp - self.lp_pos).length() > 12.0 {
+                                self.lp_start = None; // сдвинулся — это рисование, не long-press
+                            } else if t.elapsed() >= std::time::Duration::from_millis(450) {
+                                self.lp_fired = true;
+                                self.popup_at = Some(pp);
+                                self.popup_frame = ui.ctx().cumulative_pass_nr();
+                                self.cancel_touch_stroke();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                self.lp_start = None;
+                self.lp_fired = false;
+            }
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, sai_ui::field());
         let (w, h) = (self.doc.width as f32, self.doc.height as f32);
@@ -11752,7 +12233,9 @@ app.open_canvas_dialog(d == "resolution")
             zoom_delta = 1.0;
             pressed = false;
         }
-        for (phase, force, device_id, id) in touches {
+        // `.iter()` + `&`-паттерн (все элементы Copy) — чтобы `touches` не перемещался:
+        // диагностика касания ниже читает его уже после цикла.
+        for &(phase, force, device_id, id) in touches.iter() {
             #[cfg(target_os = "android")]
             if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
                 let raw = android::touch_source(device_id.0);
@@ -11766,6 +12249,10 @@ app.open_canvas_dialog(d == "resolution")
                     other => other,
                 };
                 self.touch_source = source;
+                // Palm rejection (план @61): запоминаем момент использования ПЕРА.
+                if self.touch_source == TouchSource::Pen {
+                    self.last_pen_use = Some(std::time::Instant::now());
+                }
             }
             #[cfg(not(target_os = "android"))]
             let _ = device_id;
@@ -11801,12 +12288,39 @@ app.open_canvas_dialog(d == "resolution")
             self.touch_gesture = true;
             self.pending_start = None;
             self.cancel_touch_stroke();
+            // Начало жеста для детектора тапов (план @57).
+            self.gesture_start = Some(std::time::Instant::now());
+            self.gesture_fingers = self.active_touches.len();
+            self.gesture_pan = 0.0;
+            self.gesture_zoomed = false;
         }
         if self.touch_gesture {
             // Жест двумя пальцами: не начинаем и не продолжаем рисование.
             pressed = false;
             released = false;
             moves.clear();
+            // Трекинг для детекции тапа: число пальцев, пан, зум (план @57).
+            self.gesture_fingers = self.gesture_fingers.max(self.active_touches.len());
+            self.gesture_pan += multi_translation.length();
+            if zoom_delta != 1.0 {
+                self.gesture_zoomed = true;
+            }
+        }
+        // Многоточечный жест закончился (все пальцы подняты): быстрый и без пана/зума — тап
+        // (план @57). 2 пальца = undo, 3 = redo. Иначе это была панорама/зум — ничего не делаем.
+        if self.touch_gesture && self.active_touches.is_empty() {
+            let tapped = !self.gesture_zoomed
+                && self.gesture_pan < TAP_PAN_MAX
+                && self.gesture_start.is_some_and(|t| t.elapsed() < TAP_MAX);
+            if tapped {
+                match self.gesture_fingers {
+                    2 => self.undo(),
+                    3 => self.redo(),
+                    _ => {}
+                }
+            }
+            self.touch_gesture = false;
+            self.gesture_start = None;
         }
         if !covered && multi_translation != Vec2::ZERO {
             // Две ладони/пальца тянут холст как плоскость; масштаб считается отдельно ниже.
@@ -11915,6 +12429,22 @@ app.open_canvas_dialog(d == "resolution")
             if released || !ui.input(|i| i.pointer.primary_down()) {
                 self.ruler_drag = None;
             }
+        } else if self.size_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && ctrl && ui.input(|i| i.modifiers.alt)) {
+            // Ctrl+Alt + перетаскивание — размер кисти (как в SAI): вправо крупнее,
+            // влево мельче. Ветка стоит до «Перемещения» (Ctrl+Alt не тянет слой)
+            // и до пипетки (Alt+клик не пипеткой, когда нажат и Ctrl).
+            if self.size_drag.is_none() {
+                if let Some(pos) = pointer {
+                    self.size_drag = Some((pos, self.brushes[self.brush].params.size));
+                }
+            } else if let Some((anchor, start)) = self.size_drag {
+                if let Some(pos) = pointer {
+                    self.brushes[self.brush].params.size = size_drag_value(start, pos.x - anchor.x);
+                }
+            }
+            if released || !ui.input(|i| i.pointer.primary_down()) {
+                self.size_drag = None;
+            }
         } else if self.move_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && (self.tool == Tool::Move || (ctrl && !self.move_guarded()))) {
             // Перемещение: инструмент «Перемещение» или Ctrl + перетаскивание (как в SAI).
             if self.move_drag.is_none() {
@@ -11968,7 +12498,9 @@ app.open_canvas_dialog(d == "resolution")
                     if let (Some((anchor, start_zoom)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
                         let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
                         if zoom != self.zoom {
-                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset);
+                            // Якорь притянут к документу: зум мимо холста не уводит его
+                            // за пределы интерфейса (проблема #126).
+                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
                             self.zoom = zoom;
                             self.offset += canvas_anchor - to_canvas(anchor, self.zoom, self.offset);
                         }
@@ -11980,7 +12512,9 @@ app.open_canvas_dialog(d == "resolution")
             }
             if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let anchor = to_canvas(pos, self.zoom, self.offset);
+                    // Якорь притянут к документу: зум мимо холста не уводит его
+                    // за пределы интерфейса (проблема #126).
+                    let anchor = to_canvas(pos, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
                     let out = ui.input(|i| i.modifiers.alt);
                     self.zoom = (if out {
                         self.zoom / 1.5
@@ -12115,6 +12649,25 @@ app.open_canvas_dialog(d == "resolution")
             }
         } else if !panning {
             let (pressure, eraser_end) = self.pressure();
+            // Диагностика касания: в момент опускания пальца печатает состояние всех гейтов старта
+            // мазка (одна строка на касание — не спамит). На Android stdout/stderr → logcat:
+            //   adb logcat | grep touch-dbg
+            // Нужно, чтобы понять, почему палец не рисует: какой гейт (pressed / hovered /
+            // below_min / covered / gesture) блокирует. TouchSource::Touch и т.п. — только Android.
+            #[cfg(target_os = "android")]
+            if touches.iter().any(|t| t.0 == egui::TouchPhase::Start) {
+                logcat_e(&format!(
+                    "[touch-dbg] pressed={pressed} hovered={} ptr={pointer:?} touches={} active={} force={:?} below_min={} covered={covered} gesture={} live={} isTouch={}",
+                    response.hovered(),
+                    touches.len(),
+                    self.active_touches.len(),
+                    self.touch_force,
+                    self.below_min,
+                    self.touch_gesture,
+                    self.live.is_some(),
+                    self.touch_source == TouchSource::Touch,
+                ));
+            }
             // точка пера — середина пикселя экрана под ним, как в SAI (позиция указателя — угол)
             let half = Vec2::splat(0.5 / self.ppp);
             let point = |p: Pos2, zoom: f32, offset: Vec2| {
@@ -12130,7 +12683,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.pending_start = Some(eraser_end);
             } else if self.line_plot.is_some() && response.double_clicked() {
                 self.finish_plot();
-            } else if pressed && response.hovered() {
+            } else if pressed && response.hovered() && !self.finger_rejected() {
                 if let Some(pos) = pointer {
                     self.raw_last = Some((pos, pressure));
                     self.begin_stroke(point(pos, self.zoom, self.offset), eraser_end);
@@ -12183,9 +12736,12 @@ app.open_canvas_dialog(d == "resolution")
         // проценты масштаба — от пикселей экрана, как в SAI; при 100 % без поворота пиксель
         // холста — пиксель экрана, без размытия
         let shown = self.zoom * self.ppp;
+        // env читается один раз: canvas() вызывают каждый кадр, а var_os — обход environ
+        static NO_MIPMAP: OnceLock<bool> = OnceLock::new();
+        let no_mipmap = *NO_MIPMAP.get_or_init(|| std::env::var_os("PAINT_NO_MIPMAP").is_some());
         let options = if shown >= 2.0 || ((shown - 1.0).abs() < 1e-3 && vang == 0.0) {
             egui::TextureOptions::NEAREST
-        } else if shown < 0.99 && std::env::var_os("PAINT_NO_MIPMAP").is_none() {
+        } else if shown < 0.99 && !no_mipmap {
             // уменьшение — трилинейно по мипмапам: без мерцания и муара на мелких деталях
             egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }
         } else {
@@ -13632,6 +14188,9 @@ impl PaintApp {
             let mut open = true;
             egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
+                // Метка сборки (время + коммит) ставится в build.rs — меняется при каждой
+                // пересборке, поэтому видно, что стоит новый APK, а не старая сборка с тем же 1.5.0.
+                ui.label(trf("Сборка: {0}", &[&option_env!("PAINT_BUILD_MARKER").unwrap_or("?")]));
                 ui.horizontal(|ui| {
                     ui.label(tr("Исходный код:"));
                     if ui.link("github.com/grazyping/GrazySAI").clicked() {
@@ -13833,8 +14392,13 @@ impl PaintApp {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut pick: Option<Color32> = None;
         let mut tool: Option<usize> = None;
+        // Быстрые элементы для long-press меню (план @58): размер кисти + пипетка.
+        let mut size_val = self.brushes[self.brush].params.size;
+        let mut size_changed = false;
+        let mut eyedropper = false;
         let swatches: Vec<Color32> = self.swatches.iter().flatten().copied().take(32).collect();
         let names: Vec<String> = self.brushes.iter().map(|b| b.custom.clone().unwrap_or_else(|| tr(b.name).to_string())).collect();
+        let (size_lo, size_hi) = { let r = SIZE_RANGES[(self.size_range as usize).min(SIZE_RANGES.len() - 1)]; (r.1, r.2) };
         let area = egui::Area::new(egui::Id::new("popup_palette")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(16.0 * 12.0);
@@ -13850,6 +14414,19 @@ impl PaintApp {
                     }
                     ui.add_space(3.0);
                 }
+                ui.separator();
+                // Размер кисти + пипетка (быстрое long-press меню).
+                ui.horizontal(|ui| {
+                    ui.label(tr("Размер"));
+                    let text = if size_val < 10.0 { format!("{:.1}", size_val) } else { format!("{:.0}", size_val) };
+                    if sai_ui::bar(ui, &mut size_val, size_lo, size_hi, text, 80.0, true).changed() {
+                        size_changed = true;
+                    }
+                    let tip = tr("Пипетка");
+                    if sai_ui::icon_button(ui, Vec2::splat(20.0), self.tool == Tool::Picker, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "picker")).clicked() {
+                        eyedropper = true;
+                    }
+                });
                 ui.separator();
                 egui::Grid::new("popup_tools").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
                     for (i, n) in names.iter().enumerate() {
@@ -13875,6 +14452,14 @@ impl PaintApp {
         if let Some(i) = tool {
             self.tool = Tool::Brush;
             self.brush = i;
+            close = true;
+        }
+        if size_changed {
+            let step = if size_hi <= 10.0 { 0.1 } else if size_hi <= 100.0 { 0.5 } else { 1.0 };
+            self.brushes[self.brush].params.size = ((size_val / step).round() * step).clamp(size_lo, size_hi);
+        }
+        if eyedropper {
+            self.tool = Tool::Picker;
             close = true;
         }
         if close {
@@ -13942,7 +14527,7 @@ impl PaintApp {
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
         let screen_h = ctx.screen_rect().height();
         let scroll_h = (screen_h - 150.0).max(220.0);
-        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
@@ -14024,6 +14609,22 @@ impl PaintApp {
                         }
                     });
                 }).response.on_hover_text(tr("Кто сведает слои при показе холста: процессор, видеокарта или авто по замеру. На слабом процессоре видеокарта разгружает ядра и убирает джиттер. Сохранение всегда считает процессор."));
+                // Palm rejection (план @59-61): стилус vs палец. Только Android — там различие
+                // палец/перо; на десктопе настройка не показывается (на палец не влияет).
+                #[cfg(target_os = "android")]
+                {
+                    let modes = [FingerMode::UntilPenUsed, FingerMode::Always, FingerMode::Never];
+                    let mode_names = [tr("Палец до первого пера"), tr("Только перо"), tr("Палец всегда")];
+                    let cur_mode = modes.iter().position(|m| *m == o.finger_mode).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Стилус и палец:"));
+                        egui::ComboBox::from_id_salt("finger_mode").selected_text(mode_names[cur_mode]).show_ui(ui, |ui| {
+                            for (k, m) in modes.iter().enumerate() {
+                                ui.selectable_value(&mut o.finger_mode, *m, mode_names[k]);
+                            }
+                        });
+                    }).response.on_hover_text(tr("Палец рисует, пока не использовано перо; после мазок достаётся перу."));
+                }
             }); // конец ScrollArea
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -14467,6 +15068,33 @@ impl eframe::App for PaintApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_safe_corners(ctx);
+        // Перо (issue #126, пункт 3): допуск клика egui по умолчанию 6 точек —
+        // дрожание руки и параллакс при касании пера часто превышают его, и
+        // нажатие кнопки не засчитывается («выбор не срабатывает, нужно кликнуть
+        // ещё раз»). Расширен до 16 точек; намеренные перетаскивания заметно
+        // крупнее, поведение мыши почти не меняется.
+        if !self.input_opts_tuned {
+            self.input_opts_tuned = true;
+            ctx.options_mut(|opts| opts.input_options.max_click_dist = 16.0);
+        }
+        // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
+        // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
+        // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
+        if !self.phone_canvas_first && layout_class(ctx) == LayoutClass::Phone {
+            self.phone_canvas_first = true;
+            for v in self.win.show.iter_mut().take(4) {
+                *v = false;
+            }
+            // Полная панель цвета, как на десктопе: все секции включены [круг, RGB, HSV, смеситель,
+            // образцы, черновик]. Лишнее сворачивается крупными тумблерами над панелью.
+            self.color_views = [true; 6];
+            // Дефолтная палитра в образцы: иначе на телефоне цвета неоткуда брать (swatches пусты).
+            if self.swatches.iter().all(|s| s.is_none()) {
+                for (i, slot) in self.swatches.iter_mut().enumerate() {
+                    *slot = DEFAULT_PALETTE.get(i).copied();
+                }
+            }
+        }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
         }
@@ -15018,7 +15646,10 @@ impl eframe::App for PaintApp {
         }
         }
 
-        if let Some(secs) = std::env::var("PAINT_EXIT_AFTER").ok().and_then(|v| v.parse::<f32>().ok()) {
+        // env читается один раз: блок выполняется каждый кадр (обновление заголовка)
+        static EXIT_AFTER: OnceLock<Option<f32>> = OnceLock::new();
+        let exit_after = *EXIT_AFTER.get_or_init(|| std::env::var("PAINT_EXIT_AFTER").ok().and_then(|v| v.parse::<f32>().ok()));
+        if let Some(secs) = exit_after {
             if self.started.elapsed().as_secs_f32() > secs {
                 self.exit_ok = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -15067,7 +15698,11 @@ impl eframe::App for PaintApp {
                     ui.weak(note);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (used, total) = memory_use();
+                    // Память — раз в секунду, не каждый кадр (procfs-чтения дорожают).
+                    if self.mem_seen.is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(1)) {
+                        self.mem_seen = Some((Instant::now(), memory_use()));
+                    }
+                    let (used, total) = self.mem_seen.map(|(_, m)| m).unwrap_or((0, 0));
                     let mut v = if total > 0 {
                         used as f32 / total as f32 * 100.0
                     } else {
@@ -15103,12 +15738,39 @@ impl eframe::App for PaintApp {
                 });
             });
         });
+        // Телефон (фаза 3): тач-док с основными инструментами. Портрет — снизу (ряд под
+        // большим пальцем); ландшафт — сбоку (вертикаль, зона большого пальца при горизонтальном
+        // держании; план @62 «ландшафт → тулбар сбоку»). Десктоп/планшет — не рисуется.
+        if layout_class(ctx) == LayoutClass::Phone {
+            let r = ctx.screen_rect();
+            if r.width() > r.height() {
+                egui::SidePanel::right("dock")
+                    .frame(bottom_frame)
+                    .resizable(false)
+                    .exact_width(58.0)
+                    .show(ctx, |ui| {
+                        self.mobile_tool_dock_side(ui);
+                    });
+            } else {
+                egui::TopBottomPanel::bottom("dock").frame(bottom_frame).show(ctx, |ui| {
+                    self.mobile_tool_dock(ui);
+                });
+            }
+        }
         if (ctx.zoom_factor() - self.win.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.win.ui_scale);
         }
         let side = |right: bool, id: &'static str| if right { egui::SidePanel::right(id) } else { egui::SidePanel::left(id) };
         let docked = self.win.dock && !self.win.panels_hidden;
-        if !self.win.panels_hidden {
+        if layout_class(ctx) == LayoutClass::Phone {
+            // Телефон: холст получает всю ширину — боковые панели становятся плавающими
+            // оверлеями поверх него (место не занимают); открытие/закрытие — через show[i]
+            // (крестик на окне, меню «Вид»). docs/mobile-adaptation-plan.md, фаза 2.
+            self.mobile_panel_overlays(ctx);
+            if self.win.show[4] {
+                egui::TopBottomPanel::top("quick").show(ctx, |ui| self.quick_bar(ui));
+            }
+        } else if !self.win.panels_hidden {
             let full = self.win.show;
             // отделённые панели — в своих окнах, в главном их место освобождается
             self.separate_panels(ctx);
@@ -15188,7 +15850,7 @@ impl eframe::App for PaintApp {
             // плавающий вид рисуется тем же холстом со своим масштабом, сдвигом и поворотом
             let mut open = true;
             let main = (self.zoom, self.offset, self.view_angle, self.view_flip, self.view);
-            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size([480.0, 360.0]).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
+            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
                 (self.zoom, self.offset, self.view_angle, self.view_flip) = (fv.zoom, fv.offset, fv.angle, fv.flip);
                 self.drawing_view = 1;
                 ui.set_min_size(Vec2::new(160.0, 120.0));
@@ -15668,9 +16330,29 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
     ui.checkbox(&mut sc.each_shape, tr("К каждой форме")).on_hover_text(tr("Свой цвет у каждой формы; без флажка — один на весь мазок"));
 }
 
+/// Размер кисти для жеста Ctrl+Alt + перетаскивание (как в SAI): экспоненциальный
+/// рост от горизонтального смещения — 100 px вправо ≈ ×2.7, влево — обратно.
+/// Границы те же, что у клавиш «[» и «]».
+fn size_drag_value(start: f32, dx: f32) -> f32 {
+    (start * (dx / 100.0).exp()).clamp(0.1, 5000.0)
+}
+
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn size_drag_changes_brush_size_exponentially_and_clamps() {
+        // Нулевое смещение — размер не меняется.
+        assert!((size_drag_value(10.0, 0.0) - 10.0).abs() < 1e-4);
+        // Вправо — крупнее, влево — мельче; 100 px ≈ ×e.
+        assert!(size_drag_value(10.0, 100.0) > 10.0);
+        assert!(size_drag_value(10.0, -100.0) < 10.0);
+        assert!((size_drag_value(10.0, 100.0) - 10.0 * std::f32::consts::E).abs() < 1e-3);
+        // Границы те же, что у клавиш «[» и «]».
+        assert!((size_drag_value(0.5, -10_000.0) - 0.1).abs() < 1e-6);
+        assert!((size_drag_value(4000.0, 10_000.0) - 5000.0).abs() < 1e-3);
+    }
 
     #[test]
     fn gradient_preview_ignores_outdated_job_and_undoes_latest() {

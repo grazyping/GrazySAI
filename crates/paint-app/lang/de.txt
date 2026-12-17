@@ -1565,3 +1565,22 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 тачпад = Touchpad
 
 мышь/тачпад = Maus/Touchpad
+
+# Palm rejection (stylus vs finger)
+Стилус и палец: = Stift und Finger:
+Палец до первого пера = Finger bis zum ersten Stift
+Только перо = Nur Stift
+Палец всегда = Finger immer
+Палец рисует, пока не использовано перо; после мазок достаётся перу. = Der Finger zeichnet, bis der Stift verwendet wird; danach zeichnet der Stift.
+
+# i18n: hand tool (pan), burger menu, build marker
+Рука (панорама) = Hand (Verschieben)
+Меню = Menü
+Сборка: {0} = Build: {0}
+Миниатюра = Miniatur
+
+# i18n: телефонный док — блокировка ориентации + режим пальца (Dev3/Dev4)
+Разблокировать ориентацию = Bildausrichtung entsperren
+Заблокировать ориентацию = Bildausrichtung sperren
+Палец двигает холст — коснуться, чтобы палец рисовал = Finger verschiebt die Leinwand — tippen, damit der Finger malt
+Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = Finger malt — tippen, damit der Finger verschiebt (zwei Finger)

@@ -45,6 +45,22 @@ public class SafActivity extends GameActivity {
         });
     }
 
+    /** Заблокировать (заморозить текущую) или снять блокировку ориентации экрана. */
+    public static void lockOrientation(Activity activity, boolean locked) {
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                activity.setRequestedOrientation(locked
+                        ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                        : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
+            } catch (RuntimeException e) {
+                Log.w("GrazySAI", "Cannot set orientation lock", e);
+            }
+        });
+    }
+
     public static void open(Activity activity, int request, String mimeTypes, String suggested) {
         activity.runOnUiThread(() -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);

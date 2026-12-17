@@ -128,6 +128,8 @@ pub fn system_locale() -> Option<String> {
     // SAFETY: as in `read_corners`; called on the activity UI thread.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let resources = env.call_method(&activity, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
         let config = env.call_method(&resources, jni_str!("getConfiguration"), jni_sig!("()Landroid/content/res/Configuration;"), &[])?.l()?;
@@ -174,6 +176,8 @@ fn saf_call(request: jint, open: bool, mime: &str, name: &str) -> bool {
     // SAFETY: as in `read_corners`; called on the activity UI thread.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     match vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let class = saf_class(env, &activity)?;
         let mime: JObject = env.new_string(mime)?.into();
@@ -221,6 +225,8 @@ fn saf_copy(uri: &str, path: &str, to_path: bool) -> Result<(), String> {
     // SAFETY: as in `read_corners`; called on the activity UI thread.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     vm.attach_current_thread(|env| -> jni::errors::Result<Result<(), String>> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let class = saf_class(env, &activity)?;
         let uri: JObject = env.new_string(uri)?.into();
@@ -235,6 +241,8 @@ fn saf_copy(uri: &str, path: &str, to_path: bool) -> Result<(), String> {
         if out.as_raw().is_null() {
             return Ok(Ok(()));
         }
+        // SAFETY: вызов выше вернул живую `java.lang.String` (null проверен выше);
+        // `into_raw` + `from_raw` заново оборачивают её как `JString`.
         let out = unsafe { JString::from_raw(env, out.into_raw()) };
         let text = out.try_to_string(env)?;
         Ok(if text.is_empty() { Ok(()) } else { Err(text) })
@@ -266,6 +274,8 @@ pub fn open_url(url: &str) {
     // SAFETY: as in `read_corners`; called on the activity UI thread.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let class = saf_class(env, &activity)?;
         let url: JObject = env.new_string(url)?.into();
@@ -274,6 +284,27 @@ pub fn open_url(url: &str) {
             jni_str!("openUrl"),
             jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
             &[JValue::Object(&activity), JValue::Object(&url)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Заблокировать (заморозить текущую) или снять блокировку ориентации экрана (Dev3).
+/// Вызывается из кнопки дока на телефоне; на десктопе не используется.
+pub fn lock_orientation(locked: bool) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `open_url`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        env.call_static_method(
+            &class,
+            jni_str!("lockOrientation"),
+            jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(&activity), JValue::Bool(locked)],
         )?;
         Ok(())
     });
@@ -290,7 +321,7 @@ pub extern "system" fn Java_io_github_grazyping_grazysai_SafActivity_nativeSafRe
     location: JString,
     flags: jint,
 ) {
-    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+    env.with_env(|env| -> jni::errors::Result<()> {
         let uri = uri.try_to_string(env).unwrap_or_default();
         let name = name.try_to_string(env).unwrap_or_default();
         let location = location.try_to_string(env).unwrap_or_default();
@@ -371,6 +402,8 @@ fn read_touch_devices() -> HashMap<u64, TouchSource> {
     // SAFETY: as in `read_corners`; called on the activity UI thread.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     vm.attach_current_thread(|env| -> jni::errors::Result<HashMap<u64, TouchSource>> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let context = env.find_class(jni_str!("android/content/Context"))?;
         let service = env.get_static_field(&context, jni_str!("INPUT_SERVICE"), jni_sig!("Ljava/lang/String;"))?.l()?;
@@ -405,6 +438,8 @@ fn read_corners(app: &AndroidApp) -> jni::errors::Result<Option<[u32; 4]>> {
         if sdk < 31 {
             return Ok(Some([0; 4]));
         }
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
         let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
         let window = env.call_method(&activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
         let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;

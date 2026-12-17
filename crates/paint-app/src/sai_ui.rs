@@ -343,6 +343,14 @@ pub fn icon_button(
     tip: &str,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
+    // Мобильная адаптация (docs/mobile-adaptation-plan.md, фаза 2): на телефоне (вьюпорт
+    // <600 точек) увеличиваем иконки под палец — тач-цель не меньше 32px (влезает даже
+    // в плотный ряд из 6 кнопок 236px оверлея). Десктоп/планшет — размер как передан.
+    let size = if ui.ctx().screen_rect().width() < 600.0 {
+        size.max(Vec2::splat(32.0))
+    } else {
+        size
+    };
     let (rect, response) = ui.allocate_exact_size(
         size,
         if enabled {
@@ -765,6 +773,13 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
                 k * 0.4,
                 Stroke::new(1.5_f32, c),
             );
+        }
+        "touch" => {
+            // Палец касается экрана: точка контакта + круги-волны (тап). Кнопка режима пальца (Dev4).
+            let c0 = ctr + Vec2::new(0.0, k * 0.2);
+            p.circle_filled(c0, k * 0.26, c);
+            p.circle_stroke(c0, k * 0.55, Stroke::new(1.2_f32, c));
+            p.circle_stroke(c0, k * 0.85, Stroke::new(0.9_f32, c));
         }
         "pen" => {
             p.line_segment(
