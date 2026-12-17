@@ -1899,6 +1899,9 @@ struct PaintApp {
     move_drag: Option<MoveDrag>,
     transform: Option<Transform>,
     /// Мазок пера или ластика выделения и его путь на холсте (для показа во время мазка).
+    sel_subtract: bool,
+    sel_shift: Option<(Vec2, Vec2)>,
+    sel_tint: std::collections::HashMap<Key, egui::TextureHandle>,
     sel_stroke: Option<(Stroke, Vec<Vec2>)>,
     /// Мазок пера на слое контура: точки с нажимом (станут кривой при отрыве пера).
     line_stroke: Option<Vec<paint_core::vectorize::StrokePoint>>,
@@ -2243,6 +2246,9 @@ impl PaintApp {
             brush_preview: None,
             move_drag: None,
             transform: None,
+            sel_subtract: false,
+            sel_shift: None,
+            sel_tint: Default::default(),
             sel_stroke: None,
             line_stroke: None,
             line_tool: LineTool::Pen,
@@ -5519,6 +5525,8 @@ app.open_canvas_dialog(d == "resolution")
         self.rec = t.rec;
         self.live = None;
         self.thumbs.clear();
+        self.sel_shift = None;
+        self.sel_subtract = false;
         self.sel_dirty = true;
         self.invalidate_all();
     }
@@ -7144,7 +7152,7 @@ app.open_canvas_dialog(d == "resolution")
             for q in self.smoother.finish() {
                 s.add_point(q);
             }
-            let mode = if self.sel_eraser() { Combine::Subtract } else { Combine::Add };
+            let mode = if std::mem::take(&mut self.sel_subtract) || self.sel_eraser() { Combine::Subtract } else { Combine::Add };
             self.apply_selection(&s.mask, mode);
             return;
         }
@@ -12612,6 +12620,25 @@ app.open_canvas_dialog(d == "resolution")
             if released || !ui.input(|i| i.pointer.primary_down()) {
                 self.ruler_drag = None;
             }
+        } else if self.sel_shift.is_some() || (!panning && self.tool == Tool::Brush && self.sel_tool()
+            && self.sel_stroke.is_none() && pressed && response.hovered() && ctrl && !ui.input(|i| i.modifiers.alt)) {
+            if ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
+                self.sel_shift = None;
+            } else {
+                if pressed {
+                    self.sel_shift = ui.input(|i| i.pointer.press_origin()).or(pointer).map(|p|
+                        (to_canvas(p, self.zoom, self.offset), Vec2::ZERO));
+                }
+                if let (Some((start, delta)), Some(pos)) = (&mut self.sel_shift, pointer.or_else(|| moves.last().copied())) {
+                    *delta = (to_canvas(pos, self.zoom, self.offset) - *start).round();
+                }
+                if released || !ui.input(|i| i.pointer.primary_down()) {
+                    if let Some((_, delta)) = self.sel_shift.take() {
+                        self.doc.nudge_selection(delta.x as i32, delta.y as i32);
+                        self.sel_dirty = true;
+                    }
+                }
+            }
         } else if self.size_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && ctrl && ui.input(|i| i.modifiers.alt)) {
             // Ctrl+Alt + перетаскивание — размер кисти (как в SAI): вправо крупнее,
             // влево мельче. Ветка стоит до «Перемещения» (Ctrl+Alt не тянет слой)
@@ -12833,7 +12860,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
         } else if self.tool == Tool::Picker
-            || (ui.input(|i| i.modifiers.alt) && self.live.is_none())
+            || (ui.input(|i| i.modifiers.alt) && self.live.is_none() && !(self.tool == Tool::Brush && self.sel_tool()))
         {
             if let Some(pos) = response.interact_pointer_pos() {
                 let c = to_canvas(pos, self.zoom, self.offset);
@@ -12870,6 +12897,9 @@ app.open_canvas_dialog(d == "resolution")
                     pressure,
                 }
             };
+            if pressed && response.hovered() && self.sel_tool() {
+                self.sel_subtract = ui.input(|i| i.modifiers.alt);
+            }
             if pressed && response.hovered() && self.below_min {
                 // слабее «минимального нажима» — ждать, пока нажмут сильнее
                 self.pending_start = Some(eraser_end);
@@ -13137,11 +13167,35 @@ app.open_canvas_dialog(d == "resolution")
         self.draw_line_nodes(&painter, xf);
         // Граница выделения («бегущие муравьи») и выделение, которое сейчас тянут.
         if self.sel_dirty {
+            self.sel_tint.clear();
             self.sel_outline = self.doc.selection.outline();
             self.sel_dirty = false;
         }
         let to_screen = |x: f32, y: f32| xf.to_screen(Vec2::new(x, y));
-        if self.show_selection && !self.sel_outline.is_empty() {
+        if self.show_selection && self.tool == Tool::Brush && self.sel_tool() {
+            let delta = self.sel_shift.map_or(Vec2::ZERO, |(_, d)| d);
+            for (&(x, y), tile) in &self.doc.selection.mask.tiles {
+                let origin = Vec2::new((x * TILE) as f32, (y * TILE) as f32) + delta;
+                let uv = [Vec2::ZERO, Vec2::X, Vec2::splat(1.0), Vec2::Y];
+                let quad = uv.map(|v| xf.to_screen(origin + v * TILE as f32));
+                if !rect.intersects(Rect::from_points(&quad)) { continue; }
+                let texture = self.sel_tint.entry((x, y)).or_insert_with(|| {
+                    let pixels = tile.0.iter().map(|&value| {
+                        let alpha = (value as u32 * 108 / paint_core::pixel::ONE).min(108) as u8;
+                        Color32::from_rgba_unmultiplied(60, 110, 230, alpha)
+                    }).collect();
+                    let image = egui::ColorImage { size: [TILE as usize; 2], pixels };
+                    ui.ctx().load_texture("selection mask", image, egui::TextureOptions::NEAREST)
+                });
+                let mut mesh = egui::Mesh::with_texture(texture.id());
+                for (pos, uv) in quad.into_iter().zip(uv) {
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv.to_pos2(), color: Color32::WHITE });
+                }
+                mesh.add_triangle(0,1,2);
+                mesh.add_triangle(0,2,3);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        } else if self.show_selection && !self.sel_outline.is_empty() {
             let phase = (self.started.elapsed().as_millis() / 300).is_multiple_of(2);
             let (a, b) = if phase { (Color32::BLACK, Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
             let mut shapes = Vec::new();
@@ -13197,7 +13251,7 @@ app.open_canvas_dialog(d == "resolution")
         // Мазок пера или ластика выделения — полупрозрачная полоса по пути.
         if let Some((s, path)) = &self.sel_stroke {
             let width = (s.params.size * self.zoom).max(1.0);
-            let color = if self.sel_eraser() { Color32::from_rgba_unmultiplied(220, 60, 60, 110) } else { Color32::from_rgba_unmultiplied(60, 110, 230, 110) };
+            let color = if self.sel_subtract || self.sel_eraser() { Color32::from_rgba_unmultiplied(220, 60, 60, 110) } else { Color32::from_rgba_unmultiplied(60, 110, 230, 110) };
             let pts: Vec<Pos2> = path.iter().map(|p| to_screen(p.x, p.y)).collect();
             if pts.len() == 1 {
                 painter.circle_filled(pts[0], width / 2.0, color);
@@ -16888,6 +16942,28 @@ mod input_tests {
             assert!(app.doc.layers[0].pixels.get(x, 64)[3] < alpha);
         }
         assert_eq!(app.doc.undo_steps(), 2);
+    }
+
+    #[test]
+    fn selpen_subtract_is_temporary_and_mask_move_leaves_paint_alone() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64,64);
+        app.selected = vec![0];
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::SelPen).unwrap();
+        app.doc.selection.mask = paint_core::selection::rect(8.0, 8.0, 40.0, 40.0);
+        let p = InputPoint { x: 20.0, y: 20.0, pressure: 1.0 };
+        let pixels = app.doc.layers[0].pixels.clone();
+        app.sel_subtract = true;
+        app.begin_stroke(p, false);
+        app.end_stroke();
+        assert!(!app.sel_subtract);
+        assert!(app.doc.selection.mask.get(20,20) < paint_core::pixel::ONE as u16);
+        app.doc.undo().unwrap();
+        app.doc.nudge_selection(8,0);
+        assert_eq!(app.doc.selection.mask.get(10,10),0);
+        assert_eq!(app.doc.layers[0].pixels, pixels);
+        app.doc.undo().unwrap();
+        assert_ne!(app.doc.selection.mask.get(10,10),0);
     }
 
     #[test]
