@@ -78,6 +78,8 @@ bitflags! {
         const HIDDEN    = 1 << 1;
         const IN_WINDOW = 1 << 2;
         const LOCKED    = 1 << 3;
+        // A Windows Ink pen can enter without an accompanying WM_MOUSEMOVE.
+        const PEN_IN_CLIENT = 1 << 4;
     }
 }
 bitflags! {
@@ -533,7 +535,7 @@ impl CursorFlags {
             }
         }
 
-        let cursor_in_client = self.contains(CursorFlags::IN_WINDOW);
+        let cursor_in_client = self.intersects(CursorFlags::IN_WINDOW | CursorFlags::PEN_IN_CLIENT);
         if cursor_in_client {
             util::set_cursor_hidden(self.contains(CursorFlags::HIDDEN));
         } else {
