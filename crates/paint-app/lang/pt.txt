@@ -399,6 +399,8 @@ S-кривая = Curva em S
 Сглаживание края = Suavização de borda
 
 # Трансформация: режимы и перспектива (0.8.15)
+Версии рисунков = Versões dos desenhos
+Хранить до 20 копий после мазков на диске = Guardar até 20 cópias após os traços
 Изменить размер = Redimensionar
 Деформация = Deformar
 Поворот = Girar
@@ -1595,5 +1597,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privado
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes
-Версии рисунков = Versões dos desenhos
-Хранить до 20 копий после мазков на диске = Guardar até 20 cópias após os traços

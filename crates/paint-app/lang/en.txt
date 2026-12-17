@@ -400,6 +400,8 @@ S-кривая = S-Curve Gradation
 Сглаживание края = Anti-Aliasing
 
 # Трансформация: режимы и перспектива (0.8.15)
+Версии рисунков = Drawing versions
+Хранить до 20 копий после мазков на диске = Keep up to 20 stroke snapshots on disk
 Изменить размер = Resize
 Деформация = Deform
 Поворот = Rotate
@@ -1596,5 +1598,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Private cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Color picker — wheel and recent colors
-Версии рисунков = Drawing versions
-Хранить до 20 копий после мазков на диске = Keep up to 20 stroke snapshots on disk
