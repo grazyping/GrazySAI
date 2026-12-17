@@ -1837,3 +1837,37 @@ mod levels_median_tests {
         assert_eq!((to_rgba8(out.get(9, 10))[0], to_rgba8(out.get(10, 10))[0]), (0, 255), "край на месте");
     }
 }
+
+/// Relative CMYK adjustments weighted by six hue sectors and three neutral bands.
+pub fn selective_color(p: Px, bands: &[[i32; 4]; 9]) -> Px {
+    let Some(([r, g, b], alpha)) = straight(p) else { return p };
+    let lo = r.min(g).min(b);
+    let hi = r.max(g).max(b);
+    let neutral = 1.0 - (hi - lo);
+    let light = (lo + hi - 1.0).max(0.0);
+    let dark = (1.0 - lo - hi).max(0.0);
+    let weights = [(r - g.max(b)).max(0.0), (r.min(g) - b).max(0.0),
+        (g - r.max(b)).max(0.0), (g.min(b) - r).max(0.0),
+        (b - r.max(g)).max(0.0), (b.min(r) - g).max(0.0),
+        light, (neutral - light - dark).max(0.0), dark];
+    let mut rgb = [r, g, b];
+    for (weight, band) in weights.into_iter().zip(bands) {
+        if weight <= 0.0 { continue; }
+        for (channel, amount) in rgb.iter_mut().zip(band) {
+            *channel -= weight * f64::from(*amount + band[3]) / 100.0;
+        }
+    }
+    pack(rgb, alpha)
+}
+
+#[test]
+fn selective_red_preserves_alpha_and_other_bands() {
+    let mut bands = [[0; 4]; 9];
+    let red = [8000, 0, 0, 8000];
+    assert_eq!(selective_color(red, &bands), red);
+    bands[0][0] = 50;
+    assert_eq!(selective_color(red, &bands), [4000, 0, 0, 8000]);
+    for p in [[0;4], [0,9000,0,9000], [2000,2000,2000,9000]] {
+        assert_eq!(selective_color(p, &bands), p);
+    }
+}
