@@ -1016,6 +1016,7 @@ struct GradientEdit {
 
 /// Диалог изменения холста.
 struct CanvasDialog {
+    shift: Option<(i32, i32)>,
     resample: bool,
     size: [u32; 2],
     keep_ratio: bool,
@@ -8093,6 +8094,60 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Открыть фильтр для текущего слоя.
+    fn resize_preview(ui: &mut egui::Ui, d: &mut CanvasDialog, w: u32, h: u32, image: Option<egui::TextureId>) {
+        let (area, _) = ui.allocate_exact_size(Vec2::new(276.0, 176.0), egui::Sense::hover());
+        let (dx, dy) = d.shift.unwrap_or_else(|| paint_core::canvas_ops::anchor_offset(w, h, d.size[0], d.size[1], d.anchor));
+        let old = Vec2::new(w as f32, h as f32);
+        let size = Vec2::new(d.size[0] as f32, d.size[1] as f32);
+        let shift = Vec2::new(dx as f32, dy as f32);
+        let bounds = Rect::from_min_size(Pos2::ZERO, old).union(Rect::from_min_size(Pos2::ZERO - shift, size));
+        let fit = (230.0 / bounds.width()).min(130.0 / bounds.height());
+        let id = ui.id().with("resize-scale");
+        let down = ui.input(|i| i.pointer.primary_down());
+        let (scale, origin) = ui.data_mut(|data| {
+            if !down { data.remove::<(f32, Pos2)>(id); }
+            *data.get_temp_mut_or_insert_with(id, || (fit, area.center() - bounds.center().to_vec2() * fit))
+        });
+        let original = Rect::from_min_size(origin, old * scale);
+        let frame = Rect::from_min_size(origin - shift * scale, size * scale);
+        let p = ui.painter_at(area);
+        p.rect_filled(area, 0.0, sai_ui::gray(100));
+        p.rect_filled(original, 0.0, Color32::WHITE);
+        if let Some(tex) = image {
+            p.image(tex, original, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        let ink = Color32::from_rgb(40, 150, 255);
+        p.rect_stroke(frame, 0.0, egui::Stroke::new(2.0, ink));
+        for y in -1..=1 {
+            for x in -1..=1 {
+                if (x, y) == (0, 0) { continue; }
+                let center = frame.center() + Vec2::new(x as f32, y as f32) * frame.size() * 0.5;
+                let grip = Rect::from_center_size(center, Vec2::splat(10.0));
+                p.rect_filled(grip, 1.0, ink);
+                p.rect_stroke(grip, 1.0, egui::Stroke::new(1.0, Color32::WHITE));
+                let handle = ui.interact(grip.intersect(area), id.with((x,y)), egui::Sense::drag());
+                if handle.dragged() {
+                    let delta = handle.drag_delta() / scale;
+                    let key = handle.id.with("start");
+                    let (initial, offset, start) = ui.data_mut(|data| {
+                        if handle.drag_started() { data.insert_temp(key, (size, shift, Vec2::ZERO)); }
+                        let entry = data.get_temp_mut_or_insert_with(key, || (size, shift, Vec2::ZERO));
+                        entry.2 += delta;
+                        *entry
+                    });
+                    let mut next = initial + Vec2::new(x as f32, y as f32) * start;
+                    if d.keep_ratio {
+                        let axis = if x == 0 || (y != 0 && start.y.abs() > start.x.abs()) { 1 } else { 0 };
+                        next = old * (next[axis] / old[axis]).min(MAX_SIDE as f32 / old.max_elem());
+                    }
+                    d.size = [next.x, next.y].map(|v| (v.round() as u32).clamp(1, MAX_SIDE));
+                    d.shift = Some((offset.x as i32 + if x < 0 { d.size[0] as i32 - initial.x as i32 } else { 0 },
+                                    offset.y as i32 + if y < 0 { d.size[1] as i32 - initial.y as i32 } else { 0 }));
+                }
+            }
+        }
+    }
+
     fn open_filter(&mut self, kind: FilterKind) {
         if self.transform.is_some() {
             self.finish_transform(true);
@@ -8249,7 +8304,7 @@ app.open_canvas_dialog(d == "resolution")
     /// «Изменить разрешение / размер…»: размер — холста, остальное — как в прошлый раз.
     fn open_canvas_dialog(&mut self, resample: bool) {
         let (keep_ratio, mode, anchor) = self.canvas_last;
-        self.canvas_dialog = Some(CanvasDialog { resample, size: [self.doc.width, self.doc.height], keep_ratio, mode, anchor });
+        self.canvas_dialog = Some(CanvasDialog { shift: None, resample, size: [self.doc.width, self.doc.height], keep_ratio, mode, anchor });
     }
 
     fn finish_filter(&mut self, apply: bool) {
@@ -14131,12 +14186,15 @@ impl PaintApp {
                             }
                         });
                     } else {
+                        if before != d.size { d.shift = None; }
+                        Self::resize_preview(ui, d, w, h, self.nav.as_ref().map(|n| n.3.id()));
                         ui.label(tr("Привязка рисунка:"));
                         egui::Grid::new("anchor").spacing([2.0, 2.0]).show(ui, |ui| {
                             for ay in 0..3u8 {
                                 for ax in 0..3u8 {
-                                    let on = d.anchor == (ax, ay);
+                                    let on = d.shift.is_none() && d.anchor == (ax, ay);
                                     if ui.selectable_label(on, if on { "●" } else { "○" }).clicked() {
+                                        d.shift = None;
                                         d.anchor = (ax, ay);
                                     }
                                 }
@@ -14146,7 +14204,7 @@ impl PaintApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            apply = Some((d.resample, d.size, d.mode, d.anchor));
+                            apply = Some((d.resample, d.size, d.mode, d.anchor, d.shift));
                         }
                         if ui.button(tr("Отмена")).clicked() {
                             close = true;
@@ -14160,9 +14218,9 @@ impl PaintApp {
         if let Some(d) = &self.canvas_dialog {
             self.canvas_last = (d.keep_ratio, d.mode, d.anchor);
         }
-        if let Some((resample, [nw, nh], mode, anchor)) = apply {
+        if let Some((resample, [nw, nh], mode, anchor, shift)) = apply {
             self.canvas_dialog = None;
-            if (nw, nh) != (self.doc.width, self.doc.height) && self.shows(nw, nh) {
+            if ((nw, nh) != (self.doc.width, self.doc.height) || shift.is_some_and(|s| s != (0, 0))) && self.shows(nw, nh) {
                 // пересэмплирование идёт целым буфером старого и нового размера
                 let fits = u64::from(nw) * u64::from(nh) <= paint_core::document::MAX_FLAT;
                 if resample && (!fits || self.too_big_for_whole()) {
@@ -14172,7 +14230,10 @@ impl PaintApp {
                 } else if resample {
                     self.canvas_op(|d| d.resample_canvas(nw, nh, mode));
                 } else {
-                    self.canvas_op(|d| d.resize_canvas(nw, nh, anchor));
+                    self.canvas_op(|d| match shift {
+                        Some((x, y)) => d.reframe_canvas(nw, nh, x, y),
+                        None => d.resize_canvas(nw, nh, anchor),
+                    });
                 }
             }
         } else if close {
