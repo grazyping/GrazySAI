@@ -98,6 +98,8 @@ PSD (со слоями) = PSD (with layers)
 Аэрогр. = AirBrush
 Кисть = Brush
 Акварель = Water
+Быстрая палитра = Quick palette
+Три пальца открывают палитру вместо повтора = Three-finger tap opens palette instead of redo
 Маркер = Marker
 Ластик = Eraser
 Выд.К. = SelPen
@@ -1596,5 +1598,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Private cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Color picker — wheel and recent colors
-Быстрая палитра = Quick palette
-Три пальца открывают палитру вместо повтора = Three-finger tap opens palette instead of redo

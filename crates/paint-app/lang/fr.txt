@@ -98,6 +98,8 @@ PSD (со слоями) = PSD (avec calques)
 Кисть = Pinceau
 Акварель = Aquarelle
 Маркер = Marqueur
+Быстрая палитра = Palette rapide
+Три пальца открывают палитру вместо повтора = Trois doigts ouvrent la palette au lieu de rétablir
 Ластик = Gomme
 Выд.К. = Sél.Crayon
 Выд.Л. = Sél.Gomme
@@ -1595,5 +1597,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privé
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Sélecteur de couleur — roue et couleurs récentes
-Быстрая палитра = Palette rapide
-Три пальца открывают палитру вместо повтора = Trois doigts ouvrent la palette au lieu de rétablir
