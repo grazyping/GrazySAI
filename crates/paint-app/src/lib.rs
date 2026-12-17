@@ -1820,6 +1820,7 @@ struct PaintApp {
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
     zoom_drag_anchor: Option<(Pos2, f32, Vec2, Pos2)>,
     /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
+    size_from_min: bool,
     size_drag: Option<(Pos2, f32, usize)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
@@ -2212,6 +2213,7 @@ impl PaintApp {
             pick_layer: false,
             rot_last: None,
             zoom_drag_anchor: None,
+            size_from_min: false,
             size_drag: None,
             line_from: None,
             last_point: None,
@@ -2650,6 +2652,7 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("dock_ui", &mut self.win.dock);
         self.dock = s.str("dock_layout").and_then(dock::parse).unwrap_or_else(|| dock::default_layout(self.win.tools_right, self.win.layers_right));
         self.dock_saved = self.dock_text();
+        s.read_bool("size_from_min", &mut self.size_from_min);
         s.read_bool("dot_cursor", &mut self.win.dot_cursor);
         s.read_bool("brush_circle", &mut self.win.brush_circle);
         s.read_bool("size_numbers", &mut self.win.size_numbers);
@@ -3007,6 +3010,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("layers_right", w.layers_right as u8);
         s.set("dock_ui", w.dock as u8);
         s.set("dock_layout", self.dock_text());
+        s.set("size_from_min", self.size_from_min as u8);
         s.set("dot_cursor", w.dot_cursor as u8);
         s.set("brush_circle", w.brush_circle as u8);
         s.set("size_numbers", w.size_numbers as u8);
@@ -9830,6 +9834,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
                 sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
+                sai_ui::menu_checkbox(ui, &mut self.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
                 sai_ui::menu_checkbox(ui, &mut w.size_numbers, tr("Список размеров — только числа"));
                 sai_ui::menu_checkbox(ui, &mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
@@ -12953,7 +12958,11 @@ app.open_canvas_dialog(d == "resolution")
                     self.brushes[brush].params.size = start;
                     self.size_drag = None;
                 } else if let Some(pos) = pointer {
-                    self.brushes[self.brush].params.size = size_drag_value(start, pos.x - anchor.x);
+                    self.brushes[self.brush].params.size = if self.size_from_min {
+                        absolute_brush_size(pos - anchor, self.zoom)
+                    } else {
+                        size_drag_value(start, pos.x - anchor.x)
+                    };
                 }
             }
             if released || !ui.input(|i| i.pointer.primary_down()) {
@@ -17099,6 +17108,19 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
 /// Границы те же, что у клавиш «[» и «]».
 fn size_drag_value(start: f32, dx: f32) -> f32 {
     (start * (dx / 100.0).exp()).clamp(0.1, 5000.0)
+}
+
+// Treat the initial point as the centre and the current point as the rim.
+fn absolute_brush_size(delta: Vec2, zoom: f32) -> f32 {
+    (2.0 * delta.length() / zoom).clamp(0.1, 5000.0)
+}
+
+#[test]
+fn absolute_drag_is_independent_of_previous_brush() {
+    assert_eq!(absolute_brush_size(Vec2::ZERO, 1.0), 0.1);
+    assert_eq!(absolute_brush_size(Vec2::new(-15.0, 20.0), 1.0), 50.0);
+    assert_eq!(absolute_brush_size(Vec2::new(50.0, 0.0), 2.0), 50.0);
+    assert_eq!(absolute_brush_size(Vec2::splat(5000.0), 0.1), 5000.0);
 }
 
 #[cfg(test)]

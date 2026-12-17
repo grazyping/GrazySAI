@@ -546,6 +546,7 @@ S-кривая = Curva en S
 Утолщить = Engrosar
 На сколько: = En:
 Размер пыли: = Tamaño del polvo:
+Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: tamaño desde 0,1 px
 Режим: = Modo:
 Убрать пыль с прозрачного = Quitar polvo sobre transparencia
 Убрать пыль с белого фона = Quitar polvo sobre fondo blanco
