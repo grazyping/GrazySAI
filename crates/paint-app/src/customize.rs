@@ -4,7 +4,7 @@
 
 use crate::actions::FILTERS;
 use crate::i18n::{tr, trf};
-use crate::{fit_win_size, filter_title, keys, menu_icons, FilterKind, PaintApp};
+use crate::{fit_win_size, filter_title, keys, menu_icons, FilterKind, MenuScrollExt, PaintApp};
 use eframe::egui;
 
 /// Команда для поиска и быстрого доступа.
@@ -236,7 +236,7 @@ impl PaintApp {
 
     /// Подменю «Окно → Рабочее пространство».
     pub(crate) fn workspace_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(menu_icons::label("Рабочее пространство"), |ui| {
+        ui.menu_button_scrolled(menu_icons::label("Рабочее пространство"), |ui| {
             let mut apply = None;
             for (i, (n, _)) in self.custom.workspaces.iter().enumerate() {
                 if ui.button(n).clicked() {
@@ -257,7 +257,7 @@ impl PaintApp {
                 ui.close_menu();
             }
             if !self.custom.workspaces.is_empty() {
-                ui.menu_button(tr("Удалить"), |ui| {
+                ui.menu_button_scrolled(tr("Удалить"), |ui| {
                     let mut del = None;
                     for (i, (n, _)) in self.custom.workspaces.iter().enumerate() {
                         if ui.button(n).clicked() {
@@ -395,7 +395,7 @@ impl PaintApp {
                 if ui.small_button("+").on_hover_text(tr("Добавить команду")).clicked() {
                     add = true;
                 }
-                ui.menu_button("…", |ui| {
+                ui.menu_button_scrolled("…", |ui| {
                     if ui.button(tr("Новый набор")).clicked() {
                         c.quick.push(QuickSet { name: trf("Набор {0}", &[&(c.quick.len() + 1)]), cmds: Vec::new() });
                         c.quick_set = c.quick.len() - 1;
