@@ -770,7 +770,6 @@ struct Options {
     /// Инструмент «Масштаб»: горизонтальное перетаскивание плавно меняет масштаб.
     scrubby_zoom: bool,
     /// Клавиши размера кисти меняют его на четверть, а не по списку размеров.
-    size_from_min: bool,
     size_relative: bool,
     /// Удержание клавиши инструмента, цвета или функции (зеркало вида, «не замечать линейку»,
     /// прямая линия) дольше `spring_ms` — временное переключение до отпускания (shift behavior).
@@ -814,7 +813,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_from_min: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1794,6 +1793,7 @@ struct PaintApp {
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
     zoom_drag_anchor: Option<(Pos2, f32)>,
     /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
+    size_from_min: bool,
     size_drag: Option<(Pos2, f32, usize)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
@@ -2180,6 +2180,7 @@ impl PaintApp {
             pick_layer: false,
             rot_last: None,
             zoom_drag_anchor: None,
+            size_from_min: false,
             size_drag: None,
             line_from: None,
             last_point: None,
@@ -2578,7 +2579,6 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.str("viewer.view").and_then(|v| v.parse::<u16>().ok()) {
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
-        s.read_bool("size_from_min", &mut self.opts.size_from_min);
         let o = &mut self.opts;
         for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
@@ -2615,6 +2615,7 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("dock_ui", &mut self.win.dock);
         self.dock = s.str("dock_layout").and_then(dock::parse).unwrap_or_else(|| dock::default_layout(self.win.tools_right, self.win.layers_right));
         self.dock_saved = self.dock_text();
+        s.read_bool("size_from_min", &mut self.size_from_min);
         s.read_bool("dot_cursor", &mut self.win.dot_cursor);
         s.read_bool("brush_circle", &mut self.win.brush_circle);
         s.read_bool("size_numbers", &mut self.win.size_numbers);
@@ -2915,7 +2916,6 @@ app.open_canvas_dialog(d == "resolution")
         s.set("grid_rows", self.grid_div[1]);
         s.set("grid_blend", self.grid_blend as u8);
         let w = &self.win;
-        s.set("size_from_min", self.opts.size_from_min as u8);
         s.set("ui_scale", w.ui_scale);
         s.set("tools_right", w.tools_right as u8);
         for (i, k) in SHOW_KEYS.iter().enumerate() {
@@ -2949,6 +2949,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("layers_right", w.layers_right as u8);
         s.set("dock_ui", w.dock as u8);
         s.set("dock_layout", self.dock_text());
+        s.set("size_from_min", self.size_from_min as u8);
         s.set("dot_cursor", w.dot_cursor as u8);
         s.set("brush_circle", w.brush_circle as u8);
         s.set("size_numbers", w.size_numbers as u8);
@@ -9578,6 +9579,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
                 sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
+                sai_ui::menu_checkbox(ui, &mut self.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
                 sai_ui::menu_checkbox(ui, &mut w.size_numbers, tr("Список размеров — только числа"));
                 sai_ui::menu_checkbox(ui, &mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
@@ -12632,7 +12634,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.brushes[brush].params.size = start;
                     self.size_drag = None;
                 } else if let Some(pos) = pointer {
-                    self.brushes[self.brush].params.size = if self.opts.size_from_min {
+                    self.brushes[self.brush].params.size = if self.size_from_min {
                         absolute_brush_size(pos - anchor, self.zoom)
                     } else {
                         size_drag_value(start, pos.x - anchor.x)
@@ -14739,7 +14741,6 @@ impl PaintApp {
                 ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
                 ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
                 ui.checkbox(&mut o.scrubby_zoom, tr("Инструмент «Масштаб»: перетаскивание влево и вправо"));
-                ui.checkbox(&mut o.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
                 ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
                 head(ui, tr("Клавиши инструментов и функций"));
                 ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));

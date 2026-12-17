@@ -540,6 +540,7 @@ S-кривая = Curva em S
 Утолщить = Engrossar
 На сколько: = Em:
 Размер пыли: = Tamanho da poeira:
+Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: tamanho a partir de 0,1 px
 Режим: = Modo:
 Убрать пыль с прозрачного = Remover poeira sobre transparência
 Убрать пыль с белого фона = Remover poeira sobre fundo branco
@@ -1595,4 +1596,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privado
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes
-Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: tamanho a partir de 0,1 px

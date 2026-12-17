@@ -540,6 +540,7 @@ S-кривая = S-Kurve
 Утолщить = Verdicken
 На сколько: = Um:
 Размер пыли: = Staubgröße:
+Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: Pinselgröße ab 0,1 px
 Режим: = Modus:
 Убрать пыль с прозрачного = Staub auf Transparenz entfernen
 Убрать пыль с белого фона = Staub auf weißem Hintergrund entfernen
@@ -1595,4 +1596,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Privater Cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Farbwahl — Farbkreis und letzte Farben
-Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: Pinselgröße ab 0,1 px

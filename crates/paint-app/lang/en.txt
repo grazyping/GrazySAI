@@ -540,6 +540,7 @@ S-кривая = S-Curve Gradation
 Сузить = Narrow
 Утолщить = Thicken
 На сколько: = By:
+Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: brush size from 0.1 px
 Размер пыли: = Dust size:
 Режим: = Mode:
 Убрать пыль с прозрачного = Remove dust from transparency
@@ -1596,4 +1597,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Private cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Color picker — wheel and recent colors
-Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt: brush size from 0.1 px
