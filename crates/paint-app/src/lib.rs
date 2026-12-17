@@ -7544,6 +7544,8 @@ app.open_canvas_dialog(d == "resolution")
         let j = if up { i.checked_sub(1) } else { (i + 1 < flat.len()).then_some(i + 1) };
         if let Some(j) = j {
             self.selected = flat[j].clone();
+            self.picked_layers.clear();
+            self.mask_edit = false;
         }
     }
 
@@ -16790,6 +16792,22 @@ mod input_tests {
         assert!(!app.queued.contains(&(4, 0)));
         assert!(!app.display.contains_key(&(1, 0)));
         assert!(app.disp_evicted.contains(&(1, 0)));
+    }
+
+    #[test]
+    fn neighbor_delete_targets_only_the_new_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.doc.add_layer("C");
+        app.selected = vec![1];
+        app.picked_layers = app.doc.layers[..2].iter().map(|l| l.uid).collect();
+        let keep = app.picked_layers.clone();
+        app.select_neighbor_layer(true);
+        assert_eq!(app.selected, vec![2]);
+        app.layer_action(LayerAction::Delete);
+        assert_eq!(app.doc.layers.len(), 2);
+        assert!(app.doc.layers.iter().all(|l| keep.contains(&l.uid)));
     }
 
     #[test]
