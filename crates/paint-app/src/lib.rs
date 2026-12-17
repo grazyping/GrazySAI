@@ -12842,7 +12842,17 @@ app.open_canvas_dialog(d == "resolution")
         {
             if let Some(pos) = response.interact_pointer_pos() {
                 let c = to_canvas(pos, self.zoom, self.offset);
-                self.pick_color(c.x, c.y);
+                if let Some(f) = self.filter.as_mut().filter(|f| f.kind == FilterKind::HueSaturation) {
+                    let pixel = f.original.get(c.x.floor() as i32, c.y.floor() as i32);
+                    let [r, g, b, a] = paint_core::pixel::to_rgba8(pixel);
+                    if a != 0 && (r != g || g != b) {
+                        let target = Some(Color32::from_rgb(r, g, b));
+                        f.dirty |= f.hue_target != target;
+                        f.hue_target = target;
+                    }
+                } else {
+                    self.pick_color(c.x, c.y);
+                }
             }
         } else if !panning {
             let (pressure, eraser_end) = self.pressure();
@@ -13704,7 +13714,7 @@ impl PaintApp {
                 egui::Grid::new("filter").num_columns(2).show(ui, |ui| {
                     match f.kind {
                         FilterKind::HueSaturation => {
-                            ui.label(tr("Диапазон оттенков"));
+                            ui.label(tr("Диапазон оттенков")).on_hover_text(tr("Пипетка (Alt)"));
                             ui.horizontal(|ui| {
                                 ch |= ui.selectable_value(&mut f.hue_target, None, tr("Всё")).changed();
                                 for i in 0..6 {
