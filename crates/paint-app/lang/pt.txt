@@ -298,6 +298,7 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Сдвиг: {0}, {1} = Deslocamento: {0}, {1}
 Трансформировать можно видимый обычный слой без запрета перемещения = É possível transformar uma camada normal visível sem proteção contra movimento
 На слое нечего трансформировать = Não há nada para transformar na camada
+Диапазон оттенков = Intervalo de matiz
 Трансформация: углы и стороны — размер, Ctrl + угол — свободная деформация, внутри — сдвиг, снаружи — поворот; Enter — применить, Esc — отмена = Transformar: cantos e lados — tamanho, Ctrl + canto — deformação livre, dentro — mover, fora — girar; Enter — aplicar, Esc — cancelar
 Трансформация применена = Transformação aplicada
 Трансформация отменена = Transformação cancelada
@@ -1595,4 +1596,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privado
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes
-Диапазон оттенков = Intervalo de matiz

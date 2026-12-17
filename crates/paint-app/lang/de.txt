@@ -298,6 +298,7 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Сдвиг: {0}, {1} = Versatz: {0}, {1}
 Трансформировать можно видимый обычный слой без запрета перемещения = Transformieren lässt sich eine sichtbare normale Ebene ohne Verschiebeschutz
 На слое нечего трансформировать = Auf der Ebene gibt es nichts zu transformieren
+Диапазон оттенков = Farbtonbereich
 Трансформация: углы и стороны — размер, Ctrl + угол — свободная деформация, внутри — сдвиг, снаружи — поворот; Enter — применить, Esc — отмена = Transformieren: Ecken und Seiten — Größe, Ctrl + Ecke — frei verzerren, innen — verschieben, außen — drehen; Enter — anwenden, Esc — abbrechen
 Трансформация применена = Transformation angewendet
 Трансформация отменена = Transformation abgebrochen
@@ -1595,4 +1596,3 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Privater Cache
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Farbwahl — Farbkreis und letzte Farben
-Диапазон оттенков = Farbtonbereich
