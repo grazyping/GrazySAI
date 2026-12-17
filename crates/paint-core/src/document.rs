@@ -1758,6 +1758,9 @@ impl Document {
         below.push(last - 1);
         let upper = self.layer(path)?;
         let lower = self.layer(&below)?;
+        if [upper, lower].iter().any(|layer| layer.lock_all || layer.lock_paint) {
+            return None;
+        }
         // слой 3D рисует сам себя: в него не сливают, и «перенести» его нельзя (сцена осталась бы)
         if upper.children.is_some() || lower.children.is_some() || lower.scene3d.is_some() || lower.adjust.is_some() || (keep_upper && (upper.scene3d.is_some() || upper.adjust.is_some())) {
             return None;
@@ -2513,4 +2516,20 @@ fn picked_rows_keep_order_and_skip_descendants() {
     assert_eq!(doc.layers.len(), 4);
     doc.redo().unwrap();
     assert_eq!(doc.layers.len(), 2);
+}
+
+#[test]
+fn combine_down_respects_paint_and_full_locks_on_both_layers() {
+    for index in 0..2 {
+        for all in [true, false] {
+            let mut doc = Document::new(32, 32);
+            doc.add_layer("Upper");
+            doc.layers[index].lock_all = all;
+            doc.layers[index].lock_paint = !all;
+            assert!(doc.transfer_down(&[1]).is_none());
+            assert!(doc.merge_down(&[1]).is_none());
+            assert_eq!(doc.layers.len(), 2);
+            assert!(!doc.can_undo());
+        }
+    }
 }
