@@ -789,6 +789,7 @@ struct Options {
     pressure_curve: paint_core::curve::PressureCurve,
     /// Правый щелчок по холсту — палитра у курсора (недавние цвета, образцы, кисти).
     popup_palette: bool,
+    palette_gesture: bool,
     /// PSD и PSB — 16 бит на канал (с профилем sRGB) вместо 8.
     psd16: bool,
     /// PSD и PSB: слои с режимами SAI (их нет в PSD) — обычными слоями с готовым видом.
@@ -814,7 +815,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, palette_gesture: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -2597,7 +2598,7 @@ app.open_canvas_dialog(d == "resolution")
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
         let o = &mut self.opts;
-        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.palette_gesture", &mut o.palette_gesture), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
         }
         for (k, v) in [("opt.spring_ms", &mut o.spring_ms), ("opt.move_guard_ms", &mut o.move_guard_ms), ("opt.history_mb", &mut o.history_mb), ("opt.recovery_min", &mut o.recovery_min)] {
@@ -2949,7 +2950,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         s.set("viewer.view", ((self.viewer_view.0 as u16) << 8) | self.viewer_view.1 as u16);
         let o = self.opts;
-        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.scrubby_zoom", o.scrubby_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.scrubby_zoom", o.scrubby_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.palette_gesture", o.palette_gesture), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
             s.set(k, v as u8);
         }
         for (k, v) in [("opt.spring_ms", o.spring_ms), ("opt.move_guard_ms", o.move_guard_ms), ("opt.history_mb", o.history_mb), ("opt.recovery_min", o.recovery_min)] {
@@ -12723,6 +12724,11 @@ app.open_canvas_dialog(d == "resolution")
             if tapped {
                 match self.gesture_fingers {
                     2 => self.undo(),
+                    3 if self.opts.palette_gesture => {
+                        self.popup_at = Some(pointer.unwrap_or(rect.center()));
+                        self.popup_frame = ui.ctx().cumulative_pass_nr();
+                        ui.ctx().request_repaint();
+                    }
                     3 => self.redo(),
                     _ => {}
                 }
@@ -14886,6 +14892,9 @@ impl PaintApp {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(16.0 * 12.0);
                 let cell = 16.0;
+                if sai_ui::color_wheel(ui, &mut self.hsv, 168.0) {
+                    self.transparent = false;
+                }
                 for row in [self.recent_colors.clone(), swatches] {
                     if row.is_empty() {
                         continue;
@@ -15032,6 +15041,7 @@ impl PaintApp {
                     ui.label(tr("Удержание считается с, мс:"));
                     ui.add(egui::DragValue::new(&mut o.spring_ms).range(50..=2000));
                 });
+                ui.checkbox(&mut o.palette_gesture, tr("Три пальца открывают палитру вместо повтора"));
                 ui.checkbox(&mut o.popup_palette, tr("Правый щелчок по холсту открывает палитру: цвета и кисти"));
                 // кнопки пера — у планшетов это средняя и правая кнопки мыши
                 let names = [tr("ничего"), tr("рука"), tr("пипетка"), tr("палитра у курсора"), tr("отменить")];
@@ -15848,6 +15858,11 @@ impl eframe::App for PaintApp {
         if !typing && self.live.is_none() {
             if hit(A::Commands) {
                 self.custom.palette = Some((String::new(), 0, false));
+            }
+            if hit(A::QuickPalette) {
+                self.popup_at = Some(ctx.input(|i| i.pointer.hover_pos().unwrap_or(self.view.center())));
+                self.popup_frame = ctx.cumulative_pass_nr();
+                ctx.request_repaint();
             }
             if hit(A::QuickAccess) {
                 self.custom.show_quick = !self.custom.show_quick;
