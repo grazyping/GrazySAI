@@ -12717,12 +12717,12 @@ app.open_canvas_dialog(d == "resolution")
                             let (canvas_anchor, fixed) = old.zoom_target(anchor, Vec2::new(w, h), self.wrap_around);
                             self.zoom = zoom;
                             self.offset += canvas_anchor - to_canvas(fixed, self.zoom, self.offset);
-                    if self.frame_stats.is_some() {
-                        let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
-                        let error = xf.to_screen(canvas_anchor).distance(fixed);
-                        eprintln!("zoom scrub frame={} rect={rect:?} dpi={} raw={} smooth={scroll} zoom={} offset={:?} error_pt={error} queued={}",
-                            ui.ctx().cumulative_pass_nr(), ui.ctx().pixels_per_point(), ui.input(|i| i.raw_scroll_delta.y), self.zoom, self.offset, self.queue.len());
-                    }
+                            if self.frame_stats.is_some() {
+                                let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                                let error = xf.to_screen(canvas_anchor).distance(fixed);
+                                eprintln!("zoom scrub frame={} rect={rect:?} dpi={} raw={} smooth={scroll} zoom={} offset={:?} error_pt={error} queued={}",
+                                    ui.ctx().cumulative_pass_nr(), ui.ctx().pixels_per_point(), ui.input(|i| i.raw_scroll_delta.y), self.zoom, self.offset, self.queue.len());
+                            }
                         }
                     }
                 }
@@ -17558,6 +17558,24 @@ fn outside_zoom_keeps_the_projected_edge_in_place() {
             let shifted = offset + (point - next.to_canvas(fixed));
             assert!(ViewXf::new(rect, 1.5, shifted, angle, flip).to_screen(point).distance(fixed) < 0.001);
             assert!(old.zoom_target(cursor, Vec2::splat(100.0), true).1.distance(cursor) < 0.001);
+        }
+    }
+}
+
+#[test]
+fn wheel_round_trip_preserves_anchor() {
+    let rect = Rect::from_min_size(Pos2::new(24.0, 64.0), Vec2::splat(900.0));
+    for flip in [false, true] {
+        let mut offset = Vec2::new(100.0, 55.0);
+        let mut zoom = 0.75;
+        let fixed = rect.center() + Vec2::new(135.0, -65.0);
+        let initial = ViewXf::new(rect, zoom, offset, 0.61, flip).to_canvas(fixed);
+        for factor in [1.2, 1.0 / 1.2].into_iter().cycle().take(40) {
+            let xf = ViewXf::new(rect, zoom, offset, 0.61, flip);
+            let (anchor, screen) = xf.zoom_target(fixed, Vec2::splat(4096.0), false);
+            zoom *= factor;
+            offset += anchor - ViewXf::new(rect, zoom, offset, 0.61, flip).to_canvas(screen);
+            assert!(ViewXf::new(rect, zoom, offset, 0.61, flip).to_screen(initial).distance(fixed) < 0.1);
         }
     }
 }
