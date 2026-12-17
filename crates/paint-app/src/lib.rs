@@ -7746,7 +7746,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn prepare_move(&mut self, path: &[usize], at: Vec2) -> Option<MoveDrag> {
-        let Some(layer) = self.doc.layer(path) else { return None };
+        let layer = self.doc.layer(path)?;
         let text = layer.vector.as_ref().filter(|v| &v.kind == b"text" && paint_formats::sai2_text::parse(&v.raw).is_some());
         let text_movable = text.is_some() && !layer.lock_move && !layer.lock_all && layer.scene3d.is_none();
         if layer.children.is_some() || !layer.visible || !(layer.movable() || text_movable) {
