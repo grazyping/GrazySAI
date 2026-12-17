@@ -139,12 +139,31 @@ pub fn tr(key: &'static str) -> &'static str {
 }
 
 /// Подпись с подстановкой `{0}`, `{1}`… (порядок в переводе может быть другим).
+/// Проход единственный: результат подстановки не пересканируется — имя слоя или вида,
+/// содержащее «{1}», не будет заменено значением другого аргумента.
 pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
-    let mut s = tr(key).to_string();
-    for (i, a) in args.iter().enumerate() {
-        s = s.replace(&format!("{{{i}}}"), &a.to_string());
+    let s = tr(key);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after.find('}');
+        let idx = close.and_then(|c| after[..c].parse::<usize>().ok());
+        match (idx, close) {
+            (Some(i), Some(c)) if i < args.len() => {
+                out.push_str(&args[i].to_string());
+                rest = &after[c + 1..];
+            }
+            // не подстановка (нет аргумента, не число, нет закрывающей скобки) — литерал «{»
+            _ => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
-    s
+    out.push_str(rest);
+    out
 }
 
 /// Подгрузить системный шрифт с иероглифами для выбранного языка (или для любого, если
@@ -339,5 +358,19 @@ mod tests {
         set("ru");
         assert_eq!(trf("Холст {0}×{1}", &[&10, &20]), "Холст 10×20");
         set("en");
+    }
+
+    /// Подстановка однопроходная: плейсхолдеры внутри значений аргументов не заменяются
+    /// (имя слоя «{1}» не должно превращаться в значение другого аргумента).
+    #[test]
+    fn substitution_does_not_rescan_arguments() {
+        let _lang = TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
+        set("en");
+        assert_eq!(trf("{0} {1}", &[&"{1}", &"B"]), "{1} B");
+        assert_eq!(trf("{0}", &[&"{0}"]), "{0}");
+        // плейсхолдер без аргумента и нечисловой остаются литералами
+        assert_eq!(trf("a {1} b", &[&"X"]), "a {1} b");
+        assert_eq!(trf("a {x} b", &[&"X"]), "a {x} b");
+        set("ru");
     }
 }
