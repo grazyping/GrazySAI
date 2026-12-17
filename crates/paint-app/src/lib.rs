@@ -1695,8 +1695,8 @@ struct PaintApp {
     tile_pixels: Vec<Color32>,
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
-    /// Допуск клика egui расширен для пера — один раз на первый кадр.
-    input_opts_tuned: bool,
+    /// Сохранять допуск пера до отпускания кнопки.
+    pen_click_active: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
@@ -2106,7 +2106,7 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
-            input_opts_tuned: false,
+            pen_click_active: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
@@ -15016,6 +15016,21 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Pick the tolerance before egui processes the press. Keep it through Up.
+        let ink = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. }));
+        let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| t.elapsed() < Duration::from_millis(250)));
+        let mut tolerant = self.pen_click_active;
+        for event in &raw.events {
+            if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
+                self.pen_click_active = *pressed && (ink || tablet);
+                tolerant |= self.pen_click_active;
+            }
+        }
+        if !raw.focused { self.pen_click_active = false; }
+        ctx.options_mut(|o| {
+            o.input_options.max_click_dist = if tolerant { 16.0 } else { 6.0 };
+            o.input_options.max_click_duration = if tolerant { 1.2 } else { 0.8 };
+        });
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
         if !ctx.wants_keyboard_input() {
@@ -15076,15 +15091,6 @@ impl eframe::App for PaintApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_safe_corners(ctx);
-        // Перо (issue #126, пункт 3): допуск клика egui по умолчанию 6 точек —
-        // дрожание руки и параллакс при касании пера часто превышают его, и
-        // нажатие кнопки не засчитывается («выбор не срабатывает, нужно кликнуть
-        // ещё раз»). Расширен до 16 точек; намеренные перетаскивания заметно
-        // крупнее, поведение мыши почти не меняется.
-        if !self.input_opts_tuned {
-            self.input_opts_tuned = true;
-            ctx.options_mut(|opts| opts.input_options.max_click_dist = 16.0);
-        }
         // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
         // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
         // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
