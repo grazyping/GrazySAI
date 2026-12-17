@@ -12533,9 +12533,16 @@ app.open_canvas_dialog(d == "resolution")
                 ui.data_mut(|d| d.insert_temp(key, fixed));
                 let next = (self.zoom * factor).clamp(0.02, 32.0);
                 if next != self.zoom {
-                    let anchor = to_canvas(fixed, self.zoom, self.offset);
+                    let old = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                    let (anchor, fixed) = old.zoom_target(fixed, Vec2::new(w, h), self.wrap_around);
                     self.zoom = next;
                     self.offset += anchor - to_canvas(fixed, self.zoom, self.offset);
+                    if self.frame_stats.is_some() {
+                        let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                        let error = xf.to_screen(anchor).distance(fixed);
+                        eprintln!("zoom wheel frame={} rect={rect:?} dpi={} raw={} smooth={scroll} zoom={} offset={:?} error_pt={error} queued={}",
+                            ui.ctx().cumulative_pass_nr(), ui.ctx().pixels_per_point(), ui.input(|i| i.raw_scroll_delta.y), self.zoom, self.offset, self.queue.len());
+                    }
                 }
             } else {
                 ui.data_mut(|d| d.remove::<Pos2>(response.id.with("wheel_anchor")));
@@ -12696,7 +12703,9 @@ app.open_canvas_dialog(d == "resolution")
         } else if self.tool == Tool::Zoom {
             if self.opts.scrubby_zoom && self.input_view == self.drawing_view {
                 if response.drag_started() {
-                    self.zoom_drag_anchor = response.interact_pointer_pos().map(|pos| (pos, self.zoom));
+                    // Include movement before the drag threshold is reached.
+                    let origin = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+                    self.zoom_drag_anchor = origin.map(|pos| (pos, self.zoom));
                 }
                 if response.dragged() || released {
                     if let (Some((anchor, start_zoom)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
@@ -12708,6 +12717,12 @@ app.open_canvas_dialog(d == "resolution")
                             let (canvas_anchor, fixed) = old.zoom_target(anchor, Vec2::new(w, h), self.wrap_around);
                             self.zoom = zoom;
                             self.offset += canvas_anchor - to_canvas(fixed, self.zoom, self.offset);
+                    if self.frame_stats.is_some() {
+                        let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                        let error = xf.to_screen(canvas_anchor).distance(fixed);
+                        eprintln!("zoom scrub frame={} rect={rect:?} dpi={} raw={} smooth={scroll} zoom={} offset={:?} error_pt={error} queued={}",
+                            ui.ctx().cumulative_pass_nr(), ui.ctx().pixels_per_point(), ui.input(|i| i.raw_scroll_delta.y), self.zoom, self.offset, self.queue.len());
+                    }
                         }
                     }
                 }
