@@ -1595,3 +1595,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Caché privado
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Selector de color — rueda y colores recientes
+Быстрая палитра = Paleta rápida
+Три пальца открывают палитру вместо повтора = Tres dedos abren la paleta en vez de rehacer
