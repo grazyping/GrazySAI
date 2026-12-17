@@ -10050,6 +10050,15 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Колонка цвета и инструментов: `color` и `tools` — какие её части рисовать (в отделённом
     /// окне и во вкладке — одна).
+    fn binding_menu(&mut self, button: &egui::Response, action: keys::Action) {
+        button.context_menu(|ui| {
+            if ui.button(tr("Клавиши")).clicked() {
+                self.edit_tool_binding(action);
+                ui.close_menu();
+            }
+        });
+    }
+
     fn edit_tool_binding(&mut self, action: keys::Action) {
         self.show_keys = true;
         self.key_capture = Some(action);
@@ -10299,39 +10308,29 @@ app.open_canvas_dialog(d == "resolution")
                         ("wand", tr("Волшебная палочка (W): Shift — добавить, Alt — вычесть"), Tool::Wand),
                     ] {
                         let button = sai_ui::icon_button(ui, b, self.tool == tool, true, tip, |p, r, c| sai_ui::glyph(p, r, c, g));
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            let action = match tool {
-                                Tool::Marquee => keys::Action::Marquee,
-                                Tool::Lasso => keys::Action::Lasso,
-                                Tool::Wand => keys::Action::Wand,
-                                _ => return,
-                            };
-                            self.edit_tool_binding(action);
-                            ui.close_menu();
-                        }
-                    });
-                    if button.clicked() {
-                        self.tool = tool;
+                        button.context_menu(|ui| {
+                            if ui.button(tr("Клавиши")).clicked() {
+                                let action = match tool {
+                                    Tool::Marquee => keys::Action::Marquee,
+                                    Tool::Lasso => keys::Action::Lasso,
+                                    Tool::Wand => keys::Action::Wand,
+                                    _ => return,
+                                };
+                                self.edit_tool_binding(action);
+                                ui.close_menu();
+                            }
+                        });
+                        if button.clicked() {
+                            self.tool = tool;
                         }
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::Fill, true, &keys::hint(tr("Заливка (Alt+Delete — залить выделенное)")), |p, r, c| sai_ui::glyph(p, r, c, "bucket"));
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::Bucket);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::Bucket);
                     if button.clicked() {
                         self.tool = Tool::Fill;
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::Text, true, tr("Текст: щелчок — новая надпись, по текстовому слою — правка"), |p, r, c| sai_ui::glyph(p, r, c, "text"));
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::TextTool);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::TextTool);
                     if button.clicked() {
                         self.tool = Tool::Text;
                     }
@@ -10345,12 +10344,7 @@ app.open_canvas_dialog(d == "resolution")
                         &keys::hint(tr("Перемещение слоя или выделенного (Ctrl + перетаскивание, Alt+стрелки)")),
                         |p, r, c| sai_ui::glyph(p, r, c, "move"),
                     );
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::MoveTool);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::MoveTool);
                     if button.clicked() {
                         self.tool = Tool::Move;
                     }
@@ -10362,22 +10356,12 @@ app.open_canvas_dialog(d == "resolution")
                         tr("Масштаб: щелчок — крупнее, Alt+щелчок — мельче"),
                         |p, r, c| sai_ui::glyph(p, r, c, "zoom"),
                     );
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::ZoomTool);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::ZoomTool);
                     if button.clicked() {
                         self.tool = Tool::Zoom;
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::RotateView, true, tr("Поворот вида: тянуть по холсту, двойной щелчок — сброс"), |p, r, c| sai_ui::glyph(p, r, c, "rotate"));
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::RotateTool);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::RotateTool);
                     if button.clicked() {
                         self.tool = Tool::RotateView;
                     }
@@ -10389,12 +10373,7 @@ app.open_canvas_dialog(d == "resolution")
                         tr("Рука (пробел)"),
                         |p, r, c| sai_ui::glyph(p, r, c, "hand"),
                     );
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::HandTool);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::HandTool);
                     if button.clicked() {
                         self.tool = Tool::Hand;
                     }
@@ -10406,12 +10385,7 @@ app.open_canvas_dialog(d == "resolution")
                         &keys::hint(tr("Пипетка (Alt)")),
                         |p, r, c| sai_ui::glyph(p, r, c, "picker"),
                     );
-                    button.context_menu(|ui| {
-                        if ui.button(tr("Клавиши")).clicked() {
-                            self.edit_tool_binding(keys::Action::Picker);
-                            ui.close_menu();
-                        }
-                    });
+                    self.binding_menu(&button, keys::Action::Picker);
                     if button.clicked() {
                         self.tool = Tool::Picker;
                     }
