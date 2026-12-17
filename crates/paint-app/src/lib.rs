@@ -334,6 +334,12 @@ struct ViewXf {
 }
 
 impl ViewXf {
+    fn zoom_target(self, pointer: Pos2, size: Vec2, wrap: bool) -> (Vec2, Pos2) {
+        let raw = self.to_canvas(pointer);
+        let point = if wrap { raw } else { raw.clamp(Vec2::ZERO, size) };
+        (point, self.to_screen(point))
+    }
+
     fn new(rect: Rect, zoom: f32, offset: Vec2, angle: f32, flip: bool) -> Self {
         let half = rect.size() / 2.0;
         let (sin, cos) = angle.sin_cos();
@@ -12508,9 +12514,10 @@ app.open_canvas_dialog(d == "resolution")
                         if zoom != self.zoom {
                             // Якорь притянут к документу: зум мимо холста не уводит его
                             // за пределы интерфейса (проблема #126).
-                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
+                            let old = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                            let (canvas_anchor, fixed) = old.zoom_target(anchor, Vec2::new(w, h), self.wrap_around);
                             self.zoom = zoom;
-                            self.offset += canvas_anchor - to_canvas(anchor, self.zoom, self.offset);
+                            self.offset += canvas_anchor - to_canvas(fixed, self.zoom, self.offset);
                         }
                     }
                 }
@@ -12522,7 +12529,8 @@ app.open_canvas_dialog(d == "resolution")
                 if let Some(pos) = response.interact_pointer_pos() {
                     // Якорь притянут к документу: зум мимо холста не уводит его
                     // за пределы интерфейса (проблема #126).
-                    let anchor = to_canvas(pos, self.zoom, self.offset).clamp(egui::Vec2::ZERO, egui::Vec2::new(w, h));
+                    let old = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                    let (anchor, fixed) = old.zoom_target(pos, Vec2::new(w, h), self.wrap_around);
                     let out = ui.input(|i| i.modifiers.alt);
                     self.zoom = (if out {
                         self.zoom / 1.5
@@ -12530,7 +12538,7 @@ app.open_canvas_dialog(d == "resolution")
                         self.zoom * 1.5
                     })
                     .clamp(0.02, 32.0);
-                    self.offset += anchor - to_canvas(pos, self.zoom, self.offset);
+                    self.offset += anchor - to_canvas(fixed, self.zoom, self.offset);
                 }
             }
         } else if self.tool == Tool::Fill {
@@ -17210,6 +17218,24 @@ mod memory_tests {
             let (used, total) = memory_use();
             assert!(used > 0, "process RSS must be positive");
             assert!(total >= used, "physical memory must be at least process RSS");
+        }
+    }
+}
+
+#[test]
+fn outside_zoom_keeps_the_projected_edge_in_place() {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(500.0));
+    for angle in [0.0, 0.65, 1.57] {
+        for flip in [true, false] {
+            let offset = Vec2::splat(-100.0);
+            let old = ViewXf::new(rect, 1.0, offset, angle, flip);
+            let cursor = old.to_screen(Vec2::new(300.0, 50.0));
+            let (point, fixed) = old.zoom_target(cursor, Vec2::splat(100.0), false);
+            assert!(fixed.distance(old.to_screen(Vec2::new(100.0, 50.0))) < 0.001);
+            let next = ViewXf::new(rect, 1.5, offset, angle, flip);
+            let shifted = offset + (point - next.to_canvas(fixed));
+            assert!(ViewXf::new(rect, 1.5, shifted, angle, flip).to_screen(point).distance(fixed) < 0.001);
+            assert!(old.zoom_target(cursor, Vec2::splat(100.0), true).1.distance(cursor) < 0.001);
         }
     }
 }
