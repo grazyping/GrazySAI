@@ -8635,6 +8635,7 @@ app.open_canvas_dialog(d == "resolution")
                 Some((p, keys))
             }
             LayerAction::Delete if self.picked_layers.len() > 1 => self.doc.delete_picked(&self.picked_layers),
+            LayerAction::Delete if self.doc.layer(&path).is_none_or(|l| l.lock_all) => return,
             LayerAction::Up | LayerAction::Down if self.picked_layers.len() > 1 => {
                 let roots = self.doc.picked_roots(&self.picked_layers);
                 roots.first().and_then(|first| {
@@ -17173,6 +17174,33 @@ mod input_tests {
         assert!(app.doc.layers.is_empty());
         app.doc.undo().unwrap();
         assert_eq!(app.doc.layers.len(), 2);
+    }
+
+    #[test]
+    fn single_locked_layer_rejects_stack_changes_without_history() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.selected = vec![0];
+        let steps = app.doc.undo_steps();
+        let uid = app.doc.layers[0].uid;
+        app.doc.layers[0].lock_all = true;
+        app.layer_action(LayerAction::Delete);
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!(app.doc.layers[0].uid, uid);
+        assert!(!app.dirty);
+        for all in [true, false] {
+            app.doc.layers[0].lock_all = all;
+            app.doc.layers[0].lock_move = !all;
+            assert!(app.doc.move_layer_to(&[0], &[], 2).is_none());
+            app.layer_action(LayerAction::Up);
+            app.layer_to_end(true);
+            assert_eq!(app.doc.layers[0].uid, uid);
+            assert_eq!(app.doc.undo_steps(), steps);
+        }
+        app.doc.layers[0].lock_move = false;
+        app.layer_action(LayerAction::Up);
+        assert_eq!(app.doc.layers[1].uid, uid);
     }
 
     #[test]
