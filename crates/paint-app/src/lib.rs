@@ -769,6 +769,7 @@ struct FilterJob {
 
 /// Последний запрошенный предпросмотр градиента считается вне потока интерфейса.
 struct GradientJob {
+    gesture: Option<Instant>,
     g: paint_core::filters::Gradient,
     rx: std::sync::mpsc::Receiver<paint_core::tile::ColorMap>,
 }
@@ -1027,7 +1028,22 @@ struct GradientEdit {
     shown: Option<paint_core::filters::Gradient>,
     /// Какой конец тянут: 0 — начало, 1 — конец.
     drag: Option<u8>,
+    grab: [f64; 2],
+    gesture: Instant,
     dirty: bool,
+}
+
+impl GradientEdit {
+    fn drag_to(&mut self, handle: u8, pos: [f64; 2]) {
+        if pos == self.grab { return; }
+        for (i, value) in pos.iter().enumerate() {
+            let delta = value - self.grab[i];
+            if handle != 1 { self.g.from[i] += delta; }
+            if handle != 0 { self.g.to[i] += delta; }
+        }
+        self.grab = pos;
+        self.dirty = true;
+    }
 }
 
 /// Диалог изменения холста.
@@ -8551,13 +8567,18 @@ app.open_canvas_dialog(d == "resolution")
     /// Нажатие инструментом «Градиент»: у конца — тянуть его, иначе — новый градиент.
     fn gradient_press(&mut self, c: Vec2) {
         let p = [c.x as f64, c.y as f64];
-        let tol = 8.0 / self.zoom as f64;
+        let tol = 16.0 / self.zoom as f64;
         if let Some(e) = self.gradient.as_mut() {
-            let near = |q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]) < tol;
-            e.drag = Some(if near(e.g.to) {
-                1
-            } else if near(e.g.from) {
-                0
+            let distance = |q: [f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+            let (a, b) = (e.g.from, e.g.to);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy).max(f64::EPSILON)).clamp(0.0, 1.0);
+            e.grab = p;
+            e.gesture = Instant::now();
+            e.drag = Some(if distance(a).min(distance(b)) <= tol {
+                u8::from(distance(b) <= distance(a))
+            } else if distance([a[0] + t * dx, a[1] + t * dy]) <= tol {
+                2
             } else {
                 e.g.from = p;
                 e.g.to = p;
@@ -8577,6 +8598,8 @@ app.open_canvas_dialog(d == "resolution")
             g: self.make_gradient(p, p),
             shown: None,
             drag: Some(1),
+            grab: p,
+            gesture: Instant::now(),
             dirty: true,
         });
     }
@@ -8603,11 +8626,19 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(job) = &self.gradient_job {
             match job.rx.try_recv() {
                 Ok(pixels) => {
-                    let current = self.gradient.as_ref().is_some_and(|e| job.g == e.g && !e.dirty);
+                    // While input outruns rendering, display completed geometry from this
+                    // drag only. Keep the newest geometry dirty and render it next.
+                    let finished = job.g;
+                    let usable = self.gradient.as_ref().is_some_and(|e| {
+                        (finished == e.g && !e.dirty) || (e.drag.is_some() && job.gesture == Some(e.gesture)
+                            && e.g.from != e.g.to && paint_core::filters::Gradient {
+                                from: e.g.from, to: e.g.to, ..finished
+                            } == e.g)
+                    });
                     self.gradient_job = None;
-                    if current {
+                    if usable {
                         let e = self.gradient.as_mut().unwrap();
-                        e.shown = Some(e.g);
+                        e.shown = Some(finished);
                         let path = e.path.clone();
                         let keys = self.doc.set_layer_pixels(&path, pixels);
                         self.invalidate(keys);
@@ -8642,7 +8673,7 @@ app.open_canvas_dialog(d == "resolution")
             let _ = tx.send(pixels);
             ctx.request_repaint();
         });
-        self.gradient_job = Some(GradientJob { g: e.g, rx });
+        self.gradient_job = Some(GradientJob { gesture: e.drag.map(|_| e.gesture), g: e.g, rx });
     }
 
     fn finish_gradient(&mut self, apply: bool) {
@@ -13146,12 +13177,8 @@ app.open_canvas_dialog(d == "resolution")
                 if let Some(h) = e.drag {
                     let c = to_canvas(*pos, self.zoom, self.offset);
                     let p = [c.x as f64, c.y as f64];
-                    if h == 0 {
-                        e.g.from = p;
-                    } else {
-                        e.g.to = p;
-                    }
-                    e.dirty = true;
+                    e.drag_to(h, p);
+                    ui.ctx().request_repaint();
                 }
             }
             if released {
@@ -13641,8 +13668,8 @@ app.open_canvas_dialog(d == "resolution")
             let b = to_screen(e.g.to[0] as f32, e.g.to[1] as f32);
             for (w, c) in [(3.0_f32, Color32::WHITE), (1.0, Color32::from_gray(90))] {
                 painter.line_segment([a, b], egui::Stroke::new(w, c));
-                painter.circle_stroke(b, 5.0, egui::Stroke::new(w, c));
-                painter.circle_stroke(a, 2.5, egui::Stroke::new(w, c));
+                painter.circle_stroke(b, 7.0, egui::Stroke::new(w, c));
+                painter.circle_stroke(a, 5.0, egui::Stroke::new(w, c));
             }
         }
         if self.line_from.is_some() {
@@ -17270,7 +17297,7 @@ mod input_tests {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(original.clone()).unwrap();
-        app.gradient_job = Some(GradientJob { g: old, rx });
+        app.gradient_job = Some(GradientJob { gesture: None, g: old, rx });
         {
             let e = app.gradient.as_mut().unwrap();
             e.g.to = [64.0, 0.0];
@@ -17292,6 +17319,44 @@ mod input_tests {
         assert_eq!(app.doc.undo_steps(), 1);
         app.doc.undo().unwrap();
         assert_eq!(app.doc.layer(&[0]).unwrap().pixels, original);
+    }
+
+    #[test]
+    fn gradient_continuous_drag_shows_completed_frame_and_queues_latest() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = new_document(64, 64);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        let e = app.gradient.as_mut().unwrap();
+        e.drag_to(1, [16.0, 16.0]);
+        let first = e.g;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(paint_core::tile::ColorMap::new()).unwrap();
+        app.gradient_job = Some(GradientJob { gesture: Some(e.gesture), g: first, rx });
+        e.drag_to(1, [32.0, 32.0]);
+        app.update_gradient(&egui::Context::default());
+        let e = app.gradient.as_ref().unwrap();
+        assert!(e.shown == Some(first));
+        assert!(app.gradient_job.as_ref().unwrap().g == e.g);
+        app.finish_gradient(false);
+    }
+
+    #[test]
+    fn gradient_handles_keep_grab_offset_and_translate_segment() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = new_document(200, 100);
+        app.selected = vec![0];
+        app.zoom = 1.0;
+        app.gradient_press(Vec2::new(20.0, 20.0));
+        app.gradient.as_mut().unwrap().drag_to(1, [180.0, 20.0]);
+        app.gradient_press(Vec2::new(100.0, 32.0));
+        let edit = app.gradient.as_mut().unwrap();
+        assert_eq!(edit.drag, Some(2));
+        edit.drag_to(2, [105.0, 42.0]);
+        assert_eq!(edit.g.from, [25.0, 30.0]);
+        assert_eq!(edit.g.to, [185.0, 30.0]);
+        app.gradient_press(Vec2::new(25.0, 44.0));
+        assert_eq!(app.gradient.unwrap().drag, Some(0));
     }
 
     #[test]
