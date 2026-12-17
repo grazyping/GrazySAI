@@ -15,9 +15,18 @@ $code = 1
 Copy-Item -LiteralPath $manifest -Destination $manifestBackup -Force
 Copy-Item -LiteralPath $lock -Destination $lockBackup -Force
 $text = [System.IO.File]::ReadAllText($manifest)
-if ($text -notmatch 'android-activity\s*=\s*\{\s*path\s*=\s*"vendor/android-activity"') {
-    $text = $text -replace '(?m)^(\[patch\.crates-io\][ \t]*\r?\n)', "`$1winit = { path = `"vendor/winit`" }`r`nandroid-activity = { path = `"vendor/android-activity`" }`r`n"
-    [System.IO.File]::WriteAllText($manifest, $text, (New-Object System.Text.UTF8Encoding($false)))
+$versionMatch = [regex]::Match($text, '(?m)^version\s*=\s*"([^"]+)"')
+if (!$versionMatch.Success) { throw 'version not found in Cargo.toml' }
+$version = $versionMatch.Groups[1].Value
+foreach ($patch in @(
+    'winit = { path = "vendor/winit" }',
+    'android-activity = { path = "vendor/android-activity" }'
+)) {
+    $name = ($patch -split ' = ')[0]
+    if ($text -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\s*=")) {
+        $text = $text -replace '(?m)^(\[patch\.crates-io\][ \t]*\r?\n)', ("`$1" + $patch + "`r`n")
+        [System.IO.File]::WriteAllText($manifest, $text, (New-Object System.Text.UTF8Encoding($false)))
+    }
 }
 Push-Location $root
 try {
@@ -40,7 +49,7 @@ try {
     $env:ANDROID_SDK_ROOT = $sdk
     Push-Location (Join-Path $root 'android')
     try {
-        & .\gradlew.bat assembleDebug --no-daemon
+        & .\gradlew.bat clean assembleDebug --no-daemon
         if ($LASTEXITCODE -ne 0) { throw 'Gradle GameActivity build failed' }
     } finally {
         Pop-Location
@@ -48,7 +57,7 @@ try {
     $apk = Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk'
     if (!(Test-Path -LiteralPath $apk)) { throw 'GameActivity APK not found' }
     New-Item -ItemType Directory -Force (Join-Path $root 'dist/android') | Out-Null
-    Copy-Item -Force $apk (Join-Path $root 'dist/android/GrazySAI-1.4.11-android-arm64-debug.apk')
+    Copy-Item -Force $apk (Join-Path $root "dist/android/GrazySAI-$version-android-arm64-debug.apk")
     $code = 0
 } finally {
     Pop-Location
