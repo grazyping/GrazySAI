@@ -7456,8 +7456,22 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn can_undo_edit(&self) -> bool {
+        self.doc.can_undo() || self.line_plot.is_some() || self.gradient.is_some()
+            || self.filter.is_some() || self.transform.is_some()
+            || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
+    }
+
+    fn can_redo_edit(&self) -> bool {
+        self.doc.can_redo() && self.transform.is_none() && self.gradient.is_none()
+            && self.filter.is_none() && self.text_edit.is_none() && self.line_plot.is_none()
+    }
+
     fn undo(&mut self) {
         self.s3d_finish();
+        // A temporary text layer shifts the paths in existing undo entries.
+        // Commit it first so undo targets the text and redo can restore it.
+        self.finish_text(true);
         if let Some((_, pts)) = self.line_plot.as_mut() {
             pts.pop();
             if pts.is_empty() {
@@ -7491,7 +7505,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn redo(&mut self) {
         self.s3d_finish();
-        if self.transform.is_some() {
+        if !self.can_redo_edit() {
             return;
         }
         let size = (self.doc.width, self.doc.height);
@@ -8855,7 +8869,7 @@ app.open_canvas_dialog(d == "resolution")
             ui.menu_button_scrolled(keys::hint(tr("Правка(E)")), |ui| {
                 if ui
                     .add_enabled(
-                        self.doc.can_undo(),
+                        self.can_undo_edit(),
                         menu_item("Отменить", "Ctrl+Z"),
                     )
                     .clicked()
@@ -8865,7 +8879,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui
                     .add_enabled(
-                        self.doc.can_redo(),
+                        self.can_redo_edit(),
                         menu_item("Повторить", "Ctrl+Y"),
                     )
                     .clicked()
@@ -9651,7 +9665,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui,
                 b,
                 false,
-                self.doc.can_undo(),
+                self.can_undo_edit(),
                 &keys::hint(tr("Отменить (Ctrl+Z)")),
                 |p, r, c| sai_ui::glyph(p, r, c, "undo"),
             )
@@ -9663,7 +9677,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui,
                 b,
                 false,
-                self.doc.can_redo(),
+                self.can_redo_edit(),
                 &keys::hint(tr("Повторить (Ctrl+Y)")),
                 |p, r, c| sai_ui::glyph(p, r, c, "redo"),
             )
@@ -9800,7 +9814,7 @@ app.open_canvas_dialog(d == "resolution")
             ui,
             b,
             false,
-            self.doc.can_undo(),
+            self.can_undo_edit(),
             &keys::hint(tr("Отменить (Ctrl+Z)")),
             |p, r, c| sai_ui::glyph(p, r, c, "undo"),
         )
@@ -16768,6 +16782,42 @@ mod input_tests {
         assert_eq!(app.doc.layers[0].pixels.get(14, 10), red, "перетаскивание не сдвинуло слой");
         app.nudge(0, 2, false);
         assert_eq!(app.doc.layers[0].pixels.get(14, 12), red, "nudge не сдвинул слой");
+    }
+
+    #[test]
+    fn redo_does_not_replay_through_a_live_gradient() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        app.undo();
+        app.gradient_press(Vec2::ZERO);
+        app.gradient.as_mut().unwrap().g.to = [32.0, 0.0];
+        app.redo();
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(app.doc.can_redo());
+        app.undo();
+        app.redo();
+        assert_eq!(app.doc.layers.len(), 2);
+    }
+
+    #[test]
+    fn undo_during_typing_preserves_the_previous_history_entry() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        let b = app.doc.layers[1].uid;
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().text = "Hello".into();
+        app.text_changed();
+        app.undo();
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.layers[1].uid, b);
+        assert!(app.doc.can_undo());
+        app.redo();
+        assert_eq!(app.doc.layers[2].uid, b);
+        assert_eq!(app.doc.layers[1].vector.as_ref().unwrap().kind, *b"text");
     }
 
     #[test]
