@@ -852,6 +852,7 @@ impl ScratchPad {
 
 /// Холст во вкладке, пока он не активен (у активного эти поля — в `PaintApp`).
 struct Tab {
+    mask_edit: bool,
     canvas: recovery::Canvas,
     doc: Document,
     file: Option<PathBuf>,
@@ -5483,6 +5484,7 @@ app.open_canvas_dialog(d == "resolution")
             r.capture(&mut self.doc);
         }
         Tab {
+            mask_edit: std::mem::take(&mut self.mask_edit),
             canvas: std::mem::take(&mut self.canvas),
             doc: std::mem::replace(&mut self.doc, Document::new(1, 1)),
             file: self.file.take(),
@@ -5512,6 +5514,7 @@ app.open_canvas_dialog(d == "resolution")
         self.zoom = t.zoom;
         self.offset = t.offset;
         self.selected = t.selected;
+        self.mask_edit = t.mask_edit;
         self.dirty = t.dirty;
         self.had_vectors = t.had_vectors;
         self.view_angle = t.view_angle;
@@ -5633,7 +5636,9 @@ app.open_canvas_dialog(d == "resolution")
     fn prepare_tab(&mut self) {
         self.settle();
         let pristine = self.file.is_none() && !self.dirty && !self.doc.can_undo();
+        self.picked_layers.clear();
         if pristine {
+            self.mask_edit = false;
             self.canvas = recovery::Canvas::default();
             return;
         }
@@ -5724,6 +5729,8 @@ app.open_canvas_dialog(d == "resolution")
     fn new_canvas_in_place(&mut self, w: u32, h: u32) {
         self.stop_recording();
         self.doc = new_document(w, h);
+        self.mask_edit = false;
+        self.picked_layers.clear();
         self.nav = None;
         self.nav_dirty.clear();
         self.had_vectors = false;
@@ -16888,6 +16895,24 @@ mod input_tests {
             assert!(app.doc.layers[0].pixels.get(x, 64)[3] < alpha);
         }
         assert_eq!(app.doc.undo_steps(), 2);
+    }
+
+    #[test]
+    fn mask_edit_is_local_to_its_document() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.new_mask(&[0]);
+        app.mask_edit = true;
+        app.prepare_tab();
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.new_mask(&[0]);
+        assert!(!app.mask_edit);
+        app.switch_tab(0);
+        assert!(app.mask_edit);
+        app.switch_tab(1);
+        assert!(!app.mask_edit);
     }
 
     #[test]
