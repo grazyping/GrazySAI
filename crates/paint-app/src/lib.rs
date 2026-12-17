@@ -1710,8 +1710,9 @@ struct PaintApp {
     tile_pixels: Vec<Color32>,
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
-    /// Допуск клика egui расширен для пера — один раз на первый кадр.
-    input_opts_tuned: bool,
+    /// Сохранять допуск пера до отпускания кнопки.
+    click_focus_since: Option<Instant>,
+    pen_click_active: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
@@ -2129,7 +2130,8 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
-            input_opts_tuned: false,
+            click_focus_since: None,
+            pen_click_active: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
@@ -15383,6 +15385,27 @@ impl eframe::App for PaintApp {
                 _ => true,
             });
         }
+        // A release may land in another window. Do not carry a stylus press
+        // or a stale tablet sample into the first mouse click after returning.
+        if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(_))) {
+            self.pen_click_active = false;
+            self.click_focus_since = Some(Instant::now());
+        }
+        // Pick the tolerance before egui processes the press. Keep it through Up.
+        let ink = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. }));
+        let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| self.click_focus_since.is_none_or(|focus| t >= focus) && t.elapsed() < Duration::from_millis(250)));
+        let mut tolerant = self.pen_click_active;
+        for event in &raw.events {
+            if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
+                self.pen_click_active = *pressed && (ink || tablet);
+                tolerant |= self.pen_click_active;
+            }
+        }
+        if !raw.focused { self.pen_click_active = false; tolerant = false; }
+        ctx.options_mut(|o| {
+            o.input_options.max_click_dist = if tolerant { 16.0 } else { 6.0 };
+            o.input_options.max_click_duration = if tolerant { 1.2 } else { 0.8 };
+        });
         let Some(vp) = self.virtual_pen.as_mut() else { return };
         ctx.request_repaint();
         if !self.view.is_positive() {
@@ -15433,15 +15456,6 @@ impl eframe::App for PaintApp {
             self.size_drag = None;
         }
         self.update_safe_corners(ctx);
-        // Перо (issue #126, пункт 3): допуск клика egui по умолчанию 6 точек —
-        // дрожание руки и параллакс при касании пера часто превышают его, и
-        // нажатие кнопки не засчитывается («выбор не срабатывает, нужно кликнуть
-        // ещё раз»). Расширен до 16 точек; намеренные перетаскивания заметно
-        // крупнее, поведение мыши почти не меняется.
-        if !self.input_opts_tuned {
-            self.input_opts_tuned = true;
-            ctx.options_mut(|opts| opts.input_options.max_click_dist = 16.0);
-        }
         // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
         // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
         // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
@@ -16775,6 +16789,27 @@ mod input_tests {
         // Границы те же, что у клавиш «[» и «]».
         assert!((size_drag_value(0.5, -10_000.0) - 0.1).abs() < 1e-6);
         assert!((size_drag_value(4000.0, 10_000.0) - 5000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pen_release_outside_window_resets_click_tolerance() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        app.pen.lock().unwrap().at = Some(Instant::now());
+        raw.events.push(egui::Event::PointerButton {
+            pos: Pos2::ZERO, button: egui::PointerButton::Primary,
+            pressed: true, modifiers: egui::Modifiers::NONE,
+        });
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(app.pen_click_active);
+        raw.focused = false;
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!app.pen_click_active);
+        raw.focused = true;
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!app.pen_click_active);
+        assert_eq!(ctx.options(|o| o.input_options.max_click_dist), 6.0);
     }
 
     #[test]
