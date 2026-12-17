@@ -1319,6 +1319,11 @@ enum DropMark {
     Into(Rect),
 }
 
+enum StackMove<'a> {
+    Step { up: bool },
+    Drop { parent: &'a [usize], index: usize },
+}
+
 fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4] {
     // Округляем наружу, чтобы частично видимая плитка попала в запрос.
     let (qx, qy) = (dx.div_euclid(TILE), dy.div_euclid(TILE));
@@ -8618,10 +8623,13 @@ app.open_canvas_dialog(d == "resolution")
         self.dirty = true;
     }
 
-    fn move_selected_layers(&mut self, parent: &[usize], index: usize) -> Option<(Vec<usize>, Vec<Key>)> {
+    fn move_selected_layers(&mut self, movement: StackMove<'_>) -> Option<(Vec<usize>, Vec<Key>)> {
         let active = self.doc.layer(&self.selected).map(|l| l.uid)
             .filter(|uid| self.picked_layers.contains(uid));
-        let (first, keys) = self.doc.move_picked_to(&self.picked_layers, parent, index)?;
+        let (first, keys) = match movement {
+            StackMove::Drop { parent, index } => self.doc.move_picked_to(&self.picked_layers, parent, index),
+            StackMove::Step { up } => self.doc.step_picked(&self.picked_layers, up),
+        }?;
         // The active row may even be a child of a moved folder.
         let selected = active.and_then(|uid| {
             self.doc.picked_roots(&std::collections::HashSet::from([uid])).into_iter().next()
@@ -8647,15 +8655,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             LayerAction::Delete if self.picked_layers.len() > 1 => self.doc.delete_picked(&self.picked_layers),
             LayerAction::Up | LayerAction::Down if self.picked_layers.len() > 1 => {
-                let roots = self.doc.picked_roots(&self.picked_layers);
-                roots.first().and_then(|first| {
-                    let (i, parent) = first.split_last()?;
-                    if !roots.iter().all(|p| p.split_last().unwrap().1 == parent) { return None; }
-                    let at = if matches!(action, LayerAction::Up) {
-                        roots.last()?.last()? + 2
-                    } else { i.checked_sub(1)? };
-                    self.move_selected_layers(parent, at)
-                })
+                self.move_selected_layers(StackMove::Step { up: matches!(action, LayerAction::Up) })
             }
             LayerAction::Delete => {
                 let keys = self.doc.delete_layer(&path);
@@ -11923,7 +11923,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let group = self.picked_layers.len() > 1 && self.doc.layer(&from).is_some_and(|l| self.picked_layers.contains(&l.uid));
         let result = if group {
-            self.move_selected_layers(&parent, index)
+            self.move_selected_layers(StackMove::Drop { parent: &parent, index })
         } else {
             self.doc.move_layer_to(&from, &parent, index)
         };
@@ -17156,6 +17156,31 @@ mod input_tests {
         assert_eq!(app.doc.layer(&app.selected).unwrap().uid, active);
         app.layer_action(LayerAction::Down);
         assert_eq!(app.selected, vec![1]);
+    }
+
+    #[test]
+    fn separated_layers_step_without_collapsing_gaps() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        for name in ["B", "C", "D", "E"] {
+            app.doc.add_layer(name);
+        }
+        let order = |doc: &Document| doc.layers.iter().map(|l| l.uid).collect::<Vec<_>>();
+        let before = order(&app.doc);
+        app.selected = vec![2];
+        app.picked_layers = [before[0], before[2]].into_iter().collect();
+        app.layer_action(LayerAction::Up);
+        let raised = vec![before[1], before[0], before[3], before[2], before[4]];
+        assert_eq!(order(&app.doc), raised);
+        assert_eq!(app.selected, vec![3]);
+        app.layer_action(LayerAction::Down);
+        assert_eq!(order(&app.doc), before);
+        app.doc.undo().unwrap();
+        assert_eq!(order(&app.doc), raised);
+        app.doc.undo().unwrap();
+        assert_eq!(order(&app.doc), before);
+        app.doc.redo().unwrap();
+        assert_eq!(order(&app.doc), raised);
     }
 
     #[test]
