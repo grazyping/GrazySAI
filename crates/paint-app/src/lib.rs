@@ -8618,6 +8618,17 @@ app.open_canvas_dialog(d == "resolution")
         self.dirty = true;
     }
 
+    fn move_selected_layers(&mut self, parent: &[usize], index: usize) -> Option<(Vec<usize>, Vec<Key>)> {
+        let active = self.doc.layer(&self.selected).map(|l| l.uid)
+            .filter(|uid| self.picked_layers.contains(uid));
+        let (first, keys) = self.doc.move_picked_to(&self.picked_layers, parent, index)?;
+        // The active row may even be a child of a moved folder.
+        let selected = active.and_then(|uid| {
+            self.doc.picked_roots(&std::collections::HashSet::from([uid])).into_iter().next()
+        });
+        Some((selected.unwrap_or(first), keys))
+    }
+
     fn layer_action(&mut self, action: LayerAction) {
         self.rec(actions::Step::Layer(action));
         if self.filter.is_some() {
@@ -8643,7 +8654,7 @@ app.open_canvas_dialog(d == "resolution")
                     let at = if matches!(action, LayerAction::Up) {
                         roots.last()?.last()? + 2
                     } else { i.checked_sub(1)? };
-                    self.doc.move_picked_to(&self.picked_layers, parent, at)
+                    self.move_selected_layers(parent, at)
                 })
             }
             LayerAction::Delete => {
@@ -11912,7 +11923,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let group = self.picked_layers.len() > 1 && self.doc.layer(&from).is_some_and(|l| self.picked_layers.contains(&l.uid));
         let result = if group {
-            self.doc.move_picked_to(&self.picked_layers, &parent, index)
+            self.move_selected_layers(&parent, index)
         } else {
             self.doc.move_layer_to(&from, &parent, index)
         };
@@ -17130,6 +17141,21 @@ mod input_tests {
             println!("length {length} width {size} median {:?} release {:?}", times[4], t.elapsed());
             assert_eq!(app.doc.undo_steps(), 1);
         }
+    }
+
+    #[test]
+    fn picked_step_keeps_active_layer_identity() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.doc.add_layer("C");
+        app.selected = vec![1];
+        app.picked_layers = app.doc.layers[..2].iter().map(|l| l.uid).collect();
+        let active = app.doc.layers[1].uid;
+        app.layer_action(LayerAction::Up);
+        assert_eq!(app.doc.layer(&app.selected).unwrap().uid, active);
+        app.layer_action(LayerAction::Down);
+        assert_eq!(app.selected, vec![1]);
     }
 
     #[test]
