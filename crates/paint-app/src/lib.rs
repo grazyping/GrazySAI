@@ -7525,22 +7525,28 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Выбрать слой выше или ниже в списке (как «Select Forward/Backward Layer» в SAI).
-    fn select_neighbor_layer(&mut self, up: bool) {
+    fn select_neighbor_layer(&mut self, ctx: &egui::Context, up: bool) {
         let mut flat = Vec::new();
-        fn walk(layers: &[Layer], path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-            for (i, l) in layers.iter().enumerate() {
+        fn walk(layers: &[Layer], path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>, open: &impl Fn(&[usize]) -> bool) {
+            // Match layer_rows: reverse each stack, then enter expanded folders.
+            for (i, l) in layers.iter().enumerate().rev() {
                 path.push(i);
                 out.push(path.clone());
                 if let Some(ch) = &l.children {
-                    walk(ch, path, out);
+                    if open(path) {
+                        walk(ch, path, out, open);
+                    }
                 }
                 path.pop();
             }
         }
-        walk(&self.doc.layers, &mut Vec::new(), &mut flat);
-        // в списке сверху вниз — обратный порядок обхода
-        flat.reverse();
-        let Some(i) = flat.iter().position(|p| *p == self.selected) else { return };
+        walk(&self.doc.layers, &mut Vec::new(), &mut flat, &|path| {
+            self.layers_ui.is_some_and(|id| {
+                ctx.data_mut(|d| d.get_persisted::<bool>(id.with(("folder", path))).unwrap_or(false))
+            })
+        });
+        // If the active layer was hidden by collapsing a folder, start at its visible ancestor.
+        let Some(i) = flat.iter().rposition(|p| self.selected.starts_with(p)) else { return };
         let j = if up { i.checked_sub(1) } else { (i + 1 < flat.len()).then_some(i + 1) };
         if let Some(j) = j {
             self.selected = flat[j].clone();
@@ -7577,8 +7583,16 @@ app.open_canvas_dialog(d == "resolution")
             *v
         });
         // папка закрылась, а текущим был слой внутри — текущей становится сама папка
-        if !open && self.selected.len() > path.len() {
-            self.selected = path;
+        if !open {
+            self.focus_collapsed_folder(&path);
+        }
+    }
+
+    fn focus_collapsed_folder(&mut self, path: &[usize]) {
+        if self.selected.len() > path.len() && self.selected.starts_with(path) {
+            self.selected = path.to_vec();
+            self.picked_layers.clear();
+            self.mask_edit = false;
         }
     }
 
@@ -11379,6 +11393,7 @@ app.open_canvas_dialog(d == "resolution")
                 // у слоя есть стиль: «fx» справа внизу
                 p.text(rect.right_bottom() - Vec2::new(4.0, 3.0), egui::Align2::RIGHT_BOTTOM, "fx", egui::FontId::proportional(11.0), sai_ui::gray(80));
             }
+            let was_open = open;
             if response.clicked() {
                 let at = response.interact_pointer_pos().unwrap_or_default();
                 if eye.contains(at) && is_folder && ui.input(|i| i.modifiers.command) {
@@ -11451,6 +11466,9 @@ app.open_canvas_dialog(d == "resolution")
             } else if response.double_clicked() && self.opts.dbl_props {
                 // двойной щелчок по слою — «Свойства слоя» (имя), как в SAI
                 self.layer_props = self.doc.layer(path).map(|l| (path.clone(), l.name.clone()));
+            }
+            if is_folder && was_open && !open {
+                self.focus_collapsed_folder(path);
             }
             if is_folder && open {
                 self.layer_rows(ui, path, depth + 1, changed);
@@ -15659,7 +15677,7 @@ impl eframe::App for PaintApp {
                 }
             }
             if hit(A::LayerAbove) || hit(A::LayerBelow) {
-                self.select_neighbor_layer(hit(A::LayerAbove));
+                self.select_neighbor_layer(ctx, hit(A::LayerAbove));
             }
             if hit(A::LayerRaise) || hit(A::LayerLower) {
                 self.layer_action(if hit(A::LayerRaise) { LayerAction::Up } else { LayerAction::Down });
@@ -16795,6 +16813,32 @@ mod input_tests {
     }
 
     #[test]
+    fn neighbor_navigation_follows_visible_folder_rows() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.push(Layer::folder("F", vec![Layer::new("A"), Layer::new("B")]));
+        app.doc.add_layer("Top");
+        let ctx = egui::Context::default();
+        app.layers_ui = Some(egui::Id::new("layers"));
+        app.selected = vec![2];
+        app.select_neighbor_layer(&ctx, false);
+        assert_eq!(app.selected, vec![1]);
+        app.select_neighbor_layer(&ctx, false);
+        assert_eq!(app.selected, vec![0]);
+        app.select_neighbor_layer(&ctx, true);
+        assert_eq!(app.selected, vec![1]);
+        app.toggle_folder(&ctx);
+        app.select_neighbor_layer(&ctx, false);
+        assert_eq!(app.selected, vec![1, 1]);
+        app.select_neighbor_layer(&ctx, false);
+        assert_eq!(app.selected, vec![1, 0]);
+        app.picked_layers = app.doc.layers[1].children.as_ref().unwrap().iter().map(|l| l.uid).collect();
+        app.toggle_folder(&ctx);
+        assert_eq!(app.selected, vec![1]);
+        assert!(app.picked_layers.is_empty());
+    }
+
+    #[test]
     fn neighbor_delete_targets_only_the_new_layer() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(32, 32);
@@ -16803,7 +16847,7 @@ mod input_tests {
         app.selected = vec![1];
         app.picked_layers = app.doc.layers[..2].iter().map(|l| l.uid).collect();
         let keep = app.picked_layers.clone();
-        app.select_neighbor_layer(true);
+        app.select_neighbor_layer(&egui::Context::default(), true);
         assert_eq!(app.selected, vec![2]);
         app.layer_action(LayerAction::Delete);
         assert_eq!(app.doc.layers.len(), 2);
