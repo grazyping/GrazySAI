@@ -1710,6 +1710,8 @@ struct PaintApp {
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
     pen: pen::PenFeed,
+    cursor_hidden: bool,
+    cursor_focused: bool,
     handoff: pointer_handoff::Handoff,
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
@@ -2126,6 +2128,8 @@ impl PaintApp {
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
             pen,
+            cursor_hidden: false,
+            cursor_focused: false,
             handoff: Default::default(),
             touch_force: None,
             touch_down: false,
@@ -16111,6 +16115,17 @@ impl eframe::App for PaintApp {
         self.dialogs(ctx);
 
         let t = Instant::now();
+        // A driver can restore the system arrow without invalidating egui-winit's
+        // icon cache. Reassert visibility on focus/entry, after menus and dialogs.
+        let (focused, entered) = ctx.input(|i| (i.focused,
+            i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))));
+        let hidden = focused && ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+        if self.cursor_hidden != hidden || (hidden && (!self.cursor_focused || entered)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hidden));
+        }
+        self.cursor_hidden = hidden;
+        self.cursor_focused = focused;
         let rendered = self.render_pending(Duration::from_millis(12));
         self.update_hold();
         if let Some(s) = &self.frame_stats {
