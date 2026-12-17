@@ -24,6 +24,9 @@ pub enum Ask {
     SaveAs,
     /// Экспорт: расширение `png`, `jpg` или `psd`.
     Export(&'static str),
+    /// Экспорт существующего файла (через системный диалог / SAF).
+    #[cfg(target_os = "android")]
+    ExportFile,
     /// Опорная картинка поверх холста.
     Reference,
     /// Картинка — отпечаток кисти.
@@ -91,6 +94,8 @@ enum Reply {
 
 #[cfg(target_os = "android")]
 static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
+#[cfg(target_os = "android")]
+static SAF_EXPORT_NEXT: AtomicI32 = AtomicI32::new(1);
 #[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
 static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
@@ -202,6 +207,8 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
                 vec![*ext],
             )],
         ),
+        #[cfg(target_os = "android")]
+        Ask::ExportFile => (tr("Экспорт"), vec![(tr("Все файлы").to_string(), vec!["*"])]),
     };
     let ctx = ctx.clone();
     #[cfg(not(target_os = "android"))]
@@ -293,7 +300,14 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "document".into());
     }
-    let Some(mut path) = saf_temp_path(&name) else { return Answer::Cancelled };
+    // Экспорт существующего файла не должен занимать путь другого документа
+    // в общем GrazySAI-saf/: иначе fs::write ниже обрежет исходный кэш.
+    let temp_name = if matches!(ask, Ask::ExportFile) {
+        format!("export-{}-{}", std::process::id(), SAF_EXPORT_NEXT.fetch_add(1, Ordering::Relaxed))
+    } else {
+        name.clone()
+    };
+    let Some(mut path) = saf_temp_path(&temp_name) else { return Answer::Cancelled };
     if let Some(ext) = ask_ext(ask, suggested) {
         path = with_ext(path, ext);
     }
@@ -424,6 +438,10 @@ fn mime_for(ext: &str) -> &'static str {
         "gsplugin" => "application/x-gsplugin",
         "zip" => "application/zip",
         "mp4" => "video/mp4",
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
         _ => "application/octet-stream",
     }
 }

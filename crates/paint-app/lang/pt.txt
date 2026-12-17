@@ -1584,3 +1584,14 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Заблокировать ориентацию = Bloquear orientação
 Палец двигает холст — коснуться, чтобы палец рисовал = O dedo desloca a tela — toque para o dedo desenhar
 Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = O dedo desenha — toque para o dedo desloque (dois dedos)
+Импорт из внешнего хранилища = Importar do armazenamento externo
+Импортировано: {0} = Importado: {0}
+Не удалось импортировать: {0} = Falha ao importar: {0}
+
+Экспортировано: {0} = Exportado: {0}
+Не удалось экспортировать: {0} = Falha ao exportar: {0}
+
+Просмотреть приватный кэш = Explorar cache privado
+Приватный кэш = Cache privado
+# i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
+Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes

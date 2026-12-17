@@ -2,7 +2,7 @@
 //! (без выбранных слоёв, с водяным знаком и паролем). Устройство записи — `paint_formats::record`.
 
 use crate::i18n::{tr, trf};
-use crate::{files, settings, PaintApp};
+use crate::{files, settings, MenuScrollExt, PaintApp};
 use eframe::egui;
 use paint_formats::record::{self, Recorder};
 use std::collections::HashSet;
@@ -203,7 +203,7 @@ impl PaintApp {
 
     /// Подменю «Файл → Запись процесса».
     pub(crate) fn recording_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(crate::menu_icons::label("Запись процесса"), |ui| {
+        ui.menu_button_scrolled(crate::menu_icons::label("Запись процесса"), |ui| {
             if self.rec.is_none() {
                 if ui.add(crate::menu_icons::button("Начать запись")).on_hover_text(tr("Каждый шаг рисования пишется в файл рядом с рисунком (.gsrec)")).clicked() {
                     self.start_recording();

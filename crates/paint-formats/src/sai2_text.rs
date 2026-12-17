@@ -236,11 +236,26 @@ fn font(name: &str) -> Option<Arc<FontVec>> {
 /// Wine), не длиннее 31 знака UTF-16, только контурные TrueType/OpenType; имя → файл и номер
 /// в коллекции. Сверено с перечислением Wine (`EnumFontFamiliesExW`, как в SAI): совпало 1628
 /// имён из 1640, остальное — встроенные шрифты Wine.
+static COVERAGE: OnceLock<HashMap<String, u16>> = OnceLock::new();
+const SAMPLES: &[(&str, &str)] = &[
+    ("ru", "АяЁёЖ"), ("uk", "ЇїЄєҐґІі"), ("zh", "中文画笔"), ("ja", "日本あア"),
+    ("ko", "한글"), ("de", "Äöüß"), ("fr", "éçœ"), ("es", "ñ¿á"),
+    ("pt", "ãõç"), ("en", "Az"),
+];
+
+/// Representative glyphs only, not a guarantee for every string.
+pub fn supports_sample(name: &str, lang: &str) -> bool {
+    let _ = font_index();
+    let Some(bit) = SAMPLES.iter().position(|(code, _)| *code == lang) else { return false };
+    COVERAGE.get().and_then(|map| map.get(name)).is_some_and(|mask| mask & (1 << bit) != 0)
+}
+
 fn font_index() -> &'static Vec<(String, std::path::PathBuf, u32)> {
     static INDEX: OnceLock<Vec<(String, std::path::PathBuf, u32)>> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut coverage = HashMap::new();
         for (path, index) in font_files() {
             if !seen.insert((path.clone(), index)) {
                 continue;
@@ -254,10 +269,18 @@ fn font_index() -> &'static Vec<(String, std::path::PathBuf, u32)> {
             }
             if let Some(name) = gdi_family(&face) {
                 if !name.starts_with('@') {
+                    coverage.entry(name.clone()).or_insert_with(|| {
+                        let mut mask = 0u16;
+                        for (i, (_, sample)) in SAMPLES.iter().enumerate() {
+                            if sample.chars().all(|c| face.glyph_index(c).is_some()) { mask |= 1 << i; }
+                        }
+                        mask
+                    });
                     out.push((name, path, index));
                 }
             }
         }
+        let _ = COVERAGE.set(coverage);
         out
     })
 }
