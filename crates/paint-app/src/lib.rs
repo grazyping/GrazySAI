@@ -1791,7 +1791,7 @@ struct PaintApp {
     /// Инструмент «Поворот вида»: прошлая точка перетаскивания.
     rot_last: Option<Pos2>,
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
-    zoom_drag_anchor: Option<(Pos2, f32)>,
+    zoom_drag_anchor: Option<(Pos2, f32, Vec2, Pos2)>,
     /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
     size_drag: Option<(Pos2, f32, usize)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
@@ -12525,18 +12525,18 @@ app.open_canvas_dialog(d == "resolution")
                 // Tail frames of a smooth wheel impulse must not track a moving pointer.
                 let key = response.id.with("wheel_anchor");
                 let fresh = ui.input(|i| i.raw_scroll_delta.y != 0.0);
-                let fixed = if zoom_delta != 1.0 || fresh {
-                    pos
+                let view = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                let pair = if zoom_delta != 1.0 || fresh {
+                    None
                 } else {
-                    ui.data(|d| d.get_temp::<Pos2>(key)).unwrap_or(pos)
+                    ui.data(|d| d.get_temp::<(Vec2, Pos2)>(key))
                 };
-                ui.data_mut(|d| d.insert_temp(key, fixed));
+                let (anchor, fixed) = pair.unwrap_or_else(|| view.zoom_target(pos, Vec2::new(w, h), self.wrap_around));
+                ui.data_mut(|d| d.insert_temp(key, (anchor, fixed)));
                 let next = (self.zoom * factor).clamp(0.02, 32.0);
                 if next != self.zoom {
-                    let old = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
-                    let (anchor, fixed) = old.zoom_target(fixed, Vec2::new(w, h), self.wrap_around);
                     self.zoom = next;
-                    self.offset += anchor - to_canvas(fixed, self.zoom, self.offset);
+                    self.offset = anchor - to_canvas(fixed, next, Vec2::ZERO);
                     if self.frame_stats.is_some() {
                         let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
                         let error = xf.to_screen(anchor).distance(fixed);
@@ -12545,8 +12545,10 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             } else {
-                ui.data_mut(|d| d.remove::<Pos2>(response.id.with("wheel_anchor")));
+                ui.data_mut(|d| d.remove::<(Vec2, Pos2)>(response.id.with("wheel_anchor")));
             }
+        } else {
+            ui.data_mut(|d| d.remove::<(Vec2, Pos2)>(response.id.with("wheel_anchor")));
         }
         let panning = middle || space || self.tool == Tool::Hand;
         let ctrl = ui.input(|i| i.modifiers.command);
@@ -12705,18 +12707,19 @@ app.open_canvas_dialog(d == "resolution")
                 if response.drag_started() {
                     // Include movement before the drag threshold is reached.
                     let origin = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
-                    self.zoom_drag_anchor = origin.map(|pos| (pos, self.zoom));
+                    self.zoom_drag_anchor = origin.map(|pos| {
+                        let view = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+                        let (point, screen) = view.zoom_target(pos, Vec2::new(w, h), self.wrap_around);
+                        (pos, self.zoom, point, screen)
+                    });
                 }
                 if response.dragged() || released {
-                    if let (Some((anchor, start_zoom)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
+                    if let (Some((anchor, start_zoom, canvas_anchor, fixed)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
                         let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
                         if zoom != self.zoom {
-                            // Якорь притянут к документу: зум мимо холста не уводит его
-                            // за пределы интерфейса (проблема #126).
-                            let old = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
-                            let (canvas_anchor, fixed) = old.zoom_target(anchor, Vec2::new(w, h), self.wrap_around);
+                            // Solve from the original pair, never from the previous frame.
                             self.zoom = zoom;
-                            self.offset += canvas_anchor - to_canvas(fixed, self.zoom, self.offset);
+                            self.offset = canvas_anchor - to_canvas(fixed, zoom, Vec2::ZERO);
                             if self.frame_stats.is_some() {
                                 let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
                                 let error = xf.to_screen(canvas_anchor).distance(fixed);
@@ -17574,8 +17577,20 @@ fn wheel_round_trip_preserves_anchor() {
             let xf = ViewXf::new(rect, zoom, offset, 0.61, flip);
             let (anchor, screen) = xf.zoom_target(fixed, Vec2::splat(4096.0), false);
             zoom *= factor;
-            offset += anchor - ViewXf::new(rect, zoom, offset, 0.61, flip).to_canvas(screen);
+            offset = anchor - ViewXf::new(rect, zoom, Vec2::ZERO, 0.61, flip).to_canvas(screen);
             assert!(ViewXf::new(rect, zoom, offset, 0.61, flip).to_screen(initial).distance(fixed) < 0.1);
         }
+    }
+}
+
+#[test]
+fn outside_scrub_keeps_same_edge_across_level_boundaries() {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 850.0));
+    let view = ViewXf::new(rect, 0.1, Vec2::new(-4500.0, -2400.0), 0.0, false);
+    let (point, screen) = view.zoom_target(Pos2::new(1280.0, 365.0), Vec2::new(1280.0, 960.0), false);
+    assert_eq!(point.x, 1280.0);
+    for zoom in [0.02,0.12,0.25,0.5,0.99,1.0,2.0,32.0,0.1] {
+        let offset = point - ViewXf::new(rect, zoom, Vec2::ZERO, 0.0, false).to_canvas(screen);
+        assert!(ViewXf::new(rect, zoom, offset, 0.0, false).to_screen(point).distance(screen) < 0.01);
     }
 }
