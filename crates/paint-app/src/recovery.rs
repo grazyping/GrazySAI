@@ -122,7 +122,9 @@ pub fn pending(dir: &Path) -> std::collections::VecDeque<Arc<Slot>> {
             }
         }
     }
-    files.sort();
+    // порядок промпта: сначала recovery.sai2 (его stem «recovery» — не число, ключ None идёт
+    // первым), затем N.sai2 по возрастанию номера, а не лексикографически (1, 2, 10)
+    files.sort_by_key(|p| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()));
     files
         .into_iter()
         .filter(|path| path.is_file())
