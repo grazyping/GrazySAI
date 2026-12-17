@@ -13734,8 +13734,8 @@ impl PaintApp {
                                     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
                                     ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                                     ui.painter().rect_stroke(rect, 2.0, if i == f.color_band {
-                                        egui::Stroke::new(3.0, ui.visuals().selection.stroke.color)
-                                    } else { egui::Stroke::new(1.0, Color32::GRAY) });
+                                        egui::Stroke::new(3.0_f32, ui.visuals().selection.stroke.color)
+                                    } else { egui::Stroke::new(1.0_f32, Color32::GRAY) });
                                     if response.clicked() { f.color_band = i; }
                                 }
                             });
