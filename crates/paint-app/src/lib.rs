@@ -12666,9 +12666,12 @@ app.open_canvas_dialog(d == "resolution")
         // проценты масштаба — от пикселей экрана, как в SAI; при 100 % без поворота пиксель
         // холста — пиксель экрана, без размытия
         let shown = self.zoom * self.ppp;
+        // env читается один раз: canvas() вызывают каждый кадр, а var_os — обход environ
+        static NO_MIPMAP: OnceLock<bool> = OnceLock::new();
+        let no_mipmap = *NO_MIPMAP.get_or_init(|| std::env::var_os("PAINT_NO_MIPMAP").is_some());
         let options = if shown >= 2.0 || ((shown - 1.0).abs() < 1e-3 && vang == 0.0) {
             egui::TextureOptions::NEAREST
-        } else if shown < 0.99 && std::env::var_os("PAINT_NO_MIPMAP").is_none() {
+        } else if shown < 0.99 && !no_mipmap {
             // уменьшение — трилинейно по мипмапам: без мерцания и муара на мелких деталях
             egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }
         } else {
@@ -15573,7 +15576,10 @@ impl eframe::App for PaintApp {
         }
         }
 
-        if let Some(secs) = std::env::var("PAINT_EXIT_AFTER").ok().and_then(|v| v.parse::<f32>().ok()) {
+        // env читается один раз: блок выполняется каждый кадр (обновление заголовка)
+        static EXIT_AFTER: OnceLock<Option<f32>> = OnceLock::new();
+        let exit_after = *EXIT_AFTER.get_or_init(|| std::env::var("PAINT_EXIT_AFTER").ok().and_then(|v| v.parse::<f32>().ok()));
+        if let Some(secs) = exit_after {
             if self.started.elapsed().as_secs_f32() > secs {
                 self.exit_ok = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
