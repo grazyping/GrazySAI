@@ -7001,6 +7001,14 @@ app.open_canvas_dialog(d == "resolution")
         self.pending_start = None;
         self.shift_lock = None;
         if self.live.is_some() {
+            // Сглаженная точка отстаёт от указателя на несколько пикселей — дотянуть линию
+            // ровно до места отрыва пера (как у слоёв контура и крючков). В режиме крючков
+            // finish() уже вызывает hook_flush.
+            if self.hook.is_none() {
+                for q in self.smoother.finish() {
+                    self.pending_points.push_back(q);
+                }
+            }
             self.hook_flush();
         }
         // перо поднято — остаток очереди дорисовать
@@ -17149,6 +17157,26 @@ mod input_tests {
         let raw = run(&slow, &[0.05; 20], false);
         let lag = |out: &[Pos2], k: usize| out[k].distance(at(k as f32 / (out.len() - 1) as f32));
         assert!(lag(&raw, 10) > 50.0, "без дополнения сглаживание сильнее: {}", lag(&raw, 10));
+    }
+
+    /// При отрыве пера `finish()` дотягивает линию ровно до последней сырой точки —
+    /// на этом стоит `end_stroke` растрового штриха (линия кончается у указателя).
+    #[test]
+    fn stabilizer_finish_reaches_the_last_raw_point() {
+        let mut st = Stabilizer::with_level(Level::Plain(15));
+        let mut last = InputPoint { x: 0.0, y: 0.0, pressure: 1.0 };
+        for k in 1..=30 {
+            last = InputPoint { x: k as f32 * 10.0, y: 300.0, pressure: 1.0 };
+            st.push(last);
+        }
+        let tail = st.finish();
+        assert!(!tail.is_empty(), "finish должен дотянуть линию");
+        let end = tail.last().unwrap();
+        assert!(
+            (end.x - last.x).abs() < 0.01 && (end.y - last.y).abs() < 0.01,
+            "линия не дошла до места отрыва: {end:?}, ожидалось x={}",
+            last.x
+        );
     }
 
     #[cfg(not(target_os = "android"))]
