@@ -12,6 +12,7 @@ mod i18n;
 mod file_viewer;
 mod icons;
 mod pen;
+mod pointer_handoff;
 mod ruler;
 mod sai_ui;
 mod keys;
@@ -1701,6 +1702,7 @@ struct PaintApp {
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
     pen: pen::PenFeed,
+    handoff: pointer_handoff::Handoff,
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
     touch_down: bool,
@@ -2111,6 +2113,7 @@ impl PaintApp {
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
             pen,
+            handoff: Default::default(),
             touch_force: None,
             touch_down: false,
             active_touches: HashSet::new(),
@@ -15016,6 +15019,15 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // CursorPosition is unsupported by native Wayland. Never rebase
+        // clicks there without a corresponding system cursor move.
+        if cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()) {
+            let sample = self.pen.lock().ok().and_then(|p| p.at);
+            if let Some(pos) = self.handoff.process(raw, sample) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(pos));
+            }
+        }
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
         if !ctx.wants_keyboard_input() {
@@ -15873,29 +15885,6 @@ impl eframe::App for PaintApp {
             }
         }
         self.dialogs(ctx);
-        // A driver can restore the independent mouse position after pen use.
-        // Mark the real click target without moving the OS pointer.
-        let marker = egui::Id::new("pen_cursor_locator");
-        let recent = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)));
-        let (pos, now, down, ink) = ctx.input(|i| (
-            i.pointer.latest_pos(), i.time, i.pointer.any_down(),
-            i.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. })),
-        ));
-        let (prev, mut until, mut pen_until) = ctx.data(|d| d.get_temp::<(Option<Pos2>, f64, f64)>(marker)).unwrap_or_default();
-        if ink || recent { pen_until = now + 1.0; }
-        if let Some(p) = pos {
-            if !down && now < pen_until && prev.is_some_and(|q| q.distance(p) > 120.0) {
-                until = now + 0.45;
-            }
-            if !down && now < until {
-                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, marker));
-                let radius = 12.0 + ((until - now) * 36.0) as f32;
-                painter.circle_stroke(p, radius, egui::Stroke::new(3.0_f32, Color32::BLACK));
-                painter.circle_stroke(p, radius, egui::Stroke::new(1.5_f32, Color32::WHITE));
-                ctx.request_repaint();
-            }
-        }
-        ctx.data_mut(|d| d.insert_temp(marker, (pos.or(prev), until, pen_until)));
 
         let t = Instant::now();
         let rendered = self.render_pending(Duration::from_millis(12));
