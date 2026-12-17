@@ -766,6 +766,7 @@ impl Document {
 
     /// Удаляет слой (с отменой).
     pub fn delete_layer(&mut self, path: &[usize]) -> Vec<Key> {
+        if self.layer(path).is_none_or(|layer| layer.lock_all) { return Vec::new(); }
         let mut ops = self.cel_leaves(path);
         ops.push(Op::Remove { path: path.to_vec() });
         self.perform(ops)
@@ -1642,7 +1643,7 @@ impl Document {
         if to < 0 || to >= len as isize || delta == 0 {
             return None;
         }
-        let layer = self.layer(path)?.clone();
+        let layer = self.layer(path).filter(|l| !l.lock_all && !l.lock_move)?.clone();
         let mut dst = parent.to_vec();
         dst.push(to as usize);
         let keys = self.perform(vec![Op::Remove { path: path.to_vec() }, Op::Insert { path: dst.clone(), layer: Box::new(layer) }]);
@@ -1671,7 +1672,7 @@ impl Document {
         if dst == from {
             return None;
         }
-        let mut layer = self.layer(from)?.clone();
+        let mut layer = self.layer(from).filter(|l| !l.lock_all && !l.lock_move)?.clone();
         // в папке анимации имена cel уникальны: метки ссылаются на cel по имени
         if parent != from_parent {
             if let Some(p) = self.layer(parent).filter(|p| p.anim.is_some()) {
