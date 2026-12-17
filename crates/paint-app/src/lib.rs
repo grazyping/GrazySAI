@@ -15243,11 +15243,11 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
+        // переводит ими фокус по кнопкам
         if self.frame_stats.is_some() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), Some(Instant::now())));
         }
-        // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
-        // переводит ими фокус по кнопкам
         if !ctx.wants_keyboard_input() {
             raw.events.retain(|e| match e {
                 egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
