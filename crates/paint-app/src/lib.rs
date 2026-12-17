@@ -16622,30 +16622,6 @@ mod input_tests {
     }
 
     #[test]
-    fn save_commits_pending_gradient_pixels() {
-        let mut app = PaintApp::new(None, pen::new_feed());
-        app.doc = Document::new(32, 32);
-        app.selected = vec![0];
-        app.gradient_press(Vec2::ZERO);
-        let edit = app.gradient.as_mut().unwrap();
-        edit.g.to = [32.0, 0.0];
-        edit.dirty = true;
-        let expected = app.gradient_result(app.gradient.as_ref().unwrap());
-        let path = std::env::temp_dir().join(format!("gs-gradient-{}.sai2", std::process::id()));
-        app.save_to(path.clone());
-        let saved = paint_formats::sai2_doc::load(&path).unwrap().document;
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(app.doc.layers[0].pixels.get(2, 2), expected.get(2, 2));
-        // SAI2 round-trips may quantize the color channels.
-        for (actual, target) in saved.layers[0].pixels.get(2, 2).into_iter().zip(expected.get(2, 2)) {
-            assert!(actual.abs_diff(target) <= 1);
-        }
-        assert!(app.gradient.is_none());
-        assert!(!app.dirty);
-        assert!(app.doc.can_undo());
-    }
-
-    #[test]
     fn gradient_preview_ignores_outdated_job_and_undoes_latest() {
         use paint_core::pixel::from_rgba8;
         let mut app = PaintApp::new(None, pen::new_feed());
@@ -17437,6 +17413,30 @@ mod input_tests {
         app.queued.clear();
         app.pick_level(0.2);
         assert_eq!(app.queue.len(), 64);
+    }
+
+    #[test]
+    fn save_commits_pending_gradient_pixels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        let edit = app.gradient.as_mut().unwrap();
+        edit.g.to = [32.0, 0.0];
+        edit.dirty = true;
+        let expected = app.gradient_result(app.gradient.as_ref().unwrap());
+        let path = std::env::temp_dir().join(format!("gs-gradient-{}.sai2", std::process::id()));
+        app.save_to(path.clone());
+        let saved = paint_formats::sai2_doc::load(&path).unwrap().document;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.doc.layers[0].pixels.get(2, 2), expected.get(2, 2));
+        // SAI2 round-trips may quantize the color channels.
+        for (actual, target) in saved.layers[0].pixels.get(2, 2).into_iter().zip(expected.get(2, 2)) {
+            assert!(actual.abs_diff(target) <= 1);
+        }
+        assert!(app.gradient.is_none());
+        assert!(!app.dirty);
+        assert!(app.doc.can_undo());
     }
 
     #[test]
