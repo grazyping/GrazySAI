@@ -18,10 +18,23 @@ impl Handoff {
         }
         let mut tablet = sample.is_some() && sample != self.sample;
         self.sample = sample;
+        let mut lifted = None;
         for e in &raw.events {
-            if let Event::Touch { phase, force, .. } = e {
+            if let Event::Touch {
+                phase, force, pos, ..
+            } = e
+            {
                 if force.is_some() || self.contact {
                     tablet = true;
+                    lifted = if *phase == eframe::egui::TouchPhase::End {
+                        Some(*pos)
+                    } else {
+                        None
+                    };
+                    if *phase == eframe::egui::TouchPhase::Cancel {
+                        self.mouse = None;
+                        self.pen = None;
+                    }
                     self.contact = matches!(
                         phase,
                         eframe::egui::TouchPhase::Start | eframe::egui::TouchPhase::Move
@@ -65,6 +78,12 @@ impl Handoff {
                 _ => {}
             }
         }
+        // egui-winit ends an Ink contact with PointerGone. The last release
+        // button can carry an older position. Use the touch packet itself.
+        if let Some(end) = lifted.filter(|p| raw.screen_rect.is_some_and(|r| r.contains(*p))) {
+            self.pen = Some(end);
+            return Some(end);
+        }
         correction.and(self.mouse)
     }
 }
@@ -73,6 +92,36 @@ impl Handoff {
 mod tests {
     use super::*;
     use eframe::egui::{pos2, Modifiers, PointerButton};
+
+    #[test]
+    fn ink_lift_synchronizes_even_before_the_first_mouse_event() {
+        let mut h = Handoff::default();
+        let mut raw = RawInput {
+            focused: true,
+            screen_rect: Some(eframe::egui::Rect::from_min_max(
+                Pos2::ZERO,
+                pos2(1920.0, 992.0),
+            )),
+            ..Default::default()
+        };
+        let end = pos2(980.0, 561.0);
+        let touch = |phase, force| Event::Touch {
+            device_id: eframe::egui::TouchDeviceId(1),
+            id: eframe::egui::TouchId(1),
+            phase,
+            force,
+            pos: end,
+        };
+        raw.events = vec![touch(eframe::egui::TouchPhase::Start, Some(0.4))];
+        assert_eq!(h.process(&mut raw, None), None);
+        raw.events = vec![
+            touch(eframe::egui::TouchPhase::End, None),
+            Event::PointerGone,
+        ];
+        assert_eq!(h.process(&mut raw, None), Some(end));
+        raw.events = vec![touch(eframe::egui::TouchPhase::End, None)];
+        assert_eq!(h.process(&mut raw, None), None);
+    }
 
     #[test]
     fn restores_once_and_rebases_first_click() {
