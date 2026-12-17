@@ -1643,6 +1643,7 @@ struct PaintApp {
     /// Недавние цвета мазков, новые первыми.
     recent_colors: Vec<Color32>,
     swatch_sel: usize,
+    picked_layers: HashSet<u64>,
     layer_rects: Vec<(Vec<usize>, Rect, bool)>,
     status: String,
     notes: Vec<String>,
@@ -2072,6 +2073,7 @@ impl PaintApp {
             swatch_sel: 0,
             mask_edit: false,
             mask_stroke: None,
+            picked_layers: HashSet::new(),
             layer_rects: Vec::new(),
             status: String::from(tr("Новый холст 1200×900")),
             notes: Vec::new(),
@@ -5456,6 +5458,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Сделать вкладку активной: её поля — в `PaintApp`.
     fn put_tab(&mut self, t: Tab) {
+        self.picked_layers.clear();
         self.canvas = t.canvas;
         self.doc = t.doc;
         self.nav = None;
@@ -8568,6 +8571,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// После изменения стопки: проверить выбор, перерисовать, обновить миниатюры.
     fn after_structure(&mut self, keys: Vec<Key>) {
+        self.picked_layers.clear();
         self.dirty = true;
         if self.doc.layer(&self.selected).is_none() {
             let mut p = self.selected.clone();
@@ -11091,7 +11095,9 @@ app.open_canvas_dialog(d == "resolution")
                 mode
             };
             let opacity = format!("{}%", (layer.opacity * 100.0).round());
+            let uid = layer.uid;
             let selected = self.selected == *path;
+            let picked = self.picked_layers.contains(&uid);
             let fid = ui.make_persistent_id(("folder", path.clone()));
             self.layers_ui = Some(ui.id());
             let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(fid, false));
@@ -11102,7 +11108,7 @@ app.open_canvas_dialog(d == "resolution")
             p.rect_filled(
                 rect,
                 0.0,
-                if selected {
+                if selected || picked {
                     sai_ui::select_bg()
                 } else {
                     sai_ui::gray(255)
@@ -11245,6 +11251,9 @@ app.open_canvas_dialog(d == "resolution")
                     if let Some(l) = self.doc.layer_mut(path) {
                         l.marked = !l.marked;
                     }
+                } else if eye.contains(at) && picked && self.picked_layers.len() > 1 {
+                    self.doc.set_picked_visibility(&self.picked_layers, !visible);
+                    *changed = true;
                 } else if eye.contains(at) {
                     if let Some(l) = self.doc.layer_mut(path) {
                         l.visible = !l.visible;
@@ -11263,9 +11272,24 @@ app.open_canvas_dialog(d == "resolution")
                     if self.filter.is_some() {
                         self.finish_filter(true);
                     }
-                    self.selected = path.clone();
-                    // щелчок по миниатюре маски — рисовать в маске, по остальному — в слое
-                    self.mask_edit = has_mask && thumb.contains(at);
+                    let mods = ui.input(|i| i.modifiers);
+                    if mods.command && !thumb.contains(at) {
+                        if let Some(active) = self.doc.layer(&self.selected) {
+                            self.picked_layers.insert(active.uid);
+                        }
+                        if !selected && !self.picked_layers.insert(uid) {
+                            self.picked_layers.remove(&uid);
+                        }
+                    } else if mods.shift && !thumb.contains(at) {
+                        self.picked_layers.clear();
+                        // Range is resolved after laying out even the rows below this one.
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("layer_range_end"), uid));
+                    } else {
+                        self.picked_layers.clear();
+                        self.selected = path.clone();
+                        // щелчок по миниатюре маски — рисовать в маске, по остальному — в слое
+                        self.mask_edit = has_mask && thumb.contains(at);
+                    }
                 }
             }
             if selected && has_mask {
@@ -11632,6 +11656,17 @@ app.open_canvas_dialog(d == "resolution")
                         let mut path = Vec::new();
                         self.layer_rects.clear();
                         self.layer_rows(ui, &mut path, 0, &mut changed);
+                        if let Some(end) = ui.data_mut(|d| d.remove_temp::<u64>(egui::Id::new("layer_range_end"))) {
+                            let rows = &self.layer_rects;
+                            let start = rows.iter().position(|(p, _, _)| *p == self.selected);
+                            let stop = rows.iter().position(|(p, _, _)| self.doc.layer(p).is_some_and(|l| l.uid == end));
+                            if let (Some(a), Some(b)) = (start, stop) {
+                                for (p, _, _) in &rows[a.min(b)..=a.max(b)] {
+                                    if let Some(l) = self.doc.layer(p) { self.picked_layers.insert(l.uid); }
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
                         changed |= self.layer_drop(ui);
                     });
             });

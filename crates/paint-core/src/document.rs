@@ -18,6 +18,7 @@ thread_local! {
 
 /// Шаг истории. Обратный шаг получается при выполнении (`Document::apply_op`).
 enum Op {
+    Visibility { path: Vec<usize>, visible: bool },
     /// Вернуть плитки слоя к сохранённому виду.
     Tiles { path: Vec<usize>, tiles: TileBackup },
     /// То же, плитки выгружены на диск (`history_disk`).
@@ -90,7 +91,7 @@ impl HistoryEntry {
                 Op::Scene { scene, .. } => scene.as_ref().map_or(0, |s| s.state.len()),
                 Op::Anim { anim, .. } => anim.as_ref().map_or(0, |a| a.keys.len() * 16),
                 Op::Puppet { puppet, .. } => puppet.as_ref().map_or(0, |p| p.source.tiles.len() * TILE_LEN * 8 + p.pins.len() * 64),
-                Op::Remove { .. } | Op::TilesOnDisk { .. } => 0,
+                Op::Visibility { .. } | Op::Remove { .. } | Op::TilesOnDisk { .. } => 0,
                 Op::Mask { mask, .. } => mask.as_ref().map_or(0, |m| m.hide.tiles.len() * TILE_LEN * 2),
             })
             .sum::<usize>()
@@ -192,6 +193,25 @@ impl TransformSource {
 }
 
 impl Document {
+    /// Change all picked rows in one undoable transaction.
+    pub fn set_picked_visibility(&mut self, ids: &std::collections::HashSet<u64>, visible: bool) {
+        fn visit(rows: &[Layer], path: &mut Vec<usize>, ids: &std::collections::HashSet<u64>, visible: bool, ops: &mut Vec<Op>) {
+            for (i, layer) in rows.iter().enumerate() {
+                path.push(i);
+                if ids.contains(&layer.uid) && layer.visible != visible {
+                    ops.push(Op::Visibility { path: path.clone(), visible });
+                }
+                if let Some(children) = &layer.children {
+                    visit(children, path, ids, visible, ops);
+                }
+                path.pop();
+            }
+        }
+        let mut ops = Vec::new();
+        visit(&self.layers, &mut Vec::new(), ids, visible, &mut ops);
+        if !ops.is_empty() { self.perform(ops); }
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             journal: None,
@@ -420,7 +440,7 @@ impl Document {
                         out.push(Change::Tiles { uid: l.uid, keys: tiles.iter().map(|(k, _)| *k).collect() });
                     }
                 }
-                Op::TilesOnDisk { path, .. } | Op::Vector { path, .. } | Op::Scene { path, .. } | Op::Anim { path, .. } | Op::Puppet { path, .. } | Op::Mask { path, .. } => {
+                Op::Visibility { path, .. } | Op::TilesOnDisk { path, .. } | Op::Vector { path, .. } | Op::Scene { path, .. } | Op::Anim { path, .. } | Op::Puppet { path, .. } | Op::Mask { path, .. } => {
                     if let Some(l) = self.layer(path) {
                         out.push(Change::Layer(l.uid));
                     }
@@ -560,6 +580,11 @@ impl Document {
                 keys.sort_unstable();
                 keys.dedup();
                 Some((Op::Mask { path, mask: old }, keys))
+            }
+            Op::Visibility { path, visible } => {
+                let layer = self.layer_mut(&path)?;
+                let old = std::mem::replace(&mut layer.visible, visible);
+                Some((Op::Visibility { path, visible: old }, layer_keys(layer)))
             }
             Op::Selection { mask } => {
                 let old = std::mem::replace(&mut self.selection.mask, mask);
@@ -1725,7 +1750,7 @@ impl Document {
                 Op::Remove { path } => (if forward { StepKind::DeleteLayer } else { StepKind::NewLayer }, Some(path)),
                 Op::Selection { .. } => (StepKind::Selection, None),
                 Op::Vector { path, .. } => (StepKind::Vector, Some(path)),
-                Op::Puppet { path, .. } => (StepKind::Other, Some(path)),
+                Op::Visibility { path, .. } | Op::Puppet { path, .. } => (StepKind::Other, Some(path)),
                 Op::Anim { path, .. } => (StepKind::Other, Some(path)),
                 Op::Scene { path, .. } => (StepKind::Scene3d, Some(path)),
                 Op::Mask { path, .. } => (StepKind::Mask, Some(path)),
@@ -2370,4 +2395,19 @@ pub(crate) fn blend_paint(px: Px, rgb: [u8; 3], m: u32, preserve: bool) -> Px {
         out[3] = (m + (px[3] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16;
     }
     out
+}
+
+#[test]
+fn picked_visibility_is_one_undo_step() {
+    let mut doc = Document::new(32, 32);
+    doc.add_layer("A");
+    doc.add_layer("B");
+    doc.add_layer("C");
+    let ids = [doc.layers[0].uid, doc.layers[2].uid].into_iter().collect();
+    doc.set_picked_visibility(&ids, false);
+    assert!(!doc.layers[0].visible && doc.layers[1].visible && !doc.layers[2].visible);
+    assert!(doc.undo().is_some());
+    assert!(doc.layers.iter().all(|l| l.visible));
+    assert!(doc.redo().is_some());
+    assert!(!doc.layers[0].visible && !doc.layers[2].visible);
 }
