@@ -3313,7 +3313,7 @@ app.open_canvas_dialog(d == "resolution")
     /// или когда на слое выделены узлы.
     fn draw_line_nodes(&mut self, painter: &egui::Painter, xf: ViewXf) {
         let shap = self.doc.layer(&self.selected).and_then(|l| l.vector.as_ref()).is_some_and(|v| &v.kind == b"shap");
-        let editing = if shap { self.shape_tool == ShapeTool::Edit } else { matches!(self.line_tool, LineTool::Edit | LineTool::Pressure) };
+        let editing = self.line_edit.is_some() || (self.quick_nodes() && painter.ctx().input(|i| i.modifiers.command || i.modifiers.alt)) || if shap { self.shape_tool == ShapeTool::Edit } else { matches!(self.line_tool, LineTool::Edit | LineTool::Pressure) };
         if !editing && self.cp_sel.as_ref().is_none_or(|c| c.path != self.selected || c.nodes.is_empty()) {
             return;
         }
@@ -6624,7 +6624,17 @@ app.open_canvas_dialog(d == "resolution")
         false
     }
 
+    fn quick_nodes(&self) -> bool {
+        self.tool == Tool::Brush && !self.sel_tool() && self.line_tool == LineTool::Pen
+            && self.filter.is_none() && self.doc.layer(&self.selected).is_some_and(|l|
+                l.visible && !l.lock_all && !l.lock_paint && l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"))
+    }
+
     fn begin_stroke(&mut self, p: InputPoint, eraser_end: bool) {
+        self.begin_modified_stroke(p, eraser_end, None);
+    }
+
+    fn begin_modified_stroke(&mut self, p: InputPoint, eraser_end: bool, remove: Option<bool>) {
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
         self.stroke_by_touch = self.touch_down;
@@ -6655,7 +6665,7 @@ app.open_canvas_dialog(d == "resolution")
         let liwk = self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk")
         });
-        let tool = if eraser_end { LineTool::Eraser } else { self.line_tool };
+        let tool = if remove.is_some() { LineTool::Edit } else if eraser_end { LineTool::Eraser } else { self.line_tool };
         if liwk && matches!(tool, LineTool::Line | LineTool::Curve) && self.filter.is_none() {
             let p = self.snap_to_ruler(p, true);
             self.plot_point(p);
@@ -6665,11 +6675,24 @@ app.open_canvas_dialog(d == "resolution")
             let layer = self.doc.layer(&self.selected).unwrap();
             let raw = &layer.vector.as_ref().unwrap().raw;
             match paint_formats::sai2_vector::parse(raw, true) {
-                Ok(shapes) => {
+                Ok(mut shapes) => {
                     let reach = 6.0 / self.zoom as f64;
-                    let node = matches!(tool, LineTool::Edit | LineTool::Pressure)
+                    let mut node = matches!(tool, LineTool::Edit | LineTool::Pressure)
                         .then(|| paint_formats::linework::hit_node(&shapes, p.x as f64, p.y as f64, reach))
                         .flatten();
+                    let mut modified = false;
+                    if let Some(delete) = remove {
+                        if delete {
+                            let Some(hit) = node.take() else { return };
+                            paint_formats::linework::remove_node(&mut shapes, hit);
+                            modified = true;
+                        } else if node.is_none() {
+                            node = paint_formats::linework::split_near(&mut shapes, p.x as f64, p.y as f64, reach);
+                            if node.is_none() { return; }
+                            modified = true;
+                        }
+                        if modified { self.cp_sel = None; }
+                    }
                     let start_weight = node
                         .and_then(|(si, pi, ni)| shapes.get(si)?.paths.get(pi)?.points.get(ni).map(|c| c.weight))
                         .unwrap_or(1.0);
@@ -6687,11 +6710,11 @@ app.open_canvas_dialog(d == "resolution")
                         node,
                         start_y: p.y,
                         start_weight,
-                        changed: false,
+                        changed: modified,
                         start: [p.x as f64, p.y as f64],
                         moved: false,
                         group,
-                        stale: false,
+                        stale: modified,
                     });
                     self.line_apply(tool, p);
                 }
@@ -12635,6 +12658,19 @@ app.open_canvas_dialog(d == "resolution")
             if released || !ui.input(|i| i.pointer.primary_down()) {
                 self.size_drag = None;
             }
+        } else if self.quick_nodes() && (self.line_edit.is_some() || (!panning && pressed && response.hovered()
+            && self.line_stroke.is_none() && ui.input(|i| i.modifiers.command || i.modifiers.alt))) {
+            if let Some(pos) = pointer.or_else(|| moves.last().copied()) {
+                let c = to_canvas(pos, self.zoom, self.offset);
+                let p = InputPoint { x: c.x, y: c.y, pressure: 1.0 };
+                if pressed {
+                    self.begin_modified_stroke(p, false, Some(ui.input(|i| i.modifiers.alt)));
+                } else {
+                    self.line_apply(LineTool::Edit, p);
+                }
+            }
+            self.render_line_edit();
+            if released || !ui.input(|i| i.pointer.primary_down()) { self.end_stroke(); }
         } else if self.move_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && (self.tool == Tool::Move || (ctrl && !self.move_guarded()))) {
             // Перемещение: инструмент «Перемещение» или Ctrl + перетаскивание (как в SAI).
             if self.move_drag.is_none() {
@@ -16972,6 +17008,28 @@ mod input_tests {
         assert!(app.doc.layers[0].pixels == before.0);
         assert!(app.doc.mask_snapshot(&[0]) == before.1);
         assert!(app.doc.selection == before.2);
+    }
+
+    #[test]
+    fn quick_node_insert_delete_and_undo() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 128);
+        app.selected = vec![0];
+        app.add_linework_layer();
+        app.commit_nodes(&paint_formats::linework::plot_nodes(&[[32.0,32.0],[200.0,32.0]],false,false),false);
+        let p = InputPoint { x: 116.0, y: 32.0, pressure: 1.0 };
+        app.begin_modified_stroke(p,false,Some(false));
+        app.line_apply(LineTool::Edit, InputPoint { y: 60.0, ..p });
+        app.end_stroke();
+        let count = |a: &PaintApp| paint_formats::sai2_vector::parse(&a.doc.layers[1].vector.as_ref().unwrap().raw,true).unwrap()[0].paths[0].points.len();
+        assert_eq!(count(&app), 3);
+        app.begin_modified_stroke(InputPoint { y: 60.0, ..p },false,Some(true));
+        app.end_stroke();
+        assert_eq!(count(&app), 2);
+        app.doc.undo().unwrap();
+        assert_eq!(count(&app), 3);
+        app.doc.undo().unwrap();
+        assert_eq!(count(&app), 2);
     }
 
     #[test]

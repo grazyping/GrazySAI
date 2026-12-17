@@ -499,3 +499,52 @@ mod tests {
         assert_eq!(color, scol([0, 0, 255]));
     }
 }
+
+/// Split the closest cubic at a projected cursor position, preserving both handles.
+pub fn split_near(shapes: &mut [Shape], x: f64, y: f64, reach: f64) -> Option<(usize,usize,usize)> {
+    let (si, pi) = hit(shapes, x, y, reach)?;
+    let id = shapes.iter().flat_map(|s| &s.paths).flat_map(|p| &p.points).map(|c| c.id).max()?.checked_add(1)?;
+    let path = &mut shapes[si].paths[pi];
+    let segments = paint_core::vector::segments(&nodes_of(path), path.closed);
+    let mut best = (f64::INFINITY, 0, 0.0);
+    for (i, segment) in segments.iter().enumerate() {
+        let mut a = segment[0];
+        for k in 1..=32 {
+            let b = paint_core::vector::cubic_at(segment, k as f64 / 32.0);
+            let (dx,dy) = (b[0]-a[0],b[1]-a[1]);
+            let fraction = (((x-a[0])*dx+(y-a[1])*dy)/(dx*dx+dy*dy).max(f64::EPSILON)).clamp(0.0,1.0);
+            let distance = (x-a[0]-fraction*dx).hypot(y-a[1]-fraction*dy);
+            if distance < best.0 { best = (distance, i, ((k-1) as f64 + fraction)/32.0); }
+            a = b;
+        }
+    }
+    let (_, i, t) = best;
+    if t <= 0.0 || t >= 1.0 { return None; }
+    let j = (i+1)%path.points.len();
+    let mix = |a: [f64;2], b: [f64;2]| [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t];
+    let (a,b) = (&path.points[i], &path.points[j]);
+    let (ab,bc,cd) = (mix(a.point,a.handle_out),mix(a.handle_out,b.handle_in),mix(b.handle_in,b.point));
+    let mut node = a.clone();
+    node.id = id;
+    node.pressure.clear();
+    node.pointed = false;
+    node.weight = a.weight + (b.weight-a.weight)*t as f32;
+    node.handle_in = mix(ab,bc);
+    node.handle_out = mix(bc,cd);
+    node.point = mix(node.handle_in,node.handle_out);
+    path.points[i].handle_out = ab;
+    path.points[j].handle_in = cd;
+    path.points.insert(i+1,node);
+    Some((si,pi,i+1))
+}
+
+pub fn remove_node(shapes: &mut Vec<Shape>, (si,pi,ni): (usize,usize,usize)) {
+    let path = &mut shapes[si].paths[pi];
+    if path.points.len() <= 2 {
+        delete_path(shapes,si,pi);
+    } else {
+        path.points.remove(ni);
+        if path.points.len() < 3 { path.closed = false; }
+        update_handles(path);
+    }
+}
