@@ -16635,6 +16635,27 @@ mod input_tests {
     }
 
     #[test]
+    fn pen_release_outside_window_resets_click_tolerance() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        app.pen.lock().unwrap().at = Some(Instant::now());
+        raw.events.push(egui::Event::PointerButton {
+            pos: Pos2::ZERO, button: egui::PointerButton::Primary,
+            pressed: true, modifiers: egui::Modifiers::NONE,
+        });
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(app.pen_click_active);
+        raw.focused = false;
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!app.pen_click_active);
+        raw.focused = true;
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!app.pen_click_active);
+        assert_eq!(ctx.options(|o| o.input_options.max_click_dist), 6.0);
+    }
+
+    #[test]
     fn gradient_preview_ignores_outdated_job_and_undoes_latest() {
         use paint_core::pixel::from_rgba8;
         let mut app = PaintApp::new(None, pen::new_feed());
