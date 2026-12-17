@@ -51,7 +51,7 @@ UCL
 "$SSH" 'rm -rf pk && mkdir -p pk/st/usr/local/bin pk/st/usr/local/share/applications pk/st/usr/local/share/doc/grazysai pk/out'
 $SCP dist/freebsd/GrazySAI gs@127.0.0.1:pk/st/usr/local/bin/GrazySAI
 $SCP tools/freebsd/grazysai.desktop gs@127.0.0.1:pk/st/usr/local/share/applications/grazysai.desktop
-$SCP docs/manual.en.md gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/MANUAL.md
+$SCP docs/i18n/manual.en.md gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/MANUAL.md
 $SCP docs/manual.md "gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/РУКОВОДСТВО.md"
 $SCP LICENSE gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/LICENSE
 $SCP dist/freebsd/m.ucl gs@127.0.0.1:pk/m.ucl

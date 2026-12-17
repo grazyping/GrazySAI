@@ -1,6 +1,6 @@
 # GrazySAI — руководство пользователя
 
-[English](manual.en.md) | **Русский** | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | [日本語](manual.ja.md) | [中文](manual.zh.md) | [한국어](manual.ko.md)
+[English](i18n/manual.en.md) | **Русский** | [Українська](i18n/manual.uk.md) | [Deutsch](i18n/manual.de.md) | [Français](i18n/manual.fr.md) | [Español](i18n/manual.es.md) | [Português](i18n/manual.pt.md) | [日本語](i18n/manual.ja.md) | [中文](i18n/manual.zh.md) | [한국어](i18n/manual.ko.md)
 
 GrazySAI — программа для рисования. Она устроена по образцу PaintTool SAI 2: кисти, которые смешивают краску с холстом, слои, выделение, линейки, перо планшета. И умеет больше: анимацию, марионетку, слои 3D, панели, которые стыкуются как в Clip Studio. Работает в Windows и Linux (есть сборки и для FreeBSD и Android), открывает и сохраняет файлы `.sai2`, читает файлы PaintTool SAI 1 `.sai`.
 

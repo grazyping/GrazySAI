@@ -14,14 +14,17 @@ cargo build -q --release -p paint-app -p paint-studio -p paint-convert --target 
 cd dist/release
 for os in linux windows; do
   d=GrazySAI-$V-$os-x86_64; rm -rf $d; mkdir $d
-  cp $ROOT/LICENSE $ROOT/README.md $ROOT/README.ru.md $ROOT/ROADMAP.md $ROOT/ROADMAP.en.md $d/
-  cp $ROOT/docs/manual.md $d/РУКОВОДСТВО.md; cp $ROOT/docs/manual.en.md $d/MANUAL.md
+  cp $ROOT/LICENSE $ROOT/README.md $ROOT/ROADMAP.md $d/
+  cp $ROOT/docs/readme/README.ru.md $d/README.ru.md
+  cp $ROOT/docs/roadmap/ROADMAP.en.md $d/ROADMAP.en.md
+  cp $ROOT/docs/manual.md $d/РУКОВОДСТВО.md; cp $ROOT/docs/i18n/manual.en.md $d/MANUAL.md
   # инструкции для авторов кистей и плагинов — рядом с руководством (ссылки в нём на соседние файлы)
-  cp $ROOT/docs/35-gsbrush-format.md $ROOT/docs/36-plugins.md $ROOT/docs/36-plugins.en.md $ROOT/docs/37-brushes-guide.md $ROOT/docs/37-brushes-guide.en.md $d/
-  sed -i 's#(docs/manual.en.md)#(MANUAL.md)#' $d/README.md
-  sed -i 's#(docs/manual.md)#(РУКОВОДСТВО.md)#' $d/README.ru.md
-  sed -i 's#(manual.en.md)#(MANUAL.md)#; s#(\.\./ROADMAP.md)#(ROADMAP.md)#' $d/РУКОВОДСТВО.md
-  sed -i 's#(manual.md)#(РУКОВОДСТВО.md)#; s#(\.\./ROADMAP.en.md)#(ROADMAP.en.md)#' $d/MANUAL.md
+  cp $ROOT/docs/35-gsbrush-format.md $ROOT/docs/36-plugins.md $ROOT/docs/i18n/36-plugins.en.md $ROOT/docs/37-brushes-guide.md $ROOT/docs/i18n/37-brushes-guide.en.md $d/
+  sed -i 's#(docs/i18n/manual.en.md)#(MANUAL.md)#; s#(docs/manual.en.md)#(MANUAL.md)#' $d/README.md
+  sed -i 's#(\.\./manual\.md)#(РУКОВОДСТВО.md)#; s#(\.\./i18n/manual\.en\.md)#(MANUAL.md)#; s#(\.\./\.\./README\.md)#(README.md)#; s#(\.\./\.\./ROADMAP\.md)#(ROADMAP.md)#; s#(\.\./\.\./LICENSE)#(LICENSE)#; s#(docs/manual.md)#(РУКОВОДСТВО.md)#' $d/README.ru.md
+  sed -i 's#(i18n/manual.en.md)#(MANUAL.md)#; s#(manual.en.md)#(MANUAL.md)#; s#(\.\.ROADMAP.md)#(ROADMAP.md)#' $d/РУКОВОДСТВО.md
+  sed -i 's#(\.\./manual\.md)#(РУКОВОДСТВО.md)#; s#(\.\./roadmap/ROADMAP\.en\.md)#(ROADMAP.en.md)#; s#(manual.md)#(РУКОВОДСТВО.md)#; s#(\.\.ROADMAP.en.md)#(ROADMAP.en.md)#' $d/MANUAL.md
+  sed -i 's#(\.\./\.\./ROADMAP\.md)#(ROADMAP.md)#; s#(\.\./\.\./README\.md)#(README.md)#' $d/ROADMAP.en.md
 done
 cp $ROOT/target/release/GrazySAI $ROOT/target/release/GrazySAI-Studio $ROOT/target/release/GrazySAI-Convert GrazySAI-$V-linux-x86_64/
 cp $ROOT/target/x86_64-pc-windows-gnullvm/release/GrazySAI.exe $ROOT/target/x86_64-pc-windows-gnullvm/release/GrazySAI-Studio.exe $ROOT/target/x86_64-pc-windows-gnullvm/release/GrazySAI-Convert.exe GrazySAI-$V-windows-x86_64/

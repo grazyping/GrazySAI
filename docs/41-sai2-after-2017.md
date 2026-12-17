@@ -1,6 +1,6 @@
 # Что появилось в SAI 2 после 2017 года: разбор и план
 
-[English](41-sai2-after-2017.en.md) | **Русский** | [Українська](41-sai2-after-2017.uk.md) | [Deutsch](41-sai2-after-2017.de.md) | [Français](41-sai2-after-2017.fr.md) | [Español](41-sai2-after-2017.es.md) | [Português](41-sai2-after-2017.pt.md) | [日本語](41-sai2-after-2017.ja.md) | [中文](41-sai2-after-2017.zh.md) | [한국어](41-sai2-after-2017.ko.md)
+[English](i18n/41-sai2-after-2017.en.md) | **Русский** | [Українська](i18n/41-sai2-after-2017.uk.md) | [Deutsch](i18n/41-sai2-after-2017.de.md) | [Français](i18n/41-sai2-after-2017.fr.md) | [Español](i18n/41-sai2-after-2017.es.md) | [Português](i18n/41-sai2-after-2017.pt.md) | [日本語](i18n/41-sai2-after-2017.ja.md) | [中文](i18n/41-sai2-after-2017.zh.md) | [한국어](i18n/41-sai2-after-2017.ko.md)
 
 Собрано 21.10.2026. Пользователь рисует в сборке 2017-01-19; новое из более поздних сборок —
 «только за». Этот документ — план: по нему работа идёт по шагам, каждый шаг — отдельный выпуск.

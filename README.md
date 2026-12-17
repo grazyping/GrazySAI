@@ -1,6 +1,6 @@
 # GrazySAI
 
-**English** | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
+**English** | [Русский](docs/readme/README.ru.md) | [Українська](docs/readme/README.uk.md) | [Deutsch](docs/readme/README.de.md) | [Français](docs/readme/README.fr.md) | [Español](docs/readme/README.es.md) | [Português](docs/readme/README.pt.md) | [日本語](docs/readme/README.ja.md) | [中文](docs/readme/README.zh.md) | [한국어](docs/readme/README.ko.md)
 
 **A free painting program for drawing and animation, with a feel and a brush engine modelled
 on PaintTool SAI 2.** It runs on Windows, Linux, FreeBSD and Android, works with graphics tablets and opens
@@ -63,8 +63,8 @@ WinTab). A virtual pen and tablet are included for testing without hardware.
 
 ## Learn more
 
-- [**Manual**](docs/manual.en.md) — how to use everything above.
-- [**Roadmap**](ROADMAP.en.md) — what is done and what comes next, and the
+- [**Manual**](docs/i18n/manual.en.md) — how to use everything above.
+- [**Roadmap**](docs/roadmap/ROADMAP.en.md) — what is done and what comes next, and the
   [Milestones](https://github.com/grazyping/GrazySAI/milestones) tab.
 - Found a bug or want a feature? Open an [issue](https://github.com/grazyping/GrazySAI/issues).
   A short description and, if you can, the file that shows the problem help most.

@@ -20,7 +20,7 @@ install -m 644 "$root/assets/io.github.grazyping.GrazySAI.metainfo.xml" \
     "$appdir/usr/share/metainfo/io.github.grazyping.GrazySAI.appdata.xml"
 install -m 644 "$root/assets/grazysai.png" \
     "$appdir/usr/share/icons/hicolor/256x256/apps/io.github.grazyping.GrazySAI.png"
-install -m 644 "$root/LICENSE" "$root/docs/manual.en.md" "$root/docs/manual.md" \
+install -m 644 "$root/LICENSE" "$root/docs/i18n/manual.en.md" "$root/docs/manual.md" \
     "$appdir/usr/share/doc/grazysai/"
 ln -s usr/bin/GrazySAI "$appdir/AppRun"
 ln -s usr/share/applications/io.github.grazyping.GrazySAI.desktop \

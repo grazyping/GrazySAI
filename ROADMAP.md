@@ -1,6 +1,6 @@
 # Дорожная карта GrazySAI
 
-[English](ROADMAP.en.md) | **Русский** | [Українська](ROADMAP.uk.md) | [Deutsch](ROADMAP.de.md) | [Français](ROADMAP.fr.md) | [Español](ROADMAP.es.md) | [Português](ROADMAP.pt.md) | [日本語](ROADMAP.ja.md) | [中文](ROADMAP.zh.md) | [한국어](ROADMAP.ko.md)
+[English](docs/roadmap/ROADMAP.en.md) | **Русский** | [Українська](docs/roadmap/ROADMAP.uk.md) | [Deutsch](docs/roadmap/ROADMAP.de.md) | [Français](docs/roadmap/ROADMAP.fr.md) | [Español](docs/roadmap/ROADMAP.es.md) | [Português](docs/roadmap/ROADMAP.pt.md) | [日本語](docs/roadmap/ROADMAP.ja.md) | [中文](docs/roadmap/ROADMAP.zh.md) | [한국어](docs/roadmap/ROADMAP.ko.md)
 
 Номер версии показывает готовность: **1.0.0** — когда в GrazySAI есть всё, чем пользуются в
 PaintTool SAI 2 для обычной работы, и файлы `.sai2` открываются и сохраняются без потерь.

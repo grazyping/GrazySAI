@@ -1,6 +1,6 @@
 # Системы
 
-[English](43-systems.en.md) | **Русский** | [Українська](43-systems.uk.md) | [Deutsch](43-systems.de.md) | [Français](43-systems.fr.md) | [Español](43-systems.es.md) | [Português](43-systems.pt.md) | [日本語](43-systems.ja.md) | [中文](43-systems.zh.md) | [한국어](43-systems.ko.md)
+[English](i18n/43-systems.en.md) | **Русский** | [Українська](i18n/43-systems.uk.md) | [Deutsch](i18n/43-systems.de.md) | [Français](i18n/43-systems.fr.md) | [Español](i18n/43-systems.es.md) | [Português](i18n/43-systems.pt.md) | [日本語](i18n/43-systems.ja.md) | [中文](i18n/43-systems.zh.md) | [한국어](i18n/43-systems.ko.md)
 
 Где GrazySAI работает, как собирается и что проверено (октябрь 2026).
 

@@ -1,6 +1,6 @@
 # Свои кисти для GrazySAI: как сделать и поделиться
 
-[English](37-brushes-guide.en.md) | **Русский** | [Українська](37-brushes-guide.uk.md) | [Deutsch](37-brushes-guide.de.md) | [Français](37-brushes-guide.fr.md) | [Español](37-brushes-guide.es.md) | [Português](37-brushes-guide.pt.md) | [日本語](37-brushes-guide.ja.md) | [中文](37-brushes-guide.zh.md) | [한국어](37-brushes-guide.ko.md)
+[English](i18n/37-brushes-guide.en.md) | **Русский** | [Українська](i18n/37-brushes-guide.uk.md) | [Deutsch](i18n/37-brushes-guide.de.md) | [Français](i18n/37-brushes-guide.fr.md) | [Español](i18n/37-brushes-guide.es.md) | [Português](i18n/37-brushes-guide.pt.md) | [日本語](i18n/37-brushes-guide.ja.md) | [中文](i18n/37-brushes-guide.zh.md) | [한국어](i18n/37-brushes-guide.ko.md)
 
 Кисть — файл `.gsbrush` (одна кисть) или `.gsbrushes` (набор). Делать удобнее всего в мастерской
 **GrazySAI Studio** — она лежит рядом с GrazySAI (`GrazySAI-Studio`, в Windows `GrazySAI-Studio.exe`).
