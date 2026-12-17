@@ -14912,24 +14912,41 @@ impl PaintApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    fn exit_names(&self) -> Vec<String> {
+        // A canvas may have several views. Different canvases may share a
+        // basename, or even a path, so identify ambiguous rows by tab number.
+        let mut counts = std::collections::HashMap::new();
+        let mut rows = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let (name, file) = match tab {
+                Some(t) if t.dirty => (t.title(), t.file.as_deref()),
+                None if self.active_dirty() => (self.file_name(), self.file.as_deref()),
+                _ => continue,
+            };
+            *counts.entry(name.clone()).or_insert(0usize) += 1;
+            rows.push((index, name, file));
+        }
+        rows.into_iter().map(|(index, name, file)| {
+            if counts[&name] == 1 {
+                name
+            } else {
+                let label = file.map(files::display_path).unwrap_or(name);
+                format!("{}  [{}]", label, index + 1)
+            }
+        }).collect()
+    }
+
     /// Окно «Сохранить изменения?» при выходе.
     fn exit_window(&mut self, ctx: &egui::Context) {
-        let mut names = Vec::new();
-        for (i, v) in self.views.iter().enumerate() {
-            let (name, dirty) = match &self.tabs[v.canvas] {
-                Some(t) => (t.title(), t.dirty),
-                None => (self.file_name(), self.active_dirty()),
-            };
-            if dirty && !names.contains(&name) && i < 1000 {
-                names.push(name);
-            }
-        }
+        let names = self.exit_names();
         let mut choice = None;
         egui::Window::new(tr("Выход")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.label(tr("Сохранить изменения в рисунках?"));
-            for n in &names {
-                ui.label(format!("• {n}"));
-            }
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for n in &names {
+                    ui.label(format!("• {n}"));
+                }
+            });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button(tr("Сохранить")).clicked() {
@@ -16685,6 +16702,26 @@ mod input_tests {
         app.update_gradient(&egui::Context::default());
         assert!(app.queue.is_empty());
         assert!(app.gradient_job.is_none());
+    }
+
+    #[test]
+    fn exit_lists_distinct_canvases_with_the_same_name_once_each() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.dirty = true;
+        app.new_view();
+        app.new_canvas(32, 32);
+        app.dirty = true;
+        assert_eq!(app.views.len(), 3);
+        let names = app.exit_names();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        app.file = Some("B/art.sai2".into());
+        app.tabs[0].as_mut().unwrap().file = Some("A/art.sai2".into());
+        let names = app.exit_names();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        app.dirty = false;
+        assert_eq!(app.exit_names(), ["art.sai2"]);
     }
 
     #[test]
