@@ -58,6 +58,21 @@ const CELL: Vec2 = Vec2::new(132.0, 150.0);
 /// Форматы сохранения: расширение и подпись.
 const SAVE_FORMATS: [(&str, &str); 4] = [("sai2", "SAI 2 (.sai2)"), ("ora", "OpenRaster (.ora)"), ("psd", "Photoshop (.psd)"), ("psb", "Photoshop (.psb)")];
 
+fn save_format(name: &str) -> Option<usize> {
+    let (_, ext) = name.trim().rsplit_once('.')?;
+    SAVE_FORMATS.iter().position(|(e, _)| ext.eq_ignore_ascii_case(e))
+}
+
+fn save_name(name: &str, format: usize) -> String {
+    let ext = SAVE_FORMATS[format].0;
+    match save_format(name) {
+        Some(i) if i == format => name.to_owned(),
+        Some(_) => format!("{}.{ext}", name.rsplit_once('.').unwrap().0),
+        None => format!("{name}.{ext}"),
+    }
+}
+
+
 pub struct FileViewer {
     pub mode: Mode,
     pub dir: PathBuf,
@@ -198,7 +213,7 @@ impl FileViewer {
         if let Some(root) = &root {
             bookmarks.retain(|b| in_scope(Some(root), b) && (private_cache || !is_hidden_cache(false, saf_cache.as_deref(), b)));
         }
-        let save_fmt = SAVE_FORMATS.iter().position(|(e, _)| name.to_lowercase().ends_with(&format!(".{e}"))).unwrap_or(0);
+        let save_fmt = save_format(&name).unwrap_or(0);
         let mut v = Self {
             mode,
             dir: dir.clone(),
@@ -355,15 +370,19 @@ impl FileViewer {
         }
     }
 
+    fn sync_format(&mut self) {
+        if let Some(i) = save_format(&self.name) {
+            self.save_fmt = i;
+        }
+    }
+
     /// Путь для сохранения из поля имени и выбранного формата.
     fn save_path(&self) -> Option<PathBuf> {
         let name = self.name.trim();
         if name.is_empty() {
             return None;
         }
-        let ext = SAVE_FORMATS[self.save_fmt].0;
-        let has = SAVE_FORMATS.iter().any(|(e, _)| name.to_lowercase().ends_with(&format!(".{e}")));
-        Some(self.dir.join(if has { name.to_string() } else { format!("{name}.{ext}") }))
+        Some(self.dir.join(save_name(name, self.save_fmt)))
     }
 
     /// Показ окна; `Some` — выбор сделан или окно закрыто.
@@ -614,12 +633,18 @@ impl FileViewer {
             }
             if self.mode == Mode::Save {
                 ui.label(tr("Имя:"));
-                ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0));
+                if ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0)).changed() {
+                    self.sync_format();
+                }
+                let previous = self.save_fmt;
                 egui::ComboBox::from_id_salt("fv_fmt").selected_text(SAVE_FORMATS[self.save_fmt].1).show_ui(ui, |ui| {
                     for (i, (_, l)) in SAVE_FORMATS.iter().enumerate() {
                         ui.selectable_value(&mut self.save_fmt, i, *l);
                     }
                 });
+                if previous != self.save_fmt && save_format(&self.name).is_some() {
+                    self.name = save_name(self.name.trim(), self.save_fmt);
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -910,9 +935,7 @@ impl FileViewer {
             self.selected = Some(i);
             if self.mode == Mode::Save && !self.items[i].dir {
                 self.name = self.items[i].name.clone();
-                if let Some(f) = SAVE_FORMATS.iter().position(|(e, _)| self.name.to_lowercase().ends_with(&format!(".{e}"))) {
-                    self.save_fmt = f;
-                }
+                self.sync_format();
             }
         }
         if resp.double_clicked() {
@@ -1335,6 +1358,15 @@ fn delete_to_trash(path: &Path, base: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_format_replaces_only_a_known_suffix() {
+        let psd = save_format("file.psd").unwrap();
+        assert_eq!(save_name("art.v2.SAI2", psd), "art.v2.psd");
+        assert_eq!(save_name("art.PSD", psd), "art.PSD");
+        assert_eq!(save_name("art.v2", psd), "art.v2.psd");
+        assert_eq!(save_name("art", psd), "art.psd");
+    }
 
     /// В Linux удаление — в корзину по freedesktop.org: файл в `Trash/files`, рядом `.trashinfo`.
     /// Корзина передаётся аргументом: `set_var("XDG_DATA_HOME")` в тестах гоняется с getenv
