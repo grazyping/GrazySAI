@@ -125,7 +125,33 @@ fn from_hue(h: f64, chroma: f64, max: f64) -> [f64; 3] {
     SECTORS[s].map(|(k, j)| (k * chroma + max + j * f).clamp(0.0, 1.0))
 }
 
+#[test]
+fn hue_range_wraps_and_preserves_neutrals() {
+    let hs = HueSaturation { hue: 90, ..Default::default() };
+    for p in [[9000,0,100,9000], [9000,100,0,9000]] {
+        assert_eq!(hs.apply_range(p, 0.0, 45.0), hs.apply(p));
+    }
+    for p in [[0;4], [0,8000,0,8000], [4000,4000,4000,8000]] {
+        assert_eq!(hs.apply_range(p, 0.0, 45.0), p);
+    }
+}
+
 impl HueSaturation {
+    /// Feather the outer half of the selected angular radius across the red seam.
+    pub fn apply_range(&self, p: Px, center: f64, radius: f64) -> Px {
+        let Some(([r,g,b], _)) = straight(p) else { return p };
+        let hi = r.max(g).max(b);
+        let span = hi - r.min(g).min(b);
+        if span == 0.0 || radius <= 0.0 { return p; }
+        let sector = if hi == r { (g-b)/span } else if hi == g { 2.0+(b-r)/span } else { 4.0+(r-g)/span };
+        let distance = ((sector * 60.0 - center + 180.0).rem_euclid(360.0) - 180.0).abs();
+        if distance >= radius { return p; }
+        let t = (2.0 - 2.0 * distance / radius).min(1.0);
+        let weight = t * t * (3.0 - 2.0 * t);
+        let out = self.apply(p);
+        std::array::from_fn(|i| (p[i] as f64 + (out[i] as f64 - p[i] as f64) * weight).round() as u16)
+    }
+
     pub fn apply(&self, p: Px) -> Px {
         let Some((c, a)) = straight(p) else { return p };
         let h_shift = self.hue as f64 / 60.0;

@@ -543,11 +543,12 @@ fn filter_result(f: &FilterDialog, w: u32, h: u32, color: Color32) -> paint_core
     match f.kind {
         FilterKind::HueSaturation => {
             let hs = f.hs;
-            if plain {
-                map_pixels_plain(&f.original, |p| hs.apply(p))
-            } else {
-                map_pixels(&f.original, amount, |p| hs.apply(p))
-            }
+            let center = f.hue_target.map(|c| sai_ui::rgb_to_hsv(c)[0] as f64 * 360.0);
+            let adjust = |p| match center {
+                Some(angle) => hs.apply_range(p, angle, f.hue_width as f64),
+                None => hs.apply(p),
+            };
+            if plain { map_pixels_plain(&f.original, adjust) } else { map_pixels(&f.original, amount, adjust) }
         }
         FilterKind::BrightnessContrast => {
             let bc = f.bc;
@@ -672,6 +673,8 @@ fn read_guarded<T>(f: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>) ->
 #[derive(Clone)]
 struct FilterDialog {
     kind: FilterKind,
+    hue_target: Option<Color32>,
+    hue_width: u32,
     hs: paint_core::filters::HueSaturation,
     bc: paint_core::filters::BrightnessContrast,
     levels: paint_core::filters::Levels,
@@ -8107,6 +8110,8 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.filter = Some(FilterDialog {
             kind,
+            hue_target: None,
+            hue_width: 45,
             hs: Default::default(),
             bc: Default::default(),
             levels: Default::default(),
@@ -13699,6 +13704,26 @@ impl PaintApp {
                 egui::Grid::new("filter").num_columns(2).show(ui, |ui| {
                     match f.kind {
                         FilterKind::HueSaturation => {
+                            ui.label(tr("Диапазон оттенков"));
+                            ui.horizontal(|ui| {
+                                ch |= ui.selectable_value(&mut f.hue_target, None, tr("Всё")).changed();
+                                for i in 0..6 {
+                                    let c = sai_ui::hsv_to_rgb(i as f32 / 6.0, 1.0, 1.0);
+                                    let label = egui::RichText::new("●").color(c).size(18.0);
+                                    ch |= ui.selectable_value(&mut f.hue_target, Some(c), label).changed();
+                                }
+                                let mut color = f.hue_target.unwrap_or_else(|| sai_ui::hsv_to_rgb(self.hsv[0], 1.0, 1.0));
+                                if ui.color_edit_button_srgba(&mut color).changed() {
+                                    f.hue_target = Some(color);
+                                    ch = true;
+                                }
+                            });
+                            ui.end_row();
+                            if f.hue_target.is_some() {
+                                ui.label("±");
+                                ch |= ui.add(egui::Slider::new(&mut f.hue_width, 1..=180).suffix("°")).changed();
+                                ui.end_row();
+                            }
                             ui.label(tr("Тон:"));
                             ui.add(egui::Slider::new(&mut f.hs.hue, -180..=180));
                             ui.end_row();
