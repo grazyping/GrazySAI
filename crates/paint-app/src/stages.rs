@@ -11,6 +11,10 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub fn submit(&mut self, dir: PathBuf, title: String, doc: Document) {
         let stage = (dir, title, doc);
         if self.running.is_some() {

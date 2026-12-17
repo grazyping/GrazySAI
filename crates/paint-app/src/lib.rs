@@ -15416,6 +15416,9 @@ impl eframe::App for PaintApp {
         self.focused = focused;
         self.poll_file_dialog();
         self.check_exit(ctx);
+        if self.stages.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(error) = self.stages.poll() {
             self.status = error;
         }
