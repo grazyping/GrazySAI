@@ -5668,6 +5668,17 @@ app.open_canvas_dialog(d == "resolution")
         if i >= self.tabs.len() {
             return;
         }
+        // Both dialogs can outlive other tabs. Rebase their canvas indices
+        // before removing a tab or replacing the last canvas in place.
+        for pending in [&mut self.close_ask, &mut self.exit_waiting] {
+            if let Some(index) = *pending {
+                if index == i {
+                    *pending = None;
+                } else if index > i {
+                    *pending = Some(index - 1);
+                }
+            }
+        }
         if i != self.active_tab {
             if let Some(mut tab) = self.tabs.remove(i) {
                 tab.canvas.clear();
@@ -16996,6 +17007,31 @@ mod input_tests {
         assert_eq!(app.selected, [0, 2]);
         app.selected = vec![0, 1];
         assert_eq!(app.new_layer_path(), [0, 2]);
+    }
+
+    #[test]
+    fn closing_an_earlier_tab_preserves_pending_dialog_targets() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.file = Some("A.sai2".into());
+        app.new_canvas(32, 32);
+        app.dirty = true;
+        let target = app.canvas.id;
+        app.new_canvas(32, 32);
+        app.dirty = true;
+        let last = app.canvas.id;
+        app.request_close_tab(1);
+        assert_eq!(app.close_ask, Some(1));
+        app.exit_waiting = Some(2);
+        app.request_close_tab(0);
+        assert_eq!(app.close_ask, Some(0));
+        assert_eq!(app.exit_waiting, Some(1));
+        assert_eq!(app.tabs[0].as_ref().unwrap().canvas.id, target);
+        let confirmed = app.close_ask.take().unwrap();
+        app.close_tab(confirmed);
+        assert_eq!(app.canvas.id, last);
+        assert_eq!(app.exit_waiting, Some(0));
+        app.close_tab(0);
+        assert!(app.exit_waiting.is_none());
     }
 
     #[test]
