@@ -16898,24 +16898,6 @@ mod input_tests {
     }
 
     #[test]
-    fn mask_edit_is_local_to_its_document() {
-        let mut app = PaintApp::new(None, pen::new_feed());
-        app.doc = Document::new(32, 32);
-        app.selected = vec![0];
-        app.doc.new_mask(&[0]);
-        app.mask_edit = true;
-        app.prepare_tab();
-        app.doc = Document::new(32, 32);
-        app.selected = vec![0];
-        app.doc.new_mask(&[0]);
-        assert!(!app.mask_edit);
-        app.switch_tab(0);
-        assert!(app.mask_edit);
-        app.switch_tab(1);
-        assert!(!app.mask_edit);
-    }
-
-    #[test]
     fn mask_delta_matches_full_preview_and_undo() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(1024, 128);
@@ -16971,6 +16953,24 @@ mod input_tests {
             }
             assert!(app.doc.layers[0].pixels == original);
         }
+    }
+
+    #[test]
+    fn mask_edit_is_local_to_its_document() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.new_mask(&[0]);
+        app.mask_edit = true;
+        app.prepare_tab();
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.new_mask(&[0]);
+        assert!(!app.mask_edit);
+        app.switch_tab(0);
+        assert!(app.mask_edit);
+        app.switch_tab(1);
+        assert!(!app.mask_edit);
     }
 
     #[test]
