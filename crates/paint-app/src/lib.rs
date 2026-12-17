@@ -12,6 +12,7 @@ mod i18n;
 mod file_viewer;
 mod icons;
 mod pen;
+mod pointer_handoff;
 mod ruler;
 mod sai_ui;
 mod keys;
@@ -1715,6 +1716,9 @@ struct PaintApp {
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
     pen: pen::PenFeed,
+    cursor_hidden: bool,
+    cursor_focused: bool,
+    handoff: pointer_handoff::Handoff,
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
     touch_down: bool,
@@ -2130,6 +2134,9 @@ impl PaintApp {
             queued: HashSet::new(),
             gpu_race: gpu_composite::Race::with_backend(gpu_composite::Backend::Auto),
             pen,
+            cursor_hidden: false,
+            cursor_focused: false,
+            handoff: Default::default(),
             touch_force: None,
             touch_down: false,
             active_touches: HashSet::new(),
@@ -15354,6 +15361,15 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // CursorPosition is unsupported by native Wayland. Never rebase
+        // clicks there without a corresponding system cursor move.
+        if cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()) {
+            let sample = self.pen.lock().ok().and_then(|p| p.at);
+            if let Some(pos) = self.handoff.process(raw, sample) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(pos));
+            }
+        }
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
         if !ctx.wants_keyboard_input() {
@@ -16229,6 +16245,17 @@ impl eframe::App for PaintApp {
         self.dialogs(ctx);
 
         let t = Instant::now();
+        // A driver can restore the system arrow without invalidating egui-winit's
+        // icon cache. Reassert visibility on focus/entry, after menus and dialogs.
+        let (focused, entered) = ctx.input(|i| (i.focused,
+            i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))));
+        let hidden = focused && ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+        if self.cursor_hidden != hidden || (hidden && (!self.cursor_focused || entered)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hidden));
+        }
+        self.cursor_hidden = hidden;
+        self.cursor_focused = focused;
         let rendered = self.render_pending(Duration::from_millis(12));
         self.update_hold();
         if let Some(s) = &self.frame_stats {

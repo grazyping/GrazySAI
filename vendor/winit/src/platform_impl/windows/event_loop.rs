@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
@@ -1640,8 +1640,14 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::DefWindowProc(wparam);
         },
 
+        WM_POINTERLEAVE => {
+            set_pen_in_client(window, userdata, false);
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_MOUSEMOVE => {
             use crate::event::WindowEvent::{CursorEntered, CursorLeft, CursorMoved};
+            set_pen_in_client(window, userdata, false);
 
             let x = super::get_x_lparam(lparam as u32) as i32;
             let y = super::get_y_lparam(lparam as u32) as i32;
@@ -2085,6 +2091,15 @@ unsafe fn public_window_callback_inner(
                             })
                         },
                         PT_PEN => {
+                            // Use the newest frame only. Keep mouse leave tracking separate:
+                            // a pen should not synthesize mouse movement or a click.
+                            if std::ptr::eq(pointer_info, &pointer_infos[0]) {
+                                let inside = matches!(
+                                    get_pointer_move_kind(window, false, location.x, location.y),
+                                    PointerMoveKind::Enter
+                                );
+                                set_pen_in_client(window, userdata, inside);
+                            }
                             let mut pen_info = mem::MaybeUninit::uninit();
                             util::GET_POINTER_PEN_INFO.and_then(|GetPointerPenInfo| {
                                 match unsafe {
@@ -2151,6 +2166,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_KILLFOCUS => {
+            set_pen_in_client(window, userdata, false);
             let active_focus_changed = userdata.window_state_lock().set_focused(false);
             if active_focus_changed {
                 unsafe { lose_active_focus(window, userdata) };
@@ -2647,6 +2663,13 @@ enum PointerMoveKind {
     Leave,
     /// Pointer is inside the window or `GetClientRect` failed.
     None,
+}
+
+fn set_pen_in_client(window: HWND, userdata: &WindowData, inside: bool) {
+    let mut state = userdata.window_state_lock();
+    if state.mouse.cursor_flags().contains(CursorFlags::PEN_IN_CLIENT) != inside {
+        state.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::PEN_IN_CLIENT, inside)).ok();
+    }
 }
 
 fn get_pointer_move_kind(
