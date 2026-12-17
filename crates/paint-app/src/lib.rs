@@ -12913,6 +12913,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
 
+        let primary_down = ui.input(|i| i.pointer.primary_down());
         // Build freshly painted tiles before recording the canvas meshes.
         // Otherwise the first dab on a blank layer can miss this frame.
         if (pressed || primary_down || released) && (self.live.is_some() || released)
@@ -13287,7 +13288,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         if self.frame_stats.is_some() && self.tool == Tool::Brush && response.contains_pointer() {
-            if let Some(start) = ui.ctx().data_mut(|d| d.remove_temp::<Instant>(egui::Id::new("stroke_input_time"))) {
+            if let Some(start) = ui.ctx().data_mut(|d| d.remove_temp::<Option<Instant>>(egui::Id::new("stroke_input_time")).flatten()) {
                 eprintln!("brush frame={} hook_to_overlay_us={} pointer={pointer:?} down={primary_down} pending={} focused={}",
                     ui.ctx().cumulative_pass_nr(), start.elapsed().as_micros(), self.queue.len(), ui.input(|i| i.focused));
             }
@@ -15243,7 +15244,7 @@ impl eframe::App for PaintApp {
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.frame_stats.is_some() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })) {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), Instant::now()));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), Some(Instant::now())));
         }
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
