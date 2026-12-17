@@ -200,6 +200,7 @@ PSD (со слоями) = PSD (com camadas)
 [ Нет ] = [ Nenhum ]
 Кайма = Orla
 Двухцветный = Bicolor
+Выборочная коррекция цвета = Correção seletiva de cor
 Эффект = Efeito
 Ширина = Largura
 Сила = Intensidade

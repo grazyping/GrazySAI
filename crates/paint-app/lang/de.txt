@@ -200,6 +200,7 @@ PSD (со слоями) = PSD (mit Ebenen)
 [ Нет ] = [ Keine ]
 Кайма = Saum
 Двухцветный = Zweifarbig
+Выборочная коррекция цвета = Selektive Farbkorrektur
 Эффект = Effekt
 Ширина = Breite
 Сила = Stärke

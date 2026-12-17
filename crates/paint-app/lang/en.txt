@@ -200,6 +200,7 @@ PSD (со слоями) = PSD (with layers)
 Слой ниже = Layer Below
 [ Нет ] = [ None ]
 Кайма = Fringe
+Выборочная коррекция цвета = Selective color
 Двухцветный = Binary Color
 Эффект = Effect
 Ширина = Width

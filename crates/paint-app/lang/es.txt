@@ -200,6 +200,7 @@ PSD (со слоями) = PSD (con capas)
 [ Нет ] = [ Ninguno ]
 Кайма = Ribete
 Двухцветный = Bicolor
+Выборочная коррекция цвета = Corrección selectiva de color
 Эффект = Efecto
 Ширина = Anchura
 Сила = Intensidad

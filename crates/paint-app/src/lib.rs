@@ -453,6 +453,7 @@ struct RefImage {
 enum FilterKind {
     HueSaturation,
     BrightnessContrast,
+    SelectiveColor,
     GaussianBlur,
     /// «Резкость» и «Сильная резкость» (как в Clip Studio Paint) — без настроек.
     Sharpen,
@@ -493,6 +494,7 @@ enum FilterKind {
 fn filter_title(k: FilterKind) -> &'static str {
     match k {
         FilterKind::HueSaturation => tr("Тон и насыщенность"),
+        FilterKind::SelectiveColor => tr("Выборочная коррекция цвета"),
         FilterKind::BrightnessContrast => tr("Яркость и контраст"),
         FilterKind::GaussianBlur => tr("Размытие по Гауссу"),
         FilterKind::Sharpen => tr("Резкость"),
@@ -549,6 +551,10 @@ fn filter_result(f: &FilterDialog, w: u32, h: u32, color: Color32) -> paint_core
             } else {
                 map_pixels(&f.original, amount, |p| hs.apply(p))
             }
+        }
+        FilterKind::SelectiveColor => {
+            let adjust = |p| paint_core::filters::selective_color(p, &f.selective);
+            if plain { map_pixels_plain(&f.original, adjust) } else { map_pixels(&f.original, amount, adjust) }
         }
         FilterKind::BrightnessContrast => {
             let bc = f.bc;
@@ -675,6 +681,8 @@ struct FilterDialog {
     kind: FilterKind,
     hs: paint_core::filters::HueSaturation,
     bc: paint_core::filters::BrightnessContrast,
+    selective: [[i32; 4]; 9],
+    color_band: usize,
     levels: paint_core::filters::Levels,
     curve: paint_core::curve::PressureCurve,
     median_r: u32,
@@ -8272,6 +8280,8 @@ app.open_canvas_dialog(d == "resolution")
             kind,
             hs: Default::default(),
             bc: Default::default(),
+            selective: [[0; 4]; 9],
+            color_band: 0,
             levels: Default::default(),
             curve: Default::default(),
             median_r: 1,
@@ -9451,6 +9461,10 @@ app.open_canvas_dialog(d == "resolution")
                         self.open_filter(kind);
                         ui.close_menu();
                     }
+                }
+                if ui.add(menu_item("Выборочная коррекция цвета", "")).clicked() {
+                    self.open_filter(FilterKind::SelectiveColor);
+                    ui.close_menu();
                 }
                 // подменю — как в Clip Studio Paint
                 ui.menu_button_scrolled(menu_icons::label("Размытие"), |ui| {
@@ -13997,6 +14011,26 @@ impl PaintApp {
                             ui.label("");
                             ui.checkbox(&mut f.hs.colorize, tr("Окрасить"));
                             ui.end_row();
+                        }
+                        FilterKind::SelectiveColor => {
+                            ui.label("RGB");
+                            ui.horizontal(|ui| {
+                                for (i, rgb) in [[255,0,0], [255,255,0], [0,255,0], [0,255,255], [0,0,255],
+                                    [255,0,255], [255,255,255], [128,128,128], [0,0,0]].into_iter().enumerate() {
+                                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                                    ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                                    ui.painter().rect_stroke(rect, 2.0, if i == f.color_band {
+                                        egui::Stroke::new(3.0_f32, ui.visuals().selection.stroke.color)
+                                    } else { egui::Stroke::new(1.0_f32, Color32::GRAY) });
+                                    if response.clicked() { f.color_band = i; }
+                                }
+                            });
+                            ui.end_row();
+                            for (label, value) in ["C","M","Y","K"].into_iter().zip(&mut f.selective[f.color_band]) {
+                                ui.label(label);
+                                ch |= ui.add(egui::Slider::new(value, -100..=100).suffix("%")).changed();
+                                ui.end_row();
+                            }
                         }
                         FilterKind::BrightnessContrast => {
                             ui.label(tr("Яркость:"));
