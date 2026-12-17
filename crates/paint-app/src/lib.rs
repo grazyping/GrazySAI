@@ -6271,8 +6271,8 @@ app.open_canvas_dialog(d == "resolution")
             // в очереди и обновятся после подъёма пера; видимые изменения не ждут их.
             let defer_offscreen = self.live.is_some() && self.view_tiles.is_some()
                 && self.queue.iter().any(|&key| !self.near_view(key));
-            let use_gpu = self.gpu_race.wanted(self.queue.len());
-            let want = if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
+            let use_gpu = !budget.is_zero() && self.gpu_race.wanted(self.queue.len());
+            let want = if budget.is_zero() { threads.min(8) } else if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
             let mut scanned = self.queue.len();
             while batch.len() < want && scanned > 0 {
                 let Some(key) = self.queue.pop_front() else { break };
@@ -13058,6 +13058,23 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
 
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        static EARLY_TILES: OnceLock<bool> = OnceLock::new();
+        let early = *EARLY_TILES.get_or_init(|| std::env::var_os("PAINT_NO_EARLY_TILES").is_none());
+        let mut prepared = false;
+        // Build freshly painted tiles before recording the canvas meshes.
+        // Otherwise the first dab on a blank layer can miss this frame.
+        if early && (pressed || primary_down || released) && (self.live.is_some() || released)
+            && !self.queue.is_empty() && self.tool == Tool::Brush && response.contains_pointer() {
+            let started = Instant::now();
+            prepared = self.render_pending(Duration::ZERO);
+            if prepared {
+                ui.ctx().request_repaint();
+            }
+            if let Some(stats) = &self.frame_stats {
+                stats.borrow_mut().render += started.elapsed().as_secs_f32() * 1000.0;
+            }
+        }
         // Показ: только плитки, попавшие в окно.
         let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
         if !self.wrap_around {
@@ -13417,6 +13434,12 @@ app.open_canvas_dialog(d == "resolution")
                 let hr = Rect::from_center_size(c, Vec2::splat(7.0));
                 painter.rect_filled(hr, 0.0, Color32::WHITE);
                 painter.rect_stroke(hr, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
+            }
+        }
+        if self.frame_stats.is_some() && self.tool == Tool::Brush && response.contains_pointer() {
+            if let Some(start) = ui.ctx().data_mut(|d| d.remove_temp::<Option<Instant>>(egui::Id::new("stroke_input_time")).flatten()) {
+                eprintln!("brush frame={} hook_to_overlay_us={} pointer={pointer:?} down={primary_down} early={early} prepared={prepared} pending={} focused={}",
+                    ui.ctx().cumulative_pass_nr(), start.elapsed().as_micros(), self.queue.len(), ui.input(|i| i.focused));
             }
         }
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
@@ -15406,6 +15429,10 @@ impl eframe::App for PaintApp {
         }
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
+        if self.frame_stats.is_some() {
+            let sample = raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), sample.then(Instant::now)));
+        }
         if !ctx.wants_keyboard_input() {
             raw.events.retain(|e| match e {
                 egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
