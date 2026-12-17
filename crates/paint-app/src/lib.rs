@@ -3692,6 +3692,19 @@ app.open_canvas_dialog(d == "resolution")
             ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
         });
         sai_ui::row(ui, tr("Размер"), lw, true, |ui| {
+            ui.menu_button("▾", |ui| {
+                for sizes in [&[8, 10, 12, 14][..], &[16, 18, 20, 24, 28, 32], &[36, 48, 60, 72], &[96, 120, 144, 200]] {
+                    ui.horizontal(|ui| {
+                        for &size in sizes {
+                            if ui.selectable_label(self.text_size == size as f32, size.to_string()).clicked() {
+                                self.text_size = size as f32;
+                                ch = true;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            });
             ch |= ui.add(egui::DragValue::new(&mut self.text_size).range(1.0..=999.0).speed(0.5).suffix(" px")).changed();
         });
         sai_ui::row(ui, tr("Начертание"), lw, true, |ui| {
@@ -3702,6 +3715,15 @@ app.open_canvas_dialog(d == "resolution")
             ui.add(egui::TextEdit::singleline(&mut self.font_filter).hint_text(tr("Поиск")).desired_width(ui.available_width() - 4.0));
         });
         let fonts = sai2_text::system_fonts();
+        let language_key = ui.make_persistent_id("font_language");
+        let mut language = ui.data(|d| d.get_temp::<usize>(language_key)).unwrap_or_else(i18n::current);
+        egui::ComboBox::from_id_salt(language_key).selected_text(i18n::LANGS[language].1).show_ui(ui, |ui| {
+            for index in std::iter::once(i18n::current()).chain((0..i18n::LANGS.len()).filter(|&n| n != i18n::current())) {
+                if ui.selectable_value(&mut language, index, i18n::LANGS[index].1).changed() {
+                    ui.data_mut(|d| d.insert_temp(language_key, language));
+                }
+            }
+        });
         let f = self.font_filter.to_lowercase();
         // список, как у SAI: белый, имена в строку (длинные обрезаются)
         egui::Frame::none().stroke(egui::Stroke::new(1.0_f32, sai_ui::border())).fill(sai_ui::gray(255)).show(ui, |ui| {
@@ -3709,7 +3731,13 @@ app.open_canvas_dialog(d == "resolution")
                 ui.set_width(w - 4.0);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for name in fonts.iter().filter(|n| f.is_empty() || n.to_lowercase().contains(&f)) {
+                let (preferred, other): (Vec<_>, Vec<_>) = fonts.iter()
+                    .filter(|n| f.is_empty() || n.to_lowercase().contains(&f))
+                    .partition(|name| sai2_text::supports_sample(name, i18n::LANGS[language].0));
+                let split = preferred.len();
+                for (index, name) in preferred.into_iter().chain(other).enumerate() {
+                    if index == 0 && split > 0 { ui.strong(i18n::LANGS[language].1); }
+                    if index == split { ui.separator(); ui.strong("…"); }
                     let sel = *name == self.text_font;
                     let r = ui.add(egui::SelectableLabel::new(sel, egui::RichText::new(name).size(13.0))).on_hover_text(name);
                     if sel && self.font_scroll {
