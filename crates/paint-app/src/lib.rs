@@ -6153,8 +6153,8 @@ app.open_canvas_dialog(d == "resolution")
             // в очереди и обновятся после подъёма пера; видимые изменения не ждут их.
             let defer_offscreen = self.live.is_some() && self.view_tiles.is_some()
                 && self.queue.iter().any(|&key| !self.near_view(key));
-            let use_gpu = self.gpu_race.wanted(self.queue.len());
-            let want = if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
+            let use_gpu = !budget.is_zero() && self.gpu_race.wanted(self.queue.len());
+            let want = if budget.is_zero() { threads.min(8) } else if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
             let mut scanned = self.queue.len();
             while batch.len() < want && scanned > 0 {
                 let Some(key) = self.queue.pop_front() else { break };
@@ -12729,6 +12729,17 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
 
+        // Build freshly painted tiles before recording the canvas meshes.
+        // Otherwise the first dab on a blank layer can miss this frame.
+        if pressed && self.live.is_some() && !self.queue.is_empty() && self.tool == Tool::Brush && response.hovered() {
+            let started = Instant::now();
+            if self.render_pending(Duration::ZERO) {
+                ui.ctx().request_repaint();
+            }
+            if let Some(stats) = &self.frame_stats {
+                stats.borrow_mut().render += started.elapsed().as_secs_f32() * 1000.0;
+            }
+        }
         // Показ: только плитки, попавшие в окно.
         let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
         if !self.wrap_around {
