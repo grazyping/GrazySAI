@@ -25,7 +25,7 @@ pub enum Ask {
     /// Экспорт: расширение `png`, `jpg` или `psd`.
     Export(&'static str),
     /// Экспорт существующего файла (через системный диалог / SAF).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "используется в Android-меню файлового браузера"))]
+    #[cfg(target_os = "android")]
     ExportFile,
     /// Опорная картинка поверх холста.
     Reference,
@@ -207,6 +207,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
                 vec![*ext],
             )],
         ),
+        #[cfg(target_os = "android")]
         Ask::ExportFile => (tr("Экспорт"), vec![(tr("Все файлы").to_string(), vec!["*"])]),
     };
     let ctx = ctx.clone();

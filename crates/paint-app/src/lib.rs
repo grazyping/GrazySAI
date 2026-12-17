@@ -5766,7 +5766,7 @@ app.open_canvas_dialog(d == "resolution")
         self.viewer = Some((self.canvas.id, v));
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android private cache browser"))]
+    #[cfg(target_os = "android")]
     fn open_private_cache_viewer(&mut self) {
         let Some(dir) = file_viewer::saf_cache_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
@@ -5913,6 +5913,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.status = tr("Отмена").to_string();
             }
             (files::Answer::Unavailable, files::Ask::Tip) => self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти")),
+            #[cfg(target_os = "android")]
             (_, files::Ask::ExportFile) => {}
             (files::Answer::Cancelled, _) | (_, files::Ask::SavePlugin) | (_, files::Ask::OpenWasm) | (_, files::Ask::Watermark) => {}
         }
@@ -14552,8 +14553,6 @@ impl PaintApp {
         let (mut ok, mut cancel) = (false, false);
         #[cfg(target_os = "android")]
         let mut browse_cache = false;
-        #[cfg(not(target_os = "android"))]
-        let browse_cache = false;
         // Высота ограничена экраном + скролл: на низких разрешениях контент прокручивается,
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
         let screen_h = ctx.screen_rect().height();
@@ -14670,10 +14669,13 @@ impl PaintApp {
                 }
             });
         });
+        #[cfg(target_os = "android")]
         if browse_cache {
             self.open_private_cache_viewer();
             self.opts_edit = None;
-        } else if ok {
+            return;
+        }
+        if ok {
             self.gpu_race.set_backend(o.composite_backend);
             self.opts = o;
             paint_core::history_disk::set_ram_budget(o.history_mb as usize * (1 << 20));

@@ -71,6 +71,7 @@ pub struct FileViewer {
     /// SAF/системный диалог импорта из внешнего хранилища (только Browse).
     import: Option<files::Pending>,
     /// SAF/системный диалог экспорта файла (Android).
+    #[cfg(target_os = "android")]
     export: Option<(PathBuf, files::Pending)>,
     pub view: u8,
     pub sort: u8,
@@ -143,6 +144,7 @@ impl FileViewer {
         Self::new_scoped(mode, dir, name, bookmarks, false)
     }
 
+    #[cfg(target_os = "android")]
     pub fn new_private_cache(mode: Mode, dir: PathBuf, name: String, bookmarks: Vec<PathBuf>) -> Self {
         Self::new_scoped(mode, dir, name, bookmarks, true)
     }
@@ -205,6 +207,7 @@ impl FileViewer {
             private_cache,
             clipboard: None,
             import: None,
+            #[cfg(target_os = "android")]
             export: None,
             view: 0,
             sort: 0,
@@ -366,6 +369,7 @@ impl FileViewer {
     /// Показ окна; `Some` — выбор сделан или окно закрыто.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
         self.poll_import(ctx);
+        #[cfg(target_os = "android")]
         self.poll_export(ctx);
         self.take_ready(ctx);
         if self.thumbs.values().any(|t| matches!(t, Thumb::Loading)) {
@@ -414,14 +418,17 @@ impl FileViewer {
 
     /// Начать выбор файла через SAF (Android) или системный диалог (десктоп).
     fn start_import(&mut self, ctx: &egui::Context) {
-        if self.private_cache || self.import.is_some() || self.export.is_some() {
+        let busy = self.import.is_some();
+        #[cfg(target_os = "android")]
+        let busy = busy || self.export.is_some();
+        if self.private_cache || busy {
             return;
         }
         self.status.clear();
         self.import = Some(files::ask(files::Ask::Open, &self.dir.join("import"), ctx));
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android file browser export action"))]
+    #[cfg(target_os = "android")]
     fn start_export(&mut self, path: &Path, ctx: &egui::Context) {
         if self.private_cache
             || is_hidden_cache(false, saf_cache_dir().as_deref(), path)
@@ -444,6 +451,7 @@ impl FileViewer {
         }
     }
 
+    #[cfg(target_os = "android")]
     fn poll_export(&mut self, ctx: &egui::Context) {
         let answer = self.export.as_ref().and_then(|(_, p)| p.poll());
         if let Some(answer) = answer {
@@ -469,6 +477,7 @@ impl FileViewer {
         }
     }
 
+    #[cfg(target_os = "android")]
     fn finish_export(&mut self, src: &Path, answer: files::Answer) {
         match answer {
             files::Answer::Path(dest) => match export_file(src, &dest) {
@@ -628,10 +637,13 @@ impl FileViewer {
                         out = self.ok();
                     }
                 }
-                let show_import = (self.mode == Mode::Browse && !self.private_cache)
-                    || (self.mode == Mode::Open && cfg!(target_os = "android"));
+                let show_import = self.mode == Mode::Browse && !self.private_cache;
+                #[cfg(target_os = "android")]
+                let show_import = show_import || self.mode == Mode::Open;
                 if show_import {
-                    let busy = self.import.is_some() || self.export.is_some();
+                    let busy = self.import.is_some();
+                    #[cfg(target_os = "android")]
+                    let busy = busy || self.export.is_some();
                     if ui.add_enabled(!busy, egui::Button::new(tr("Импорт из внешнего хранилища"))).clicked() {
                         let ctx = ui.ctx().clone();
                         self.start_import(&ctx);
@@ -1214,6 +1226,7 @@ fn move_into(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+#[cfg(target_os = "android")]
 fn export_file(src: &Path, dest: &Path) -> Result<(), String> {
     let same = src.canonicalize().ok() == dest.canonicalize().ok();
     if !same {
@@ -1427,6 +1440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "android")]
     fn exporting_a_file_copies_it_to_the_chosen_destination() {
         let d = std::env::temp_dir().join(format!("grazysai-fv-export-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
