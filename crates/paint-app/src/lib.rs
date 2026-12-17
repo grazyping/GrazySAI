@@ -7524,9 +7524,9 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let size = (self.doc.width, self.doc.height);
-        if let Some(mut keys) = self.doc.undo() {
-            keys.extend(self.doc.update_puppets());
-            self.after_structure(keys);
+        let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
+        if let Some(keys) = self.doc.undo() {
+            self.after_history(active, keys);
         }
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
@@ -7541,15 +7541,32 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let size = (self.doc.width, self.doc.height);
-        if let Some(mut keys) = self.doc.redo() {
-            keys.extend(self.doc.update_puppets());
-            self.after_structure(keys);
+        let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
+        if let Some(keys) = self.doc.redo() {
+            self.after_history(active, keys);
         }
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
             self.invalidate_all();
         }
         self.sel_dirty = true;
+    }
+
+    fn after_history(&mut self, active: Option<u64>, mut keys: Vec<Key>) {
+        // A valid row index may now refer to a different layer. Only search
+        // the tree when the previous path no longer identifies our target.
+        if let Some(uid) = active {
+            if self.doc.layer(&self.selected).is_none_or(|l| l.uid != uid) {
+                if let Some(path) = self.doc.picked_roots(&std::collections::HashSet::from([uid])).pop() {
+                    self.selected = path;
+                } else {
+                    self.mask_edit = false;
+                }
+            }
+        }
+        keys.extend(self.doc.update_puppets());
+        self.after_structure(keys);
+        self.mask_edit &= layer_has_mask(&self.doc, &self.selected);
     }
 
     /// Соединить новую область с выделением и обновить показ.
@@ -17611,6 +17628,30 @@ mod input_tests {
         app.wrap_around = true;
         app.invalidate_all();
         assert_eq!(app.queue.len(), 39 * 55);
+    }
+
+    #[test]
+    fn history_tracks_active_layer_across_stack_and_folder_moves() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.push(Layer::folder("Folder", vec![Layer::new("Child")]));
+        app.selected = vec![0];
+        let active = app.doc.layers[0].uid;
+        app.layer_action(LayerAction::Up);
+        app.undo();
+        assert_eq!(app.doc.layer(&app.selected).unwrap().uid, active);
+        app.redo();
+        assert_eq!(app.selected, vec![1]);
+        app.selected = app.doc.move_layer_to(&[1], &[0], 0).unwrap().0;
+        app.undo();
+        assert_eq!(app.selected, vec![1]);
+        app.redo();
+        assert_eq!(app.selected, vec![0, 0]);
+        assert_eq!(app.doc.layer(&app.selected).unwrap().uid, active);
+        app.doc.new_mask(&app.selected);
+        app.mask_edit = true;
+        app.undo();
+        assert!(!app.mask_edit);
     }
 
     #[test]
