@@ -2,7 +2,7 @@
 
 [English](manual.en.md) | [Русский](manual.md) | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | **Español** | [Português](manual.pt.md) | [日本語](manual.ja.md) | [中文](manual.zh.md) | [한국어](manual.ko.md)
 
-GrazySAI es un programa de pintura modelado sobre PaintTool SAI 2: pinceles que mezclan pintura con el lienzo, capas, selecciones, reglas y lápices de tableta gráfica. También hace más: animación, deformación de marionetas, capas 3D y paneles que se acoplan como en Clip Studio. Funciona en Windows y Linux (también existen compilaciones para FreeBSD), abre y guarda archivos `.sai2` y lee archivos `.sai` de PaintTool SAI 1.
+GrazySAI es un programa de pintura modelado sobre PaintTool SAI 2: pinceles que mezclan pintura con el lienzo, capas, selecciones, reglas y lápices de tableta gráfica. También hace más: animación, deformación de marionetas, capas 3D y paneles que se acoplan como en Clip Studio. Funciona en Windows y Linux (también existen compilaciones para FreeBSD y Android), abre y guarda archivos `.sai2` y lee archivos `.sai` de PaintTool SAI 1.
 
 Si has pintado en SAI, la mayor parte de lo que sabes ya está en su sitio: “como en SAI” en el texto significa exactamente eso. Si no, no hay problema: “Los primeros diez minutos” lleva desde un lienzo vacío hasta una imagen guardada.
 
@@ -50,12 +50,21 @@ Si has pintado en SAI, la mayor parte de lo que sabes ya está en su sitio: “c
 
 Las compilaciones listas para usar están en la página [Releases](https://github.com/grazyping/GrazySAI/releases).
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). Abre el archivo en el dispositivo y confirma la instalación. Usa el selector de archivos del sistema para abrir y guardar dibujos.
 - **Windows**: descarga `GrazySAI-…-windows-x86_64.zip`, descomprímela y ejecuta `GrazySAI.exe`. No es necesaria instalación.
 - **Linux**: descarga `GrazySAI-…-linux-x86_64.tar.gz`, descomprímela y ejecuta `./GrazySAI` (puedes pasar un archivo: `./GrazySAI drawing.sai2`).
 
 Windows 7, 8 y FreeBSD tienen sus propias compilaciones en la misma página.
 
 Un archivo también puede abrirse arrastrándolo sobre la ventana.
+
+**Android · 1.5.1**
+
+Toca el lienzo con dos dedos para deshacer o con tres para rehacer. Mantén pulsado el lienzo para abrir la paleta rápida. Si usas un lápiz, puedes desactivar el dibujo con el dedo en los ajustes.
+
+**Ordenador · 1.5.1**
+
+Haz clic en los nombres de las capas con Ctrl para seleccionarlas individualmente o con Mayús para seleccionar un intervalo. Puedes deshacer en un solo paso cada operación de mover, reordenar, mostrar, ocultar o eliminar las capas seleccionadas. Mantén Ctrl+Alt y arrastra a la izquierda o a la derecha para cambiar el tamaño del pincel. Esc cancela el cambio.
 
 ### Actualizaciones
 

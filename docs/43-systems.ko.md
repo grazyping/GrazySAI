@@ -4,6 +4,14 @@
 
 GrazySAI가 어디서 동작하는지, 어떻게 빌드되는지, 무엇이 확인되었는지(2026년 10월).
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+기기에서 파일을 열고 설치를 승인하세요. 그림을 열고 저장할 때는 시스템 파일 선택기를 사용하세요.
+
+두 손가락으로 탭하면 실행을 취소하고 세 손가락으로 탭하면 다시 실행합니다. 캔버스를 길게 누르면 빠른 팔레트가 열립니다. 펜을 쓸 때는 설정에서 손가락 그리기를 끌 수 있습니다.
+
 ## 요약
 
 | 시스템 | 빌드 | 확인됨 |

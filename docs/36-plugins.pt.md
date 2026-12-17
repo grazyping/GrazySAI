@@ -11,6 +11,10 @@ O mais prático é escrever plugins na oficina **GrazySAI Studio** (aba «Plugin
 teste na imagem de amostra com erros por linha e o botão «Exportar para o GrazySAI» — o plugin
 aparece de imediato no menu do desenho aberto. Abaixo — como fazer o mesmo à mão.
 
+## Android · 1.5.1
+
+O navegador de plugins permite importar e exportar arquivos pelo seletor do Android (SAF). Use a área de transferência interna para copiar arquivos entre pastas. Exporte os arquivos que deseja manter antes de limpar o cache privado do aplicativo.
+
 ## O primeiro plugin em 10 minutos
 
 1. Crie uma pasta com dois arquivos.

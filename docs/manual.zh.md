@@ -2,7 +2,7 @@
 
 [English](manual.en.md) | [Русский](manual.md) | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | [日本語](manual.ja.md) | **中文** | [한국어](manual.ko.md)
 
-GrazySAI 是一款以 PaintTool SAI 2 为蓝本的绘画程序：具备与画布混合颜料的笔刷、图层、选区、标尺以及数位板与数位笔支持。它功能更丰富：支持动画、木偶变形、3D 图层，以及类似 Clip Studio 的可停靠面板。程序运行于 Windows 和 Linux（另有 FreeBSD 版本），可打开并保存 `.sai2` 文件，并兼容读取 PaintTool SAI 1 的 `.sai` 文件。
+GrazySAI 是一款以 PaintTool SAI 2 为蓝本的绘画程序：具备与画布混合颜料的笔刷、图层、选区、标尺以及数位板与数位笔支持。它功能更丰富：支持动画、木偶变形、3D 图层，以及类似 Clip Studio 的可停靠面板。程序运行于 Windows 和 Linux（另有 FreeBSD 和 Android 版本），可打开并保存 `.sai2` 文件，并兼容读取 PaintTool SAI 1 的 `.sai` 文件。
 
 如果您曾在 SAI 中绘画，那么您已知的绝大多数功能在此均能对应：“如 SAI 中”在文中即指此意。若您未曾使用过，亦无妨：“十分钟入门”将引导您从空白画布到保存完成的图片。
 
@@ -50,12 +50,21 @@ GrazySAI 是一款以 PaintTool SAI 2 为蓝本的绘画程序：具备与画布
 
 预编译构建版本可在 [Releases](https://github.com/grazyping/GrazySAI/releases) 页面获取。
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). 在设备上打开该文件并确认安装。使用系统文件选择器打开和保存作品。
 - **Windows**：下载 `GrazySAI-…-windows-x86_64.zip`，解压后运行 `GrazySAI.exe`。无需安装。
 - **Linux**：下载 `GrazySAI-…-linux-x86_64.tar.gz`，解压后运行 `./GrazySAI`（可传入文件：`./GrazySAI drawing.sai2`）。
 
 Windows 7、Windows 8 以及 FreeBSD 的构建版本亦在同一页面提供。
 
 文件亦可通过拖放至窗口的方式打开。
+
+**Android · 1.5.1**
+
+双指轻点可撤销，三指轻点可重做。长按画布可打开快捷调色板。使用手写笔时，可以在设置中关闭手指绘画。
+
+**电脑 · 1.5.1**
+
+按住 Ctrl 单击图层名称可以逐个选择，按住 Shift 单击可以连续选择多个图层。对所选图层执行的移动、排序、显示、隐藏或删除操作均可一步撤销。按住 Ctrl+Alt 左右拖动可调整笔刷大小，按 Esc 取消调整。
 
 ### 更新
 

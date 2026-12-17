@@ -10,6 +10,10 @@ The easiest place to write a plugin is the **GrazySAI Studio** workshop (the “
 templates, a test on a sample picture with errors by line, and an “Export to GrazySAI” button that puts the
 plugin into the menu of the running painting program at once. Below is how to do the same by hand.
 
+## Android · 1.5.1
+
+The plugin browser imports and exports files through the Android system picker (SAF). Use its internal clipboard to copy files between folders. Export files you want to keep before clearing the app’s private cache.
+
 ## A first plugin in 10 minutes
 
 1. Make a folder with two files.

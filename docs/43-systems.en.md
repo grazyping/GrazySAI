@@ -4,6 +4,14 @@
 
 Where GrazySAI runs, how it is built and what has been checked (October 2026).
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+Open the file on your device and confirm installation. Use the system file picker to open and save drawings.
+
+Tap with two fingers to undo or three to redo. Long-press the canvas to open the quick palette. You can disable finger drawing in Settings when using a stylus.
+
 ## Summary
 
 | System | Build | Checked |

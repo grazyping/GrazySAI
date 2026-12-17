@@ -4,6 +4,14 @@
 
 Dónde se ejecuta GrazySAI, cómo se compila y qué se ha comprobado (octubre de 2026).
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+Abre el archivo en el dispositivo y confirma la instalación. Usa el selector de archivos del sistema para abrir y guardar dibujos.
+
+Toca el lienzo con dos dedos para deshacer o con tres para rehacer. Mantén pulsado el lienzo para abrir la paleta rápida. Si usas un lápiz, puedes desactivar el dibujo con el dedo en los ajustes.
+
 ## Resumen
 
 | Sistema | Build | Comprobado |

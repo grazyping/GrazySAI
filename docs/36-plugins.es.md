@@ -12,6 +12,10 @@ preajustes, la prueba en la imagen de muestra con errores por línea y el botón
 GrazySAI» — el plugin aparece enseguida en el menú del dibujo abierto. Abajo — cómo hacer lo mismo a
 mano.
 
+## Android · 1.5.1
+
+El explorador de complementos permite importar y exportar archivos con el selector de Android (SAF). Usa el portapapeles interno para copiar archivos entre carpetas. Exporta los archivos que quieras conservar antes de vaciar la caché privada de la aplicación.
+
 ## El primer plugin en 10 minutos
 
 1. Crea una carpeta con dos archivos.

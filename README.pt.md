@@ -3,21 +3,21 @@
 [English](README.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | **Português** | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **Um programa de pintura gratuito para desenhar e animar, com uma sensação e um motor de
-pincéis modelado no PaintTool SAI 2.** Funciona no Windows e no Linux (e no FreeBSD),
+pincéis modelado no PaintTool SAI 2.** Funciona no Windows, Linux, FreeBSD e Android,
 trabalha com mesas gráficas e abre arquivos `.sai2` e lê arquivos `.sai` do PaintTool
-SAI 1. Versão 1.4.10.
+SAI 1. Versão 1.5.1.
 
 ![GrazySAI: a janela de pintura com o navegador, a roda de cores, as camadas e as ferramentas](docs/screenshot.png)
 
 ## Experimente em um minuto
 
-1. Abra a página de [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest)
-   e baixe o arquivo para o seu sistema.
-2. Descompacte-o e execute o programa. Não é preciso instalar nada.
+1. Abra [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) e escolha o arquivo para o seu sistema.
+2. No computador, descompacte o arquivo e execute o programa. No Android, instale o APK assinado.
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (o Windows 7 e 8 têm o seu próprio arquivo).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI`.
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
    - **FreeBSD**: um pacote `.pkg` ou um arquivo.
-3. Desenhe. Para abrir um desenho, arraste o arquivo para a janela.
+3. **Computador** — Desenhe. Para abrir um desenho, arraste o arquivo para a janela.
 
 O programa se atualiza sozinho pelo GitHub: quando uma nova versão sai, aparece um aviso
 discreto na barra de menus. A interface fala 10 idiomas e escolhe o seu automaticamente.

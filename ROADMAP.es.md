@@ -12,8 +12,12 @@ Versión completa · [English](ROADMAP.en.md) · [Русский](ROADMAP.md)
 - **1.3** — Biblioteca de pinceles, poses 3D y tabletas gráficas
 - **1.4** — Acciones automáticas, estilos de capa, línea de tiempo y animación de marionetas
 
+- **1.5.0** — Android con entrada táctil y lápiz. Mayor rapidez en selecciones, rellenos, lazo, degradados y transformaciones. Los trazos grandes de pincel y acuarela se procesan por partes. Exportación de hojas de sprites en PNG con metadatos JSON, actualización automática de AppImage y notas de versión en diez idiomas.
+- **[1.5.1](https://github.com/grazyping/GrazySAI/releases/tag/v1.5.1)** — Barra de herramientas móvil, menú compacto, paneles desplegables, rechazo de palma e importación de complementos mediante SAF. Operaciones con varias capas, tamaños de texto predefinidos y fuentes agrupadas por sistema de escritura. Mejoras en los iconos de color, el anclaje del zoom, el final de los trazos y la recuperación de archivos.
+
 ## Pendientes
 
+- [#126](https://github.com/grazyping/GrazySAI/issues/126) — Estamos comprobando los saltos del cursor al pasar del lápiz al ratón, la vibración del zoom y el retraso de los trazos.
 - [#117](https://github.com/grazyping/GrazySAI/issues/117) — Retardo en lienzos grandes y puntero del ratón visible al usar el lápiz
 - [#118](https://github.com/grazyping/GrazySAI/issues/118) — Retardo del lápiz en Windows 11 (Vulkan / DirectX 12) y eliminación de conjuntos de pinceles con confirmación
 - Aceleración por GPU del efecto de lente, el filtro de mediana y la rotación

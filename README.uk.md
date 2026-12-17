@@ -3,21 +3,20 @@
 [English](README.md) | [Русский](README.ru.md) | **Українська** | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **Безплатна програма для малювання та анімації з відчуттям і рушієм пензлів,
-створеним за зразком PaintTool SAI 2.** Вона працює під Windows і Linux (а також
-FreeBSD), підтримує графічні планшети, відкриває файли `.sai2` та читає файли
-`.sai` від PaintTool SAI 1. Версія 1.4.10.
+створеним за зразком PaintTool SAI 2.** Вона працює під Windows, Linux, FreeBSD та Android, підтримує графічні планшети, відкриває файли `.sai2` та читає файли
+`.sai` від PaintTool SAI 1. Версія 1.5.1.
 
 ![GrazySAI: вікно малювання з навігатором, колірним кругом, шарами та інструментами](docs/screenshot.png)
 
 ## Спробуйте за хвилину
 
-1. Відкрийте сторінку [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest)
-   і завантажте архів для своєї системи.
-2. Розпакуйте його та запустіть програму. Встановлювати нічого не потрібно.
+1. Відкрийте [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) і виберіть файл для своєї системи.
+2. На комп’ютері розпакуйте архів і запустіть програму. На Android установіть підписаний APK.
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (для Windows 7 та 8 — окремий архів).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI`.
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
    - **FreeBSD**: пакет `.pkg` або архів.
-3. Малюйте. Щоб відкрити малюнок, перетягніть файл на вікно.
+3. **Комп’ютер** — Малюйте. Щоб відкрити малюнок, перетягніть файл на вікно.
 
 Програма сама оновлюється з GitHub: коли виходить нова версія, у рядку меню
 з'являється тихе сповіщення. Інтерфейс розмовляє 10 мовами і автоматично

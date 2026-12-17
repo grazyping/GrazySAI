@@ -4,6 +4,14 @@
 
 Où GrazySAI fonctionne, comment il est construit et ce qui a été vérifié (octobre 2026).
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+Ouvrez le fichier sur votre appareil et confirmez l’installation. Utilisez le sélecteur de fichiers du système pour ouvrir et enregistrer vos dessins.
+
+Touchez la toile avec deux doigts pour annuler ou trois pour rétablir. Un appui long ouvre la palette rapide. Si vous utilisez un stylet, vous pouvez désactiver le dessin au doigt dans les paramètres.
+
 ## Résumé
 
 | Système | Build | Vérifié |

@@ -12,6 +12,10 @@ Am praktischsten ist es, Plugins in der Werkstatt **GrazySAI Studio** zu schreib
 Schaltfläche «Export nach GrazySAI» — das Plugin erscheint sofort im Menü des geöffneten Bildes.
 Unten — wie man dasselbe von Hand macht.
 
+## Android · 1.5.1
+
+Der Plugin-Browser importiert und exportiert Dateien über die Android-Dateiauswahl (SAF). Über die interne Zwischenablage können Sie Dateien zwischen Ordnern kopieren. Exportieren Sie wichtige Dateien, bevor Sie den privaten App-Cache leeren.
+
 ## Das erste Plugin in 10 Minuten
 
 1. Erstellen Sie einen Ordner mit zwei Dateien.

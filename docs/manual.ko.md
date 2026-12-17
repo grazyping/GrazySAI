@@ -2,7 +2,7 @@
 
 [English](manual.en.md) | [Русский](manual.md) | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | [日本語](manual.ja.md) | [中文](manual.zh.md) | **한국어**
 
-GrazySAI 는 PaintTool SAI 2 를 모방한 그림 프로그램입니다: 캔버스와 물감을 섞는 브러시, 레이어, 선택, 자, 그래픽 태블릿 펜 등을 제공합니다. 더 많은 기능을 수행합니다: 애니메이션, 퍼펫 변형, 3D 레이어, Clip Studio 와 같은 도킹 패널입니다. Windows 와 Linux 에서 실행되며 (FreeBSD 빌드도 존재함), `.sai2` 파일을 열고 저장하며, PaintTool SAI 1 의 `.sai` 파일을 읽습니다.
+GrazySAI 는 PaintTool SAI 2 를 모방한 그림 프로그램입니다: 캔버스와 물감을 섞는 브러시, 레이어, 선택, 자, 그래픽 태블릿 펜 등을 제공합니다. 더 많은 기능을 수행합니다: 애니메이션, 퍼펫 변형, 3D 레이어, Clip Studio 와 같은 도킹 패널입니다. Windows 와 Linux 에서 실행되며 (FreeBSD 및 Android 빌드도 존재함), `.sai2` 파일을 열고 저장하며, PaintTool SAI 1 의 `.sai` 파일을 읽습니다.
 
 SAI 에서 그림을 그렸다면, 알고 있는 대부분의 기능이 그대로 있습니다: 텍스트에 “SAI 와 같이(SAI와 동일하게)”라고 쓰인 것은 정확히 그 뜻입니다. 그렇지 않다면 걱정하지 마세요: “처음 10분 동안 그려 보기” 섹션은 빈 캔버스에서 저장된 그림까지 안내합니다.
 
@@ -50,12 +50,21 @@ SAI 에서 그림을 그렸다면, 알고 있는 대부분의 기능이 그대�
 
 준비된 빌드는 [Releases](https://github.com/grazyping/GrazySAI/releases) 페이지에서 다운로드할 수 있습니다.
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). 기기에서 파일을 열고 설치를 승인하세요. 그림을 열고 저장할 때는 시스템 파일 선택기를 사용하세요.
 - **Windows**: `GrazySAI-…-windows-x86_64.zip` 을 다운로드하여 압축을 풀고 `GrazySAI.exe` 를 실행하세요. 설치 불필요.
 - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` 을 다운로드하여 압축을 풀고 `./GrazySAI` 를 실행하세요 (파일을 전달할 수 있음: `./GrazySAI drawing.sai2`).
 
 Windows 7, 8 과 FreeBSD 는 같은 페이지에 전용 빌드가 있습니다.
 
 파일을 창 위에 드래그 앤 드롭하면 열 수도 있습니다.
+
+**Android · 1.5.1**
+
+두 손가락으로 탭하면 실행을 취소하고 세 손가락으로 탭하면 다시 실행합니다. 캔버스를 길게 누르면 빠른 팔레트가 열립니다. 펜을 쓸 때는 설정에서 손가락 그리기를 끌 수 있습니다.
+
+**컴퓨터 · 1.5.1**
+
+Ctrl을 누른 채 레이어 이름을 클릭하면 개별 레이어를, Shift를 누른 채 클릭하면 연속된 레이어를 선택합니다. 선택한 레이어의 이동, 순서 변경, 표시 전환, 삭제는 각각 한 번에 취소할 수 있습니다. Ctrl+Alt를 누르고 좌우로 드래그하면 브러시 크기가 바뀝니다. Esc로 변경을 취소하세요.
 
 ### 업데이트
 

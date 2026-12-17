@@ -3,19 +3,20 @@
 **English** | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **A free painting program for drawing and animation, with a feel and a brush engine modelled
-on PaintTool SAI 2.** It runs on Windows and Linux (and FreeBSD), works with graphics tablets and opens
+on PaintTool SAI 2.** It runs on Windows, Linux, FreeBSD and Android, works with graphics tablets and opens
 `.sai2` files and reads PaintTool SAI 1 `.sai` files. Version 1.5.1.
 
 ![GrazySAI: the painting window with the navigator, color wheel, layers and tools](docs/screenshot.png)
 
 ## Try it in a minute
 
-1. Open the [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) page and download the archive for your system.
-2. Unpack it and run the program. Nothing needs to be installed.
+1. Open [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) and choose the file for your system.
+2. On desktop, unpack the archive and run the program. On Android, install the signed APK.
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (Windows 7 and 8 have their own archive).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI`.
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
    - **FreeBSD**: a `.pkg` package or an archive.
-3. Draw. To open a drawing, drop the file onto the window.
+3. On desktop, drop a drawing onto the window. On Android, open it with the system file picker.
 
 The program updates itself from GitHub: a quiet notice appears in the menu bar when a new version is out.
 The interface speaks 10 languages and picks yours automatically.

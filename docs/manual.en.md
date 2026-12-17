@@ -2,7 +2,7 @@
 
 **English** | [Русский](manual.md) | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | [日本語](manual.ja.md) | [中文](manual.zh.md) | [한국어](manual.ko.md)
 
-GrazySAI is a painting program modelled on PaintTool SAI 2: brushes that mix paint with the canvas, layers, selections, rulers, graphics-tablet pens. It also does more: animation, puppet deformation, 3D layers, and panels that dock like in Clip Studio. It runs on Windows and Linux (FreeBSD builds exist too), opens and saves `.sai2` files, and reads PaintTool SAI 1 `.sai` files.
+GrazySAI is a painting program modelled on PaintTool SAI 2: brushes that mix paint with the canvas, layers, selections, rulers, graphics-tablet pens. It also does more: animation, puppet deformation, 3D layers, and panels that dock like in Clip Studio. It runs on Windows and Linux (FreeBSD and Android builds exist too), opens and saves `.sai2` files, and reads PaintTool SAI 1 `.sai` files.
 
 If you have painted in SAI, most of what you know is in place: “as in SAI” in the text means exactly that. If you haven't, no problem: “The first ten minutes” leads from an empty canvas to a saved picture.
 
@@ -47,6 +47,7 @@ If you have painted in SAI, most of what you know is in place: “as in SAI” i
 
 Ready builds are on the [Releases](https://github.com/grazyping/GrazySAI/releases) page.
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). Open the file on your device and confirm installation. Use the system file picker to open and save drawings.
 - **Windows**: download `GrazySAI-…-windows-x86_64.zip`, unpack it, run `GrazySAI.exe`. No
   installation is needed.
 - **Linux**: download `GrazySAI-…-linux-x86_64.tar.gz`, unpack it, run `./GrazySAI` (you can pass a
@@ -55,6 +56,14 @@ Ready builds are on the [Releases](https://github.com/grazyping/GrazySAI/release
 Windows 7 and 8 and FreeBSD have their own builds on the same page.
 
 A file can also be opened by dropping it onto the window.
+
+**Android · 1.5.1**
+
+Tap with two fingers to undo or three to redo. Long-press the canvas to open the quick palette. You can disable finger drawing in Settings when using a stylus.
+
+**Desktop · 1.5.1**
+
+Ctrl-click layer names to select individual layers or Shift-click to select a range. Moving, reordering, changing visibility or deleting the selected layers takes one undo step per operation. Hold Ctrl+Alt and drag left or right to resize the brush. Press Esc to cancel.
 
 ### Updating
 
