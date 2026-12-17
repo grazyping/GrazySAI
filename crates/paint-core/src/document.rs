@@ -1840,6 +1840,14 @@ impl Document {
         };
         // слитый в нижний слой уходит, и в папке анимации его кадры — пустые, как при удалении
         let mut ops = if keep_upper { Vec::new() } else { self.cel_leaves(path) };
+        // SAI2 writes vector payloads instead of raster tiles. Replace stale
+        // payloads in the same undo step as the pixels they used to describe.
+        if lower.vector.is_some() {
+            ops.push(Op::Vector { path: below.clone(), vector: None });
+        }
+        if keep_upper && upper.vector.is_some() {
+            ops.push(Op::Vector { path: path.to_vec(), vector: None });
+        }
         ops.push(Op::Tiles { path: below.clone(), tiles });
         if lower_masked {
             ops.push(Op::Mask { path: below.clone(), mask: None });

@@ -707,3 +707,55 @@ fn encode_intg_reference(rgba: &[u8], w: usize, h: usize, planes: usize) -> Vec<
         }
     }
 }
+
+#[test]
+fn combining_with_text_keeps_raster_edits_after_reopening() {
+    use crate::sai2_text::{self, TextLayer, TextRun};
+    use paint_core::{layer::VectorData, pixel::from_rgba8};
+
+    let text = TextLayer::new(1.0, 1.0, TextRun {
+        font: "Arial".into(), size: 12.0, color: [0; 3], style: 0, text: "A".into(),
+    });
+    let red = from_rgba8([255, 0, 0, 255]);
+    for transfer in [false, true] {
+        let mut doc = Document::new(64, 64);
+        doc.add_layer("Upper");
+        doc.layers[0].vector = Some(VectorData { kind: *b"text", raw: sai2_text::to_bytes(&text) });
+        sai2_text::render(&text, &mut doc.layers[0].pixels);
+        doc.layers[1].pixels.set(60, 60, red);
+        if transfer {
+            doc.transfer_down(&[1]).unwrap();
+        } else {
+            doc.merge_down(&[1]).unwrap();
+        }
+        assert_eq!(doc.layers[0].pixels.get(60, 60), red);
+        let path = std::env::temp_dir().join(format!("gs-merge-{}-{transfer}.sai2", std::process::id()));
+        save(&doc, &path).unwrap();
+        let loaded = crate::sai2_doc::load(&path).unwrap().document;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded.layers[0].pixels.get(60, 60), red);
+        doc.undo().unwrap();
+        assert!(doc.layers[0].vector.is_some());
+        assert_eq!(doc.layers[1].pixels.get(60, 60), red);
+        doc.redo().unwrap();
+        assert!(doc.layers[0].vector.is_none());
+    }
+}
+
+#[test]
+fn transfer_clears_source_vector_until_undo() {
+    use paint_core::{layer::VectorData, pixel::from_rgba8};
+
+    let mut doc = Document::new(32, 32);
+    doc.add_layer("Shape");
+    doc.layers[1].vector = Some(VectorData { kind: *b"shap", raw: vec![1, 2] });
+    let red = from_rgba8([255, 0, 0, 255]);
+    doc.layers[1].pixels.set(4, 4, red);
+    doc.transfer_down(&[1]).unwrap();
+    assert!(doc.layers[1].vector.is_none());
+    assert_eq!(doc.layers[1].pixels.get(4, 4)[3], 0);
+    assert_eq!(doc.layers[0].pixels.get(4, 4), red);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers[1].vector.as_ref().unwrap().raw, [1, 2]);
+    assert_eq!(doc.layers[1].pixels.get(4, 4), red);
+}
