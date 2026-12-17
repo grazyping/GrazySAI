@@ -12915,7 +12915,8 @@ app.open_canvas_dialog(d == "resolution")
 
         // Build freshly painted tiles before recording the canvas meshes.
         // Otherwise the first dab on a blank layer can miss this frame.
-        if pressed && self.live.is_some() && !self.queue.is_empty() && self.tool == Tool::Brush && response.hovered() {
+        if (pressed || primary_down || released) && (self.live.is_some() || released)
+            && !self.queue.is_empty() && self.tool == Tool::Brush && response.contains_pointer() {
             let started = Instant::now();
             if self.render_pending(Duration::ZERO) {
                 ui.ctx().request_repaint();
@@ -13283,6 +13284,12 @@ app.open_canvas_dialog(d == "resolution")
                 let hr = Rect::from_center_size(c, Vec2::splat(7.0));
                 painter.rect_filled(hr, 0.0, Color32::WHITE);
                 painter.rect_stroke(hr, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
+            }
+        }
+        if self.frame_stats.is_some() && self.tool == Tool::Brush && response.contains_pointer() {
+            if let Some(start) = ui.ctx().data_mut(|d| d.remove_temp::<Instant>(egui::Id::new("stroke_input_time"))) {
+                eprintln!("brush frame={} hook_to_overlay_us={} pointer={pointer:?} down={primary_down} pending={} focused={}",
+                    ui.ctx().cumulative_pass_nr(), start.elapsed().as_micros(), self.queue.len(), ui.input(|i| i.focused));
             }
         }
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
@@ -15235,6 +15242,9 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.frame_stats.is_some() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. })) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("stroke_input_time"), Instant::now()));
+        }
         // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
         // переводит ими фокус по кнопкам
         if !ctx.wants_keyboard_input() {
