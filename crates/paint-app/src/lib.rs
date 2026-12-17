@@ -8117,14 +8117,14 @@ app.open_canvas_dialog(d == "resolution")
             p.image(tex, original, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         let ink = Color32::from_rgb(40, 150, 255);
-        p.rect_stroke(frame, 0.0, egui::Stroke::new(2.0, ink));
+        p.rect_stroke(frame, 0.0, egui::Stroke::new(2.0_f32, ink));
         for y in -1..=1 {
             for x in -1..=1 {
                 if (x, y) == (0, 0) { continue; }
                 let center = frame.center() + Vec2::new(x as f32, y as f32) * frame.size() * 0.5;
                 let grip = Rect::from_center_size(center, Vec2::splat(10.0));
                 p.rect_filled(grip, 1.0, ink);
-                p.rect_stroke(grip, 1.0, egui::Stroke::new(1.0, Color32::WHITE));
+                p.rect_stroke(grip, 1.0, egui::Stroke::new(1.0_f32, Color32::WHITE));
                 let handle = ui.interact(grip.intersect(area), id.with((x,y)), egui::Sense::drag());
                 if handle.dragged() {
                     let delta = handle.drag_delta() / scale;
@@ -14136,6 +14136,10 @@ impl PaintApp {
         }
         let mut apply = None;
         let mut close = false;
+        if self.canvas_dialog.as_ref().is_some_and(|d| !d.resample) && (self.nav.is_none() || !self.nav_dirty.is_empty()) {
+            let scale = self.nav.as_ref().map_or_else(|| 192.0 / self.doc.width.max(self.doc.height).max(1) as f32, |n| n.0);
+            self.update_nav(ctx, scale);
+        }
         if let Some(d) = self.canvas_dialog.as_mut() {
             let (w, h) = (self.doc.width, self.doc.height);
             let mut open = true;
@@ -14203,7 +14207,7 @@ impl PaintApp {
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if ui.button("OK").clicked() || (!ctx.wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                             apply = Some((d.resample, d.size, d.mode, d.anchor, d.shift));
                         }
                         if ui.button(tr("Отмена")).clicked() {
@@ -14211,8 +14215,9 @@ impl PaintApp {
                         }
                     });
                 });
-            if !open {
+            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
+                apply = None;
             }
         }
         if let Some(d) = &self.canvas_dialog {
