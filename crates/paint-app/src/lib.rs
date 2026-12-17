@@ -1321,6 +1321,7 @@ fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4
 }
 
 struct MoveDrag {
+    others: Vec<MoveDrag>,
     path: Vec<usize>,
     start: Vec2,
     original: paint_core::tile::ColorMap,
@@ -7727,18 +7728,36 @@ app.open_canvas_dialog(d == "resolution")
         if self.tool == Tool::Move && self.text_edit.is_some() {
             self.finish_text(true);
         }
-        let Some(layer) = self.doc.layer(&self.selected) else { return };
+        let paths = if self.picked_layers.len() > 1 {
+            self.doc.picked_roots(&self.picked_layers)
+        } else {
+            vec![self.selected.clone()]
+        };
+        // Prepare every snapshot before changing the first pixel.
+        let mut group = Vec::new();
+        for path in paths {
+            let Some(drag) = self.prepare_move(&path, at) else { return };
+            group.push(drag);
+        }
+        if let Some(mut drag) = group.pop() {
+            drag.others = group;
+            self.move_drag = Some(drag);
+        }
+    }
+
+    fn prepare_move(&mut self, path: &[usize], at: Vec2) -> Option<MoveDrag> {
+        let Some(layer) = self.doc.layer(path) else { return None };
         let text = layer.vector.as_ref().filter(|v| &v.kind == b"text" && paint_formats::sai2_text::parse(&v.raw).is_some());
         let text_movable = text.is_some() && !layer.lock_move && !layer.lock_all && layer.scene3d.is_none();
         if layer.children.is_some() || !layer.visible || !(layer.movable() || text_movable) {
             self.status = String::from(tr("Двигать можно видимый обычный или текстовый слой без запрета перемещения"));
-            return;
+            return None;
         }
         if text.is_some() && !self.doc.selection.is_empty() {
             self.status = String::from(tr("Для перемещения текста сначала снимите выделение"));
-            return;
+            return None;
         }
-        let fast = self.selected == [0] && self.doc.layers.len() == 1
+        let fast = path == [0] && self.doc.layers.len() == 1
             && self.doc.background == Some([255, 255, 255]) && self.doc.selection.is_empty()
             && layer.mode == BlendMode::Normal && layer.opacity == 1.0 && !layer.clipping
             && layer.mask.is_none() && layer.paper.is_none() && layer.effect.is_none()
@@ -7750,23 +7769,32 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             [false; 4]
         };
-        self.move_drag = Some(MoveDrag {
-            path: self.selected.clone(),
+        Some(MoveDrag {
+            others: Vec::new(),
+            path: path.to_vec(),
             start: at,
             // До подтверждения быстрого сдвига исходник остаётся в документе.
             original: if fast { Default::default() } else { layer.pixels.clone_parallel() },
             outside,
             destination_view: self.view_tiles,
             original_vector: text.cloned(),
-            orig_mask: self.doc.mask_snapshot(&self.selected),
+            orig_mask: self.doc.mask_snapshot(path),
             orig_sel: self.doc.selection.clone(),
             offset: (0, 0),
             fast,
-        });
+        })
     }
 
     fn update_move(&mut self, at: Vec2) {
-        let Some(d) = self.move_drag.as_mut() else { return };
+        let Some(mut drag) = self.move_drag.take() else { return };
+        for other in &mut drag.others {
+            self.update_one_move(other, at);
+        }
+        self.update_one_move(&mut drag, at);
+        self.move_drag = Some(drag);
+    }
+
+    fn update_one_move(&mut self, d: &mut MoveDrag, at: Vec2) {
         let off = ((at.x - d.start.x).round() as i32, (at.y - d.start.y).round() as i32);
         if off == d.offset {
             return;
@@ -7815,11 +7843,9 @@ app.open_canvas_dialog(d == "resolution")
             let keys: Vec<_> = d.original.tiles.keys().chain(layer.pixels.tiles.keys()).copied().collect();
             self.invalidate_move(keys);
         }
-        if let Some(vector) = d.original_vector {
-            self.doc.move_commit_vector(&d.path, d.original, d.orig_mask, d.orig_sel, vector);
-        } else {
-            self.doc.move_commit(&d.path, d.original, d.orig_mask, d.orig_sel);
-        }
+        let mut group = std::mem::take(&mut d.others);
+        group.push(d);
+        self.doc.commit_moves(group.into_iter().map(|m| (m.path, m.original, m.orig_mask, m.orig_sel, m.original_vector)));
         self.thumbs.clear();
         self.dirty = true;
     }
@@ -8357,6 +8383,12 @@ app.open_canvas_dialog(d == "resolution")
     /// двигают только его рамку, без выделения — слой; Ctrl+стрелки (Cut & Nudge) вырезают
     /// выделенное и двигают вместе с рамкой, без выделения — слой. Shift — шаг 10 px.
     fn nudge(&mut self, dx: i32, dy: i32, cut: bool) {
+        if self.picked_layers.len() > 1 && self.doc.selection.is_empty() {
+            self.begin_move(Vec2::ZERO);
+            self.update_move(Vec2::new(dx as f32, dy as f32));
+            self.end_move();
+            return;
+        }
         if !cut && !self.doc.selection.is_empty() {
             self.doc.nudge_selection(dx, dy);
             self.sel_dirty = true;
@@ -8543,6 +8575,18 @@ app.open_canvas_dialog(d == "resolution")
                 *p.last_mut().unwrap_or(&mut 0) += 1;
                 Some((p, keys))
             }
+            LayerAction::Delete if self.picked_layers.len() > 1 => self.doc.delete_picked(&self.picked_layers),
+            LayerAction::Up | LayerAction::Down if self.picked_layers.len() > 1 => {
+                let roots = self.doc.picked_roots(&self.picked_layers);
+                roots.first().and_then(|first| {
+                    let (i, parent) = first.split_last()?;
+                    if !roots.iter().all(|p| p.split_last().unwrap().1 == parent) { return None; }
+                    let at = if matches!(action, LayerAction::Up) {
+                        roots.last()?.last()? + 2
+                    } else { i.checked_sub(1)? };
+                    self.doc.move_picked_to(&self.picked_layers, parent, at)
+                })
+            }
             LayerAction::Delete => {
                 let keys = self.doc.delete_layer(&path);
                 Some((path.clone(), keys))
@@ -8556,7 +8600,10 @@ app.open_canvas_dialog(d == "resolution")
         match result {
             Some((p, keys)) => {
                 self.selected = p;
+                let keep = matches!(action, LayerAction::Up | LayerAction::Down) && self.picked_layers.len() > 1;
+                let picked = keep.then(|| std::mem::take(&mut self.picked_layers));
                 self.after_structure(keys);
+                if let Some(ids) = picked { self.picked_layers = ids; }
             }
             None => self.status = String::from(tr("С этим слоем так нельзя (нужен обычный слой и обычный слой под ним)")),
         }
@@ -11777,8 +11824,15 @@ app.open_canvas_dialog(d == "resolution")
         if self.filter.is_some() {
             self.finish_filter(true);
         }
-        match self.doc.move_layer_to(&from, &parent, index) {
+        let group = self.picked_layers.len() > 1 && self.doc.layer(&from).is_some_and(|l| self.picked_layers.contains(&l.uid));
+        let result = if group {
+            self.doc.move_picked_to(&self.picked_layers, &parent, index)
+        } else {
+            self.doc.move_layer_to(&from, &parent, index)
+        };
+        match result {
             Some((path, _)) => {
+                if !group { self.picked_layers.clear(); }
                 self.selected = path;
                 self.thumbs.clear();
                 true
@@ -16907,6 +16961,49 @@ mod input_tests {
             println!("length {length} width {size} median {:?} release {:?}", times[4], t.elapsed());
             assert_eq!(app.doc.undo_steps(), 1);
         }
+    }
+
+    #[test]
+    fn picked_stack_steps_keep_selection() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.doc.add_layer("C");
+        app.selected = vec![0];
+        app.picked_layers = app.doc.layers[..2].iter().map(|l| l.uid).collect();
+        let top = app.doc.layers[2].uid;
+        app.layer_action(LayerAction::Up);
+        assert_eq!(app.doc.layers[0].uid, top);
+        assert_eq!(app.picked_layers.len(), 2);
+        app.layer_action(LayerAction::Down);
+        assert_eq!(app.doc.layers[2].uid, top);
+    }
+
+    #[test]
+    fn picked_move_is_atomic() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        for l in &mut app.doc.layers {
+            app.picked_layers.insert(l.uid);
+            l.pixels.set(3, 4, red);
+        }
+        app.doc.layers[1].lock_move = true;
+        app.begin_move(Vec2::ZERO);
+        assert!(app.move_drag.is_none());
+        app.doc.layers[1].lock_move = false;
+        app.nudge(5, 2, false);
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(8, 6) == red));
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(3, 4) == red));
+        app.doc.redo().unwrap();
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(8, 6) == red));
+        app.layer_action(LayerAction::Delete);
+        assert!(app.doc.layers.is_empty());
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers.len(), 2);
     }
 
     #[test]

@@ -193,6 +193,77 @@ impl TransformSource {
 }
 
 impl Document {
+    /// Walk in stack order. Moving a folder already moves its descendants.
+    pub fn picked_roots(&self, ids: &std::collections::HashSet<u64>) -> Vec<Vec<usize>> {
+        fn visit(rows: &[Layer], ids: &std::collections::HashSet<u64>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            for (i, layer) in rows.iter().enumerate() {
+                path.push(i);
+                if ids.contains(&layer.uid) {
+                    out.push(path.clone());
+                } else if let Some(children) = &layer.children {
+                    visit(children, ids, path, out);
+                }
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        visit(&self.layers, ids, &mut Vec::new(), &mut out);
+        out
+    }
+
+    pub fn delete_picked(&mut self, ids: &std::collections::HashSet<u64>) -> Option<(Vec<usize>, Vec<Key>)> {
+        let roots = self.picked_roots(ids);
+        let first = roots.first()?.clone();
+        if roots.iter().any(|p| self.layer(p).is_none_or(|l| l.lock_all)) { return None; }
+        let mut undo = Vec::new();
+        let mut keys = Vec::new();
+        // Compute cel changes against the updated timeline after each removal.
+        for path in roots.into_iter().rev() {
+            let mut ops = self.cel_leaves(&path);
+            ops.push(Op::Remove { path });
+            let (back, changed) = self.apply_entry(ops);
+            undo.extend(back.into_iter().rev());
+            keys.extend(changed);
+        }
+        undo.reverse();
+        self.push_raw(undo);
+        Some((first, keys))
+    }
+
+    pub fn move_picked_to(&mut self, ids: &std::collections::HashSet<u64>, parent: &[usize], index: usize)
+        -> Option<(Vec<usize>, Vec<Key>)>
+    {
+        let roots = self.picked_roots(ids);
+        let len = if parent.is_empty() { self.layers.len() } else { self.layer(parent)?.children.as_ref()?.len() };
+        if roots.is_empty() || index > len { return None; }
+        let mut dst = parent.to_vec();
+        let mut at = index;
+        for path in &roots {
+            let (i, src) = path.split_last()?;
+            let layer = self.layer(path)?;
+            if parent.starts_with(path) || layer.lock_all || layer.lock_move { return None; }
+            if src != parent && [src, parent].iter().any(|p| self.layer(p).is_some_and(|l| l.anim.is_some())) {
+                return None;
+            }
+            // Compare against original paths, accumulate shifts in the destination.
+            if src == parent && *i < index { at -= 1; }
+            if parent.starts_with(src) && parent.get(src.len()).is_some_and(|n| n > i) {
+                dst[src.len()] -= 1;
+            }
+        }
+        let mut ops: Vec<_> = roots.iter().rev().map(|p| Op::Remove { path: p.clone() }).collect();
+        let mut changed = false;
+        for (k, src) in roots.iter().enumerate() {
+            let mut path = dst.clone();
+            path.push(at + k);
+            changed |= path != *src;
+            ops.push(Op::Insert { path, layer: Box::new(self.layer(src)?.clone()) });
+        }
+        if !changed { return None; }
+        dst.push(at);
+        Some((dst, self.perform(ops)))
+    }
+
     /// Change all picked rows in one undoable transaction.
     pub fn set_picked_visibility(&mut self, ids: &std::collections::HashSet<u64>, visible: bool) {
         fn visit(rows: &[Layer], path: &mut Vec<usize>, ids: &std::collections::HashSet<u64>, visible: bool, ops: &mut Vec<Op>) {
@@ -839,15 +910,27 @@ impl Document {
         self.move_commit_inner(path, original, orig_mask, orig_sel, Some(original_vector));
     }
 
-    fn move_commit_inner(&mut self, path: &[usize], mut original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection, original_vector: Option<crate::layer::VectorData>) {
-        let Some(layer) = self.layer(path) else { return };
+    fn move_commit_inner(&mut self, path: &[usize], original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection, original_vector: Option<crate::layer::VectorData>) {
+        let ops = self.move_ops(path, original, orig_mask, orig_sel, original_vector);
+        if !ops.is_empty() { self.push(ops); }
+    }
+
+    pub fn commit_moves(&mut self, moves: impl Iterator<Item = (Vec<usize>, ColorMap, Option<MaskMap>, Selection, Option<crate::layer::VectorData>)>) {
+        let ops: Vec<_> = moves.flat_map(|(path, pixels, mask, sel, vector)| {
+            self.move_ops(&path, pixels, mask, sel, vector)
+        }).collect();
+        if !ops.is_empty() { self.push(ops); }
+    }
+
+    fn move_ops(&self, path: &[usize], mut original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection, original_vector: Option<crate::layer::VectorData>) -> Vec<Op> {
+        let Some(layer) = self.layer(path) else { return Vec::new() };
         let mask_changed = match (&orig_mask, &layer.mask) {
             (Some(o), Some(m)) => *o != m.hide,
             _ => false,
         };
         let vector_changed = original_vector.as_ref().is_some_and(|v| layer.vector.as_ref() != Some(v));
         if layer.pixels == original && self.selection == orig_sel && !mask_changed && !vector_changed {
-            return;
+            return Vec::new();
         }
         let mut keys: Vec<Key> = layer.pixels.tiles.keys().copied().collect();
         keys.extend(original.tiles.keys().copied());
@@ -863,7 +946,7 @@ impl Document {
         if vector_changed {
             ops.push(Op::Vector { path: path.to_vec(), vector: original_vector });
         }
-        self.push(ops);
+        ops
     }
 
     /// Маска слоя такой, какая она сейчас (для `move_preview` и `move_commit`).
@@ -2410,4 +2493,24 @@ fn picked_visibility_is_one_undo_step() {
     assert!(doc.layers.iter().all(|l| l.visible));
     assert!(doc.redo().is_some());
     assert!(!doc.layers[0].visible && !doc.layers[2].visible);
+}
+
+#[test]
+fn picked_rows_keep_order_and_skip_descendants() {
+    let mut doc = Document::new(32, 32);
+    doc.layers = vec![Layer::new("A"), Layer::new("B"), Layer::new("C"), Layer::folder("F", vec![Layer::new("D")])];
+    let ids = [doc.layers[0].uid, doc.layers[2].uid].into_iter().collect();
+    doc.move_picked_to(&ids, &[3], 1).unwrap();
+    let children = doc.layers[1].children.as_ref().unwrap();
+    assert_eq!(children.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["D","A","C"]);
+    let group = [doc.layers[1].uid, children[1].uid].into_iter().collect();
+    assert!(doc.move_picked_to(&group, &[1], 0).is_none());
+    doc.delete_picked(&group).unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers[1].children.as_ref().unwrap().len(), 3);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), 4);
+    doc.redo().unwrap();
+    assert_eq!(doc.layers.len(), 2);
 }
