@@ -1704,6 +1704,7 @@ struct PaintApp {
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
     /// Сохранять допуск пера до отпускания кнопки.
+    click_focus_since: Option<Instant>,
     pen_click_active: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
@@ -2119,6 +2120,7 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
+            click_focus_since: None,
             pen_click_active: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
@@ -6497,7 +6499,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Текущий нажим и признак «ластик на обратном конце пера».
     fn pressure(&mut self) -> (f32, bool) {
         let (fresh, pose, api) = self.pen.lock().ok().map_or((None, [0.0; 3], ""), |s| {
-            let fresh = s.at.filter(|t| t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
+            let fresh = s.at.filter(|t| self.click_focus_since.is_none_or(|focus| t >= focus) && t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
             (fresh, [s.tilt, s.tilt_heading, s.rotation], s.api)
         });
         // наклон и поворот пера — для динамики кисти
@@ -15224,6 +15226,12 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A release may land in another window. Do not carry a stylus press
+        // or a stale tablet sample into the first mouse click after returning.
+        if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(_))) {
+            self.pen_click_active = false;
+            self.click_focus_since = Some(Instant::now());
+        }
         // Pick the tolerance before egui processes the press. Keep it through Up.
         let ink = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. }));
         let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| t.elapsed() < Duration::from_millis(250)));
@@ -15234,7 +15242,7 @@ impl eframe::App for PaintApp {
                 tolerant |= self.pen_click_active;
             }
         }
-        if !raw.focused { self.pen_click_active = false; }
+        if !raw.focused { self.pen_click_active = false; tolerant = false; }
         ctx.options_mut(|o| {
             o.input_options.max_click_dist = if tolerant { 16.0 } else { 6.0 };
             o.input_options.max_click_duration = if tolerant { 1.2 } else { 0.8 };
