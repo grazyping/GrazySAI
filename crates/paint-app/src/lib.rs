@@ -4430,6 +4430,9 @@ app.open_canvas_dialog(d == "resolution")
         if ui.add(menu_icons::button("Открыть папку плагинов")).clicked() {
             if let Some(d) = plugins::dir() {
                 let _ = std::fs::create_dir_all(&d);
+                #[cfg(target_os = "android")]
+                self.open_viewer_at(d, file_viewer::Mode::Browse, String::new());
+                #[cfg(not(target_os = "android"))]
                 update::open_url(&d.display().to_string());
             }
             ui.close_menu();
@@ -5792,7 +5795,20 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             String::new()
         };
+        self.open_viewer_at(dir, mode, name);
+    }
+
+    fn open_viewer_at(&mut self, dir: PathBuf, mode: file_viewer::Mode, name: String) {
         let mut v = file_viewer::FileViewer::new(mode, dir, name, self.viewer_marks.clone());
+        (v.view, v.sort) = self.viewer_view;
+        self.viewer = Some((self.canvas.id, v));
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_private_cache_viewer(&mut self) {
+        let Some(dir) = file_viewer::saf_cache_dir() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let mut v = file_viewer::FileViewer::new_private_cache(file_viewer::Mode::Browse, dir, String::new(), self.viewer_marks.clone());
         (v.view, v.sort) = self.viewer_view;
         self.viewer = Some((self.canvas.id, v));
     }
@@ -5804,7 +5820,9 @@ app.open_canvas_dialog(d == "resolution")
         let Some(out) = out else { return };
         let (owner, v) = self.viewer.take().unwrap();
         self.viewer_marks = v.bookmarks.clone();
-        self.viewer_dir = Some(v.dir.clone());
+        if v.mode != file_viewer::Mode::Browse {
+            self.viewer_dir = Some(v.dir.clone());
+        }
         self.viewer_view = (v.view, v.sort);
         self.save_settings();
         match out {
@@ -5933,6 +5951,8 @@ app.open_canvas_dialog(d == "resolution")
                 self.status = tr("Отмена").to_string();
             }
             (files::Answer::Unavailable, files::Ask::Tip) => self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти")),
+            #[cfg(target_os = "android")]
+            (_, files::Ask::ExportFile) => {}
             (files::Answer::Cancelled, _) | (_, files::Ask::SavePlugin) | (_, files::Ask::OpenWasm) | (_, files::Ask::Watermark) => {}
         }
     }
@@ -14663,6 +14683,8 @@ impl PaintApp {
     fn options_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.opts_edit else { return };
         let (mut ok, mut cancel) = (false, false);
+        #[cfg(target_os = "android")]
+        let mut browse_cache = false;
         // Высота ограничена экраном + скролл: на низких разрешениях контент прокручивается,
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
         let screen_h = ctx.screen_rect().height();
@@ -14718,6 +14740,10 @@ impl PaintApp {
                     ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
                     ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
                 });
+                #[cfg(target_os = "android")]
+                if ui.button(tr("Просмотреть приватный кэш")).clicked() {
+                    browse_cache = true;
+                }
                 head(ui, tr("Кривая нажима пера"));
                 ui.horizontal(|ui| {
                     sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
@@ -14775,6 +14801,12 @@ impl PaintApp {
                 }
             });
         });
+        #[cfg(target_os = "android")]
+        if browse_cache {
+            self.open_private_cache_viewer();
+            self.opts_edit = None;
+            return;
+        }
         if ok {
             self.gpu_race.set_backend(o.composite_backend);
             self.opts = o;
