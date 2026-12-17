@@ -23,6 +23,7 @@ mod clip;
 mod self_test;
 mod plugins;
 mod recording;
+mod stages;
 mod recovery;
 mod scene3d;
 mod actions;
@@ -783,6 +784,7 @@ struct Options {
     move_guard_ms: u32,
     /// Память истории до переноса шагов на диск, МБ; копия для восстановления — раз в N минут.
     history_mb: u32,
+    stages: bool,
     recovery_min: u32,
     /// Кривая нажима пера (прямая — нажим как есть).
     pressure_curve: paint_core::curve::PressureCurve,
@@ -813,7 +815,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, stages: false, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, composite_backend: gpu_composite::Backend::Auto, finger_mode: FingerMode::UntilPenUsed, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1942,6 +1944,7 @@ struct PaintApp {
     keymap: keys::Keymap,
     show_keys: bool,
     key_capture: Option<keys::Action>,
+    stages: stages::Writer,
     recovery_at: Instant,
     recovery_job: Option<std::thread::JoinHandle<Vec<String>>>,
     recovery_found: VecDeque<Arc<recovery::Slot>>,
@@ -2270,6 +2273,7 @@ impl PaintApp {
             keymap: keys::defaults(),
             show_keys: false,
             key_capture: None,
+            stages: Default::default(),
             recovery_at: Instant::now(),
             recovery_job: None,
             recovery_found: VecDeque::new(),
@@ -2578,7 +2582,7 @@ app.open_canvas_dialog(d == "resolution")
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
         let o = &mut self.opts;
-        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
+        for (k, v) in [("opt.stages", &mut o.stages), ("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
         }
         for (k, v) in [("opt.spring_ms", &mut o.spring_ms), ("opt.move_guard_ms", &mut o.move_guard_ms), ("opt.history_mb", &mut o.history_mb), ("opt.recovery_min", &mut o.recovery_min)] {
@@ -2827,6 +2831,27 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn restore_stage(&mut self, path: &std::path::Path) {
+        match read_guarded(|| paint_formats::sai2_doc::load(path).map_err(Into::into)) {
+            Ok(loaded) if !self.shows(loaded.document.width, loaded.document.height) => {}
+            Ok(loaded) => {
+                self.prepare_tab();
+                self.stop_recording();
+                self.doc = loaded.document;
+                self.nav = None;
+                self.nav_dirty.clear();
+                self.notes = loaded.warnings;
+                self.file = None;
+                self.had_vectors = false;
+                self.dirty = true;
+                self.selected = first_raster(&self.doc.layers).unwrap_or_default();
+                self.fit_pending = true;
+                self.invalidate_all();
+            }
+            Err(e) => self.status = trf("Не удалось восстановить: {0}", &[&e]),
+        }
+    }
+
     fn answer_recovery(&mut self, restore: bool) {
         let Some(slot) = self.recovery_found.pop_front() else { return };
         if !restore {
@@ -2928,7 +2953,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         s.set("viewer.view", ((self.viewer_view.0 as u16) << 8) | self.viewer_view.1 as u16);
         let o = self.opts;
-        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.scrubby_zoom", o.scrubby_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
+        for (k, v) in [("opt.stages", o.stages), ("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.scrubby_zoom", o.scrubby_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
             s.set(k, v as u8);
         }
         for (k, v) in [("opt.spring_ms", o.spring_ms), ("opt.move_guard_ms", o.move_guard_ms), ("opt.history_mb", o.history_mb), ("opt.recovery_min", o.recovery_min)] {
@@ -7171,8 +7196,14 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         self.last_end = self.last_point;
+        let mark = self.doc.history_mark();
         let keys = self.doc.live_finish(live);
         self.invalidate(keys);
+        if self.opts.stages && self.doc.history_mark() != mark {
+            if let Some(dir) = settings::dir() {
+                self.stages.submit(dir.join("stroke-versions"), self.file_name(), self.doc.snapshot());
+            }
+        }
     }
 
     /// Инструмент слоя контура в точке `p` (ластик, толщина, цвет — по пути под точкой; узлы и
@@ -8754,6 +8785,22 @@ app.open_canvas_dialog(d == "resolution")
     /// menu_button).
     fn menu_items(&mut self, ui: &mut egui::Ui) {
             ui.menu_button_scrolled(keys::hint(tr("Файл(F)")), |ui| {
+                ui.menu_button_scrolled(menu_icons::label("Версии рисунков"), |ui| {
+                    if let Some(dir) = settings::dir() {
+                        let paths = stages::list(&dir.join("stroke-versions"));
+                        if paths.is_empty() { ui.weak("—"); }
+                        for (i, path) in paths.iter().enumerate() {
+                            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                            let seconds = path.metadata().and_then(|m| m.modified()).ok()
+                                .and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+                            let title = name.splitn(4, '-').nth(3).unwrap_or(&name);
+                            if ui.button(format!("#{}  {}  (−{}:{:02}:{:02})", i + 1, title, seconds / 3600, seconds / 60 % 60, seconds % 60)).clicked() {
+                                self.restore_stage(path);
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                });
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
                     ui.close_menu();
@@ -14764,6 +14811,7 @@ impl PaintApp {
                     ui.add(egui::DragValue::new(&mut o.move_guard_ms).range(0..=2000));
                 });
                 head(ui, tr("Память и восстановление"));
+                ui.checkbox(&mut o.stages, tr("Хранить до 20 копий после мазков на диске"));
                 ui.horizontal(|ui| {
                     ui.label(tr("Память истории до переноса на диск, МБ:"));
                     ui.add(egui::DragValue::new(&mut o.history_mb).range(64..=65536).speed(16));
@@ -15365,6 +15413,9 @@ impl eframe::App for PaintApp {
         self.focused = focused;
         self.poll_file_dialog();
         self.check_exit(ctx);
+        if let Some(error) = self.stages.poll() {
+            self.status = error;
+        }
         self.autosave();
         self.check_studio(ctx);
         self.recording_tick(ctx);

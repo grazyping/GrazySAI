@@ -1595,3 +1595,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privé
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Sélecteur de couleur — roue et couleurs récentes
+Версии рисунков = Versions des dessins
+Хранить до 20 копий после мазков на диске = Garder jusqu’à 20 copies après les traits
