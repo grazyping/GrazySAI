@@ -5746,6 +5746,9 @@ app.open_canvas_dialog(d == "resolution")
             self.finish_transform(true);
         }
         match self.file.clone() {
+            Some(f) if self.exit_saving && !self.had_vectors && layered_ext(&f).is_some() && self.shared_save_target(&f) => {
+                self.prompt_save_path(numbered_path(&f));
+            }
             Some(f) if !self.had_vectors && layered_ext(&f).is_some() => self.save_to(f),
             _ => self.ask_save_as(),
         }
@@ -5765,10 +5768,16 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    // Independent documents can share a path. Multiple views of the same
+    // document share a single tab and should not trigger this prompt.
+    fn shared_save_target(&self, path: &std::path::Path) -> bool {
+        let canonical = path.canonicalize().ok();
+        self.tabs.iter().flatten().filter_map(|tab| tab.file.as_deref()).any(|other| {
+            other == path || canonical.as_ref().is_some_and(|p| other.canonicalize().as_ref().ok() == Some(p))
+        })
+    }
+
     fn ask_save_as(&mut self) {
-        if self.file_dialog.is_some() || self.show_save_as.is_some() || self.confirm_write.is_some() {
-            return;
-        }
         let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(tr("НовыйХолст1.sai2")));
         let suggested = if self.had_vectors {
             let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -5776,9 +5785,19 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             base.with_extension(layered_ext(&base).unwrap_or("sai2"))
         };
+        self.prompt_save_path(suggested);
+    }
+
+    fn prompt_save_path(&mut self, suggested: PathBuf) {
+        if self.file_dialog.is_some() || self.show_save_as.is_some() || self.confirm_write.is_some() {
+            return;
+        }
         self.save_path = suggested.display().to_string();
         if self.always_viewer {
-            self.open_viewer(file_viewer::Mode::Save);
+            let name = suggested.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = self.file.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+                .or_else(|| self.viewer_dir.clone()).unwrap_or_else(file_viewer::home);
+            self.open_viewer_at(dir, file_viewer::Mode::Save, name);
             return;
         }
         if !self.native_dialog(files::Ask::SaveAs, &suggested) {
@@ -16831,6 +16850,37 @@ mod input_tests {
         let track = app.doc.layers[0].anim.as_ref().unwrap();
         assert_eq!(track.cel_at(0), Some("1"));
         assert_eq!(track.cel_at(1), Some("2"));
+    }
+
+    #[test]
+    fn exit_save_does_not_overwrite_another_copy_of_the_same_file() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.always_viewer = true;
+        let dir = std::env::temp_dir().join(format!("gs-duplicate-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawing.sai2");
+        paint_formats::sai2_write::save(&Document::new(64, 64), &path).unwrap();
+        app.open(path.clone());
+        app.new_view();
+        assert!(!app.shared_save_target(&path));
+        app.dirty = true;
+        app.open(path.clone());
+        app.doc = Document::new(32, 32);
+        app.dirty = true;
+        assert_eq!(app.tabs.len(), 2);
+        app.exit_saving = true;
+        let ctx = egui::Context::default();
+        app.check_exit(&ctx);
+        let width = paint_formats::sai2_doc::load(&path).unwrap().document.width;
+        let asked = app.viewer.take().is_some();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(width, 64);
+        assert!(asked);
+        assert!(app.save_path.ends_with("drawing_001.sai2"));
+        app.check_exit(&ctx);
+        assert!(!app.exit_saving && !app.exit_ok);
+        assert!(app.dirty && app.tabs[0].as_ref().unwrap().dirty);
     }
 
     #[test]
