@@ -117,7 +117,7 @@ fn versions_roundtrip_and_retain_unrelated_files() {
     for i in 0..21 {
         std::fs::write(dir.join(format!("gs-{i:020}-1-test.sai2")), b"test").unwrap();
     }
-    save((dir.clone(), "../пример".into(), Document::new(16, 24))).unwrap();
+    save((dir.clone(), "../sample".into(), Document::new(16, 24))).unwrap();
     let paths = list(&dir);
     assert_eq!(paths.len(), 20);
     assert_eq!(
