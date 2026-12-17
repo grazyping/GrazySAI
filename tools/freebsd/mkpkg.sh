@@ -8,7 +8,10 @@ V=$1; [ -n "$V" ] || { echo "нужна версия"; exit 1; }
 cd "$(dirname "$0")/../.."
 VM=${FREEBSD_VM:-$HOME/.local/share/vms/freebsd}
 SSH="$VM/ssh.sh"
-SCP="scp -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i $HOME/.ssh/fbsdvm_ed25519 -P 2222"
+# ключ и порт — из каталога самой VM (kit/vm: key, port 23262 в ssh.sh)
+VM_KEY="$VM/key"
+VM_PORT=$(sed -n 's/.*-p \([0-9][0-9]*\).*/\1/p' "$SSH" | head -1)
+SCP="scp -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i $VM_KEY -P ${VM_PORT:-2222}"
 started=
 if ! "$SSH" true 2>/dev/null; then
   (cd "$VM" && env -u WAYLAND_DISPLAY -u DISPLAY setsid ./run.sh >qemu.log 2>&1 &)
