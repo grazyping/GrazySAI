@@ -95,6 +95,8 @@ enum Reply {
 #[cfg(target_os = "android")]
 static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
 #[cfg(target_os = "android")]
+static SAF_EXPORT_NEXT: AtomicI32 = AtomicI32::new(1);
+#[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
 static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 #[cfg(target_os = "android")]
@@ -297,7 +299,14 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "document".into());
     }
-    let Some(mut path) = saf_temp_path(&name) else { return Answer::Cancelled };
+    // Экспорт существующего файла не должен занимать путь другого документа
+    // в общем GrazySAI-saf/: иначе fs::write ниже обрежет исходный кэш.
+    let temp_name = if matches!(ask, Ask::ExportFile) {
+        format!("export-{}-{}", std::process::id(), SAF_EXPORT_NEXT.fetch_add(1, Ordering::Relaxed))
+    } else {
+        name.clone()
+    };
+    let Some(mut path) = saf_temp_path(&temp_name) else { return Answer::Cancelled };
     if let Some(ext) = ask_ext(ask, suggested) {
         path = with_ext(path, ext);
     }

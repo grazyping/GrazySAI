@@ -5766,6 +5766,15 @@ app.open_canvas_dialog(d == "resolution")
         self.viewer = Some((self.canvas.id, v));
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android private cache browser"))]
+    fn open_private_cache_viewer(&mut self) {
+        let Some(dir) = file_viewer::saf_cache_dir() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let mut v = file_viewer::FileViewer::new_private_cache(file_viewer::Mode::Browse, dir, String::new(), self.viewer_marks.clone());
+        (v.view, v.sort) = self.viewer_view;
+        self.viewer = Some((self.canvas.id, v));
+    }
+
     /// Окно обозревателя и его ответ.
     fn viewer_window(&mut self, ctx: &egui::Context) {
         let Some((_, v)) = self.viewer.as_mut() else { return };
@@ -14541,6 +14550,10 @@ impl PaintApp {
     fn options_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.opts_edit else { return };
         let (mut ok, mut cancel) = (false, false);
+        #[cfg(target_os = "android")]
+        let mut browse_cache = false;
+        #[cfg(not(target_os = "android"))]
+        let browse_cache = false;
         // Высота ограничена экраном + скролл: на низких разрешениях контент прокручивается,
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
         let screen_h = ctx.screen_rect().height();
@@ -14596,6 +14609,10 @@ impl PaintApp {
                     ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
                     ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
                 });
+                #[cfg(target_os = "android")]
+                if ui.button(tr("Просмотреть приватный кэш")).clicked() {
+                    browse_cache = true;
+                }
                 head(ui, tr("Кривая нажима пера"));
                 ui.horizontal(|ui| {
                     sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
@@ -14653,7 +14670,10 @@ impl PaintApp {
                 }
             });
         });
-        if ok {
+        if browse_cache {
+            self.open_private_cache_viewer();
+            self.opts_edit = None;
+        } else if ok {
             self.gpu_race.set_backend(o.composite_backend);
             self.opts = o;
             paint_core::history_disk::set_ram_budget(o.history_mb as usize * (1 << 20));

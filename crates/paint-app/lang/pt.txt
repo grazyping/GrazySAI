@@ -1588,6 +1588,8 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Импортировано: {0} = Importado: {0}
 Не удалось импортировать: {0} = Falha ao importar: {0}
 
-Экспорт во внешнее хранилище = Exportar para armazenamento externo
 Экспортировано: {0} = Exportado: {0}
 Не удалось экспортировать: {0} = Falha ao exportar: {0}
+
+Просмотреть приватный кэш = Explorar cache privado
+Приватный кэш = Cache privado

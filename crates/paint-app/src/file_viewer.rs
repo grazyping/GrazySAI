@@ -39,6 +39,12 @@ struct Item {
     modified: SystemTime,
 }
 
+#[derive(Clone)]
+struct FileClipboard {
+    path: PathBuf,
+    cut: bool,
+}
+
 enum Thumb {
     Loading,
     Ready(egui::TextureHandle),
@@ -58,6 +64,10 @@ pub struct FileViewer {
     pub bookmarks: Vec<PathBuf>,
     /// Android: граница навигации; на десктопе не задана.
     root: Option<PathBuf>,
+    /// Просмотр приватного SAF-кэша (обычный FileViewer его скрывает).
+    private_cache: bool,
+    /// Внутренний файловый буфер: копировать/переместить → вставить.
+    clipboard: Option<FileClipboard>,
     /// SAF/системный диалог импорта из внешнего хранилища (только Browse).
     import: Option<files::Pending>,
     /// SAF/системный диалог экспорта файла (Android).
@@ -130,6 +140,14 @@ fn load_thumb(path: &Path, mtime: u64, size: u64) -> Option<egui::ColorImage> {
 
 impl FileViewer {
     pub fn new(mode: Mode, dir: PathBuf, name: String, bookmarks: Vec<PathBuf>) -> Self {
+        Self::new_scoped(mode, dir, name, bookmarks, false)
+    }
+
+    pub fn new_private_cache(mode: Mode, dir: PathBuf, name: String, bookmarks: Vec<PathBuf>) -> Self {
+        Self::new_scoped(mode, dir, name, bookmarks, true)
+    }
+
+    fn new_scoped(mode: Mode, dir: PathBuf, name: String, bookmarks: Vec<PathBuf>, private_cache: bool) -> Self {
         let queue: Arc<ThumbQueue> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
@@ -162,6 +180,7 @@ impl FileViewer {
             });
         }
         let root = viewer_root();
+        let saf_cache = saf_cache_dir();
         let mut dir = if dir.is_dir() { dir } else { home() };
         if let Some(root) = &root {
             dir = dir
@@ -170,9 +189,12 @@ impl FileViewer {
                 .filter(|p| p.starts_with(root))
                 .unwrap_or_else(|| root.clone());
         }
+        if is_hidden_cache(private_cache, saf_cache.as_deref(), &dir) {
+            dir = root.clone().unwrap_or_else(home);
+        }
         let mut bookmarks = bookmarks;
         if let Some(root) = &root {
-            bookmarks.retain(|b| in_scope(Some(root), b));
+            bookmarks.retain(|b| in_scope(Some(root), b) && (private_cache || !is_hidden_cache(false, saf_cache.as_deref(), b)));
         }
         let save_fmt = SAVE_FORMATS.iter().position(|(e, _)| name.to_lowercase().ends_with(&format!(".{e}"))).unwrap_or(0);
         let mut v = Self {
@@ -180,6 +202,8 @@ impl FileViewer {
             dir: dir.clone(),
             bookmarks,
             root,
+            private_cache,
+            clipboard: None,
             import: None,
             export: None,
             view: 0,
@@ -220,6 +244,9 @@ impl FileViewer {
         } else {
             dir
         };
+        if is_hidden_cache(self.private_cache, saf_cache_dir().as_deref(), &dir) {
+            return;
+        }
         self.dir = dir.clone();
         self.selected = None;
         self.status.clear();
@@ -250,13 +277,17 @@ impl FileViewer {
             self.status = trf("Папка недоступна: {0}", &[&self.dir.display()]);
             return;
         };
+        let saf_cache = saf_cache_dir();
         for e in rd.flatten() {
+            let path = e.path();
+            if is_hidden_cache(self.private_cache, saf_cache.as_deref(), &path) {
+                continue;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
             let Ok(meta) = e.metadata() else { continue };
-            let path = e.path();
             let dir = meta.is_dir();
             if !dir && !self.all_files && !paint_formats::preview::supported(&path) {
                 continue;
@@ -282,8 +313,10 @@ impl FileViewer {
         if let Some(v) = self.subdirs.get(p) {
             return v.clone();
         }
+        let show_cache = self.private_cache;
+        let saf_cache = saf_cache_dir();
         let mut v: Vec<PathBuf> = std::fs::read_dir(p)
-            .map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect())
+            .map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.') && !is_hidden_cache(show_cache, saf_cache.as_deref(), &e.path())).map(|e| e.path()).collect())
             .unwrap_or_default();
         v.sort_by_key(|a| a.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
         self.subdirs.insert(p.to_path_buf(), v.clone());
@@ -340,10 +373,14 @@ impl FileViewer {
         }
         let mut out = None;
         let mut open = true;
-        let title = match self.mode {
-            Mode::Open => tr("Открыть"),
-            Mode::Save => tr("Сохранить"),
-            Mode::Browse => tr("Плагины"),
+        let title = if self.private_cache {
+            tr("Приватный кэш")
+        } else {
+            match self.mode {
+                Mode::Open => tr("Открыть"),
+                Mode::Save => tr("Сохранить"),
+                Mode::Browse => tr("Плагины"),
+            }
         };
         let screen = ctx.screen_rect();
         egui::Window::new(title)
@@ -377,7 +414,7 @@ impl FileViewer {
 
     /// Начать выбор файла через SAF (Android) или системный диалог (десктоп).
     fn start_import(&mut self, ctx: &egui::Context) {
-        if self.import.is_some() || self.export.is_some() {
+        if self.private_cache || self.import.is_some() || self.export.is_some() {
             return;
         }
         self.status.clear();
@@ -386,7 +423,11 @@ impl FileViewer {
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android file browser export action"))]
     fn start_export(&mut self, path: &Path, ctx: &egui::Context) {
-        if self.import.is_some() || self.export.is_some() {
+        if self.private_cache
+            || is_hidden_cache(false, saf_cache_dir().as_deref(), path)
+            || self.import.is_some()
+            || self.export.is_some()
+        {
             return;
         }
         self.status.clear();
@@ -437,6 +478,31 @@ impl FileViewer {
                 Err(e) => self.status = trf("Не удалось экспортировать: {0}", &[&e]),
             },
             files::Answer::Cancelled | files::Answer::Unavailable | files::Answer::Many(_) => {}
+        }
+    }
+
+    fn paste_clipboard(&mut self, dest_dir: &Path) {
+        let Some(clip) = self.clipboard.clone() else { return };
+        if !self.in_root(&clip.path)
+            || (!self.private_cache && is_hidden_cache(false, saf_cache_dir().as_deref(), &clip.path))
+        {
+            self.clipboard = None;
+            return;
+        }
+        if !self.in_root(dest_dir) || !dest_dir.is_dir() {
+            return;
+        }
+        let result = if clip.cut { move_into(&clip.path, dest_dir) } else { copy_into(&clip.path, dest_dir) };
+        match result {
+            Ok(_) => {
+                if clip.cut {
+                    self.clipboard = None;
+                }
+                self.selected = None;
+                self.status.clear();
+                self.reload();
+            }
+            Err(e) => self.status = e,
         }
     }
 
@@ -554,17 +620,21 @@ impl FileViewer {
                     if ui.button(tr("Закрыть")).clicked() {
                         out = Some(Outcome::Cancel);
                     }
-                    let busy = self.import.is_some() || self.export.is_some();
-                    if ui.add_enabled(!busy, egui::Button::new(tr("Импорт из внешнего хранилища"))).clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.start_import(&ctx);
-                    }
                 } else {
                     if ui.button(tr("Отмена")).clicked() {
                         out = Some(Outcome::Cancel);
                     }
                     if ui.button("OK").clicked() {
                         out = self.ok();
+                    }
+                }
+                let show_import = (self.mode == Mode::Browse && !self.private_cache)
+                    || (self.mode == Mode::Open && cfg!(target_os = "android"));
+                if show_import {
+                    let busy = self.import.is_some() || self.export.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Импорт из внешнего хранилища"))).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.start_import(&ctx);
                     }
                 }
             });
@@ -656,7 +726,13 @@ impl FileViewer {
                 self.go(p.to_path_buf());
             }
         }
+        let target = p.to_path_buf();
+        let can_paste = self.clipboard.is_some();
         resp.context_menu(|ui| {
+            if can_paste && ui.add(crate::menu_icons::button("Вставить")).clicked() {
+                self.paste_clipboard(&target);
+                ui.close_menu();
+            }
             if ui.add(crate::menu_icons::button("В закладки")).clicked() {
                 if !self.bookmarks.iter().any(|b| b == p) {
                     self.bookmarks.push(p.to_path_buf());
@@ -676,8 +752,10 @@ impl FileViewer {
         let mut remove = None;
         let mut swap = None;
         let root = self.root.clone();
+        let saf_cache = saf_cache_dir();
+        let private_cache = self.private_cache;
         if let Some(root) = root.as_deref() {
-            self.bookmarks.retain(|b| in_scope(Some(root), b));
+            self.bookmarks.retain(|b| in_scope(Some(root), b) && (private_cache || !is_hidden_cache(false, saf_cache.as_deref(), b)));
         }
         if self.bookmarks.is_empty() {
             ui.weak(tr("Закладок нет: звёздочка над миниатюрами добавляет текущую папку"));
@@ -742,17 +820,27 @@ impl FileViewer {
                     self.delete_ask = sel;
                 }
             }
-            let marked = self.bookmarks.contains(&self.dir);
-            if sai_ui::icon_button(ui, b, marked, true, tr("Текущую папку — в закладки"), |p, r, c| {
-                p.text(r.center(), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(15.0), c);
-            })
-            .clicked()
-            {
-                if marked {
-                    self.bookmarks.retain(|x| *x != self.dir);
-                } else {
-                    self.bookmarks.push(self.dir.clone());
+            if !self.private_cache {
+                let marked = self.bookmarks.contains(&self.dir);
+                if sai_ui::icon_button(ui, b, marked, true, tr("Текущую папку — в закладки"), |p, r, c| {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(15.0), c);
+                })
+                .clicked()
+                {
+                    if marked {
+                        self.bookmarks.retain(|x| *x != self.dir);
+                    } else {
+                        self.bookmarks.push(self.dir.clone());
+                    }
                 }
+            }
+            let can_paste = self.clipboard.is_some();
+            if sai_ui::icon_button(ui, b, false, can_paste, tr("Вставить"), |p, r, c| {
+                let paste = crate::menu_icons::icon("Вставить").unwrap_or("?");
+                p.text(r.center(), egui::Align2::CENTER_CENTER, paste, egui::FontId::proportional(r.height()), c);
+            }).clicked() {
+                let dir = self.dir.clone();
+                self.paste_clipboard(&dir);
             }
             ui.add_space(8.0);
             ui.label(tr("Вид"));
@@ -821,6 +909,8 @@ impl FileViewer {
         }
         let path = self.items[i].path.clone();
         let dir = self.items[i].dir;
+        let can_paste = self.clipboard.is_some();
+        let paste_dir = if dir { path.clone() } else { self.dir.clone() };
         #[cfg(target_os = "android")]
         let can_transfer = self.import.is_none() && self.export.is_none();
         resp.context_menu(|ui| {
@@ -829,6 +919,18 @@ impl FileViewer {
             {
                 self.selected = Some(i);
                 out = self.ok();
+                ui.close_menu();
+            }
+            if ui.add(crate::menu_icons::button("Копировать")).clicked() {
+                self.clipboard = Some(FileClipboard { path: path.clone(), cut: false });
+                ui.close_menu();
+            }
+            if ui.add(crate::menu_icons::button("Вырезать")).clicked() {
+                self.clipboard = Some(FileClipboard { path: path.clone(), cut: true });
+                ui.close_menu();
+            }
+            if can_paste && ui.add(crate::menu_icons::button("Вставить")).clicked() {
+                self.paste_clipboard(&paste_dir);
                 ui.close_menu();
             }
             if self.mode != Mode::Browse || !dir {
@@ -842,7 +944,7 @@ impl FileViewer {
                 }
             }
             #[cfg(target_os = "android")]
-            if !dir && ui.add_enabled(can_transfer, crate::menu_icons::button("Экспорт во внешнее хранилище")).clicked() {
+            if !dir && !self.private_cache && ui.add_enabled(can_transfer, crate::menu_icons::button("Экспорт")).clicked() {
                 let ctx = ui.ctx().clone();
                 self.start_export(&path, &ctx);
                 ui.close_menu();
@@ -1017,6 +1119,22 @@ fn in_scope(root: Option<&Path>, path: &Path) -> bool {
     path.canonicalize().is_ok_and(|p| p.starts_with(root))
 }
 
+/// Приватный временный каталог SAF; обычный FileViewer его скрывает.
+#[cfg(target_os = "android")]
+pub fn saf_cache_dir() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("GrazySAI-saf");
+    Some(dir.canonicalize().unwrap_or(dir))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn saf_cache_dir() -> Option<PathBuf> {
+    None
+}
+
+fn is_hidden_cache(show_cache: bool, cache: Option<&Path>, path: &Path) -> bool {
+    !show_cache && cache.is_some_and(|c| path.starts_with(c))
+}
+
 /// Имя для импорта: сохраняем имя, а при совпадении добавляем « (2)», « (3)»…
 fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let Some(name) = Path::new(name).file_name() else { return dir.join("imported"); };
@@ -1044,6 +1162,55 @@ fn import_file(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
     let dest = unique_destination(dir, name);
     std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+fn ensure_paste_target(src: &Path, dir: &Path) -> Result<(), String> {
+    let src = src.canonicalize().map_err(|e| e.to_string())?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    if src.is_dir() && dir.starts_with(&src) {
+        return Err("cannot paste a directory into itself".to_string());
+    }
+    Ok(())
+}
+
+fn copy_path(src: &Path, dest: &Path) -> Result<(), String> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_path(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dest).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn copy_into(src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    ensure_paste_target(src, dir)?;
+    let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
+    let dest = unique_destination(dir, name);
+    copy_path(src, &dest)?;
+    Ok(dest)
+}
+
+fn move_into(src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    ensure_paste_target(src, dir)?;
+    let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
+    let dest = unique_destination(dir, name);
+    if std::fs::rename(src, &dest).is_ok() {
+        return Ok(dest);
+    }
+    if let Err(e) = copy_path(src, &dest) {
+        let _ = if dest.is_dir() { std::fs::remove_dir_all(&dest) } else { std::fs::remove_file(&dest) };
+        return Err(e);
+    }
+    let removed = if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
+    if let Err(e) = removed {
+        return Err(format!("copied to {}, but could not remove source: {e}", dest.display()));
+    }
     Ok(dest)
 }
 
@@ -1268,6 +1435,52 @@ mod tests {
         std::fs::write(&src, b"plugin payload").unwrap();
         export_file(&src, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"plugin payload");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn private_saf_cache_is_hidden_unless_browsing_cache() {
+        let cache = PathBuf::from("/private/GrazySAI/cache/GrazySAI-saf");
+        assert!(is_hidden_cache(false, Some(&cache), &cache));
+        assert!(is_hidden_cache(false, Some(&cache), &cache.join("drawing.sai2")));
+        assert!(!is_hidden_cache(true, Some(&cache), &cache.join("drawing.sai2")));
+        assert!(!is_hidden_cache(false, Some(&cache), &cache.parent().unwrap().join("cache")));
+    }
+
+    #[test]
+    fn copying_and_moving_files_does_not_overwrite() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-paste-{}", std::process::id()));
+        let src = d.join("source.txt");
+        let target = d.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(&src, b"rescue me").unwrap();
+        let first = copy_into(&src, &target).unwrap();
+        assert_eq!(first, target.join("source.txt"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"rescue me");
+        let second = copy_into(&src, &target).unwrap();
+        assert_eq!(second, target.join("source (2).txt"));
+        assert!(src.exists(), "copy must not remove the source");
+        let moved = move_into(&src, &target).unwrap();
+        assert_eq!(moved, target.join("source (3).txt"));
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"rescue me");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn copying_directories_preserves_children_and_blocks_recursion() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-paste-dir-{}", std::process::id()));
+        let src = d.join("source");
+        let target = d.join("target");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(src.join("nested/file.txt"), b"payload").unwrap();
+        let copied = copy_into(&src, &target).unwrap();
+        assert_eq!(std::fs::read(copied.join("nested/file.txt")).unwrap(), b"payload");
+        assert!(src.exists());
+        let inside = src.join("dest");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert!(copy_into(&src, &inside).is_err());
         std::fs::remove_dir_all(d).ok();
     }
 
