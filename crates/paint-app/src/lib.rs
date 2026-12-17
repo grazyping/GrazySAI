@@ -1781,7 +1781,7 @@ struct PaintApp {
     /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
     zoom_drag_anchor: Option<(Pos2, f32)>,
     /// Ctrl+Alt + перетаскивание — размер кисти: точка экрана и размер в начале жеста.
-    size_drag: Option<(Pos2, f32)>,
+    size_drag: Option<(Pos2, f32, usize)>,
     /// Прямой штрих: начало отрезка; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
     line_from: Option<InputPoint>,
@@ -12443,10 +12443,17 @@ app.open_canvas_dialog(d == "resolution")
             // и до пипетки (Alt+клик не пипеткой, когда нажат и Ctrl).
             if self.size_drag.is_none() {
                 if let Some(pos) = pointer {
-                    self.size_drag = Some((pos, self.brushes[self.brush].params.size));
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    self.size_drag = Some((origin, self.brushes[self.brush].params.size, self.brush));
                 }
-            } else if let Some((anchor, start)) = self.size_drag {
-                if let Some(pos) = pointer {
+            }
+            if let Some((anchor, start, brush)) = self.size_drag {
+                if brush != self.brush || !ui.input(|i| i.focused) {
+                    self.size_drag = None;
+                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.brushes[brush].params.size = start;
+                    self.size_drag = None;
+                } else if let Some(pos) = pointer {
                     self.brushes[self.brush].params.size = size_drag_value(start, pos.x - anchor.x);
                 }
             }
@@ -15075,6 +15082,9 @@ impl eframe::App for PaintApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !ctx.input(|i| i.focused || i.pointer.primary_released()) {
+            self.size_drag = None;
+        }
         self.update_safe_corners(ctx);
         // Перо (issue #126, пункт 3): допуск клика egui по умолчанию 6 точек —
         // дрожание руки и параллакс при касании пера часто превышают его, и
