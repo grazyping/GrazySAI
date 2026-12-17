@@ -15226,6 +15226,19 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
+        // переводит ими фокус по кнопкам
+        if !ctx.wants_keyboard_input() {
+            raw.events.retain(|e| match e {
+                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
+                    if *pressed {
+                        self.tab_pressed = Some(modifiers.shift);
+                    }
+                    false
+                }
+                _ => true,
+            });
+        }
         // A release may land in another window. Do not carry a stylus press
         // or a stale tablet sample into the first mouse click after returning.
         if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(_))) {
@@ -15247,19 +15260,6 @@ impl eframe::App for PaintApp {
             o.input_options.max_click_dist = if tolerant { 16.0 } else { 6.0 };
             o.input_options.max_click_duration = if tolerant { 1.2 } else { 0.8 };
         });
-        // Tab и Shift+Tab — панели и полный экран (как в SAI): забрать до egui, иначе он
-        // переводит ими фокус по кнопкам
-        if !ctx.wants_keyboard_input() {
-            raw.events.retain(|e| match e {
-                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
-                    if *pressed {
-                        self.tab_pressed = Some(modifiers.shift);
-                    }
-                    false
-                }
-                _ => true,
-            });
-        }
         let Some(vp) = self.virtual_pen.as_mut() else { return };
         ctx.request_repaint();
         if !self.view.is_positive() {
