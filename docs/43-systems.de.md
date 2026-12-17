@@ -4,6 +4,14 @@
 
 Wo GrazySAI läuft, wie es gebaut wird und was geprüft wurde (Oktober 2026).
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+Öffnen Sie die Datei auf dem Gerät und bestätigen Sie die Installation. Öffnen und speichern Sie Zeichnungen über die Systemdateiauswahl.
+
+Tippen Sie mit zwei Fingern, um eine Aktion rückgängig zu machen, oder mit drei, um sie zu wiederholen. Langes Drücken auf die Leinwand öffnet die Schnellpalette. Beim Zeichnen mit dem Stift können Sie die Fingereingabe zum Zeichnen in den Einstellungen deaktivieren.
+
 ## Zusammenfassung
 
 | System | Build | Geprüft |

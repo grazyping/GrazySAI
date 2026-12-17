@@ -12,8 +12,12 @@ Vollständige Fassung · [English](ROADMAP.en.md) · [Русский](ROADMAP.md
 - **1.3** — Pinselbibliothek, 3D-Posen und Grafiktabletts
 - **1.4** — Automatische Aktionen, Ebenenstile, Zeitleiste und Puppet-Animation
 
+- **1.5.0** — Android mit Stift- und Touchbedienung. Auswahl, Füllen, Lasso, Verläufe und Transformationen wurden beschleunigt. Große Pinsel- und Aquarellstriche werden in Teilen verarbeitet. Neu sind der Export von Sprite-Sheets als PNG mit JSON, automatische AppImage-Updates und Versionshinweise in zehn Sprachen.
+- **[1.5.1](https://github.com/grazyping/GrazySAI/releases/tag/v1.5.1)** — Mobile Werkzeugleiste, kompaktes Menü, ausklappbare Bedienfelder, Handballenerkennung und Plugin-Import über SAF. Mehrere Ebenen lassen sich gemeinsam bearbeiten. Schriftgrößen sind voreingestellt und Schriften nach Schriftsystem gruppiert. Farbsymbole, Zoomanker, Strichenden und Wiederherstellung wurden verbessert.
+
 ## Offene Punkte
 
+- [#126](https://github.com/grazyping/GrazySAI/issues/126) — Wir prüfen Zeigersprünge beim Wechsel vom Stift zur Maus, Zittern beim Zoomen und die Strichverzögerung.
 - [#117](https://github.com/grazyping/GrazySAI/issues/117) — Verzögerungen bei großen Leinwänden und sichtbarer Mauszeiger bei Stifteingabe
 - [#118](https://github.com/grazyping/GrazySAI/issues/118) — Stiftverzögerung unter Windows 11 (Vulkan / DirectX 12) und Löschen ganzer Pinselsätze mit Bestätigung
 - GPU-Beschleunigung für Linseneffekt, Medianfilter und Drehung

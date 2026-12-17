@@ -3,19 +3,20 @@
 [English](README.md) | **Русский** | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **Бесплатная программа для рисования и анимации: ощущение и кисти — как в PaintTool SAI 2.**
-Работает в Windows и Linux (и FreeBSD), дружит с графическими планшетами и открывает файлы
+Работает в Windows, Linux, FreeBSD и Android, дружит с графическими планшетами и открывает файлы
 `.sai2` и читает файлы PaintTool SAI 1 `.sai`. Версия 1.5.1.
 
 ![GrazySAI: окно рисования с навигатором, цветовым кругом, слоями и инструментами](docs/screenshot.png)
 
 ## Попробовать за минуту
 
-1. Откройте страницу [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) и скачайте архив для своей системы.
-2. Распакуйте и запустите программу. Устанавливать ничего не нужно.
+1. Откройте [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) и выберите файл для своей системы.
+2. На компьютере распакуйте архив и запустите программу. На Android установите подписанный APK.
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (для Windows 7 и 8 есть свой архив).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI`.
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
    - **FreeBSD**: пакет `.pkg` или архив.
-3. Рисуйте. Чтобы открыть рисунок, перетащите файл в окно.
+3. На компьютере можно перетащить рисунок в окно программы. На Android откройте его через системное окно выбора файлов.
 
 Программа сама обновляется с GitHub: когда выходит новая версия, в строке меню появляется
 тихое уведомление. Интерфейс на 10 языках, свой язык выбирается автоматически.

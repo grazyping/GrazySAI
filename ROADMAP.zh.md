@@ -12,8 +12,12 @@
 - **1.3** — 笔刷库、3D 姿势和数位板支持
 - **1.4** — 自动动作、图层样式、时间轴和木偶动画
 
+- **1.5.0** — 支持在 Android 上使用手写笔和触控操作。加快选区、填充、套索、渐变和变换的处理速度，分批处理大笔刷和水彩笔画。支持导出 PNG 精灵图及 JSON 元数据、AppImage 自动更新和十种语言的发行说明。
+- **[1.5.1](https://github.com/grazyping/GrazySAI/releases/tag/v1.5.1)** — 新增移动工具栏、紧凑菜单、滑出面板、防误触和通过 SAF 导入插件的功能。支持批量操作图层、预设字号及按文字系统分组显示字体。改进了颜色图标、缩放锚点、笔画收尾和文件恢复。
+
 ## 待解决的问题
 
+- [#126](https://github.com/grazyping/GrazySAI/issues/126) — 正在验证从手写笔切换到鼠标时的光标跳动、缩放抖动和笔画延迟问题。
 - [#117](https://github.com/grazyping/GrazySAI/issues/117) — 大画布操作延迟以及使用数位笔时仍显示鼠标指针的问题
 - [#118](https://github.com/grazyping/GrazySAI/issues/118) — Windows 11 下的笔输入延迟（Vulkan / DirectX 12）以及删除整套笔刷前的确认功能
 - 使用 GPU 加速镜头效果、中值滤波和旋转

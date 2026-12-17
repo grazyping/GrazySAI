@@ -4,6 +4,14 @@
 
 GrazySAI 在哪里运行、如何构建以及检查了什么（2026 年 10 月）。
 
+## Android 10+ (ARM64) · 1.5.1
+
+[`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+
+在设备上打开该文件并确认安装。使用系统文件选择器打开和保存作品。
+
+双指轻点可撤销，三指轻点可重做。长按画布可打开快捷调色板。使用手写笔时，可以在设置中关闭手指绘画。
+
 ## 摘要
 
 | 系统 | 构建 | 已检查 |

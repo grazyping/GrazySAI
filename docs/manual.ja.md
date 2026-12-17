@@ -2,7 +2,7 @@
 
 [English](manual.en.md) | [Русский](manual.md) | [Українська](manual.uk.md) | [Deutsch](manual.de.md) | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | **日本語** | [中文](manual.zh.md) | [한국어](manual.ko.md)
 
-GrazySAI は PaintTool SAI 2 をモデルとした描画プログラムです。キャンバスと絵の具を混ぜるブラシ、レイヤー、選択、定規、ペンタブレットとペンなど、SAI 2 の特徴を備えています。さらに、アニメーション、パペット変形、3D レイヤー、Clip Studio 風のドッキングパネルなど、多彩な機能を搭載しています。Windows と Linux（FreeBSD ビルドも存在）で動作し、`.sai2` ファイルの読み書きに対応し、PaintTool SAI 1 の `.sai` ファイルも読み込めます。
+GrazySAI は PaintTool SAI 2 をモデルとした描画プログラムです。キャンバスと絵の具を混ぜるブラシ、レイヤー、選択、定規、ペンタブレットとペンなど、SAI 2 の特徴を備えています。さらに、アニメーション、パペット変形、3D レイヤー、Clip Studio 風のドッキングパネルなど、多彩な機能を搭載しています。Windows と Linux（FreeBSD と Android ビルドも存在）で動作し、`.sai2` ファイルの読み書きに対応し、PaintTool SAI 1 の `.sai` ファイルも読み込めます。
 
 SAI で描画経験がある場合、既知の操作のほとんどがそのまま使えます。文中の「SAI と同じ」という表現は、まさにそのことを意味します。SAI の経験がない場合でも問題ありません。「最初の10分間」の章は、空のキャンバスから保存済みの画像までを段階的に説明します。
 
@@ -50,12 +50,21 @@ SAI で描画経験がある場合、既知の操作のほとんどがそのま�
 
 完成版ビルドは [Releases](https://github.com/grazyping/GrazySAI/releases) ページにあります。
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). 端末でファイルを開き、インストールを許可します。作品を開くときや保存するときは、システムのファイル選択画面を使います。
 - **Windows**: `GrazySAI-…-windows-x86_64.zip` をダウンロードし、展開して `GrazySAI.exe` を実行します。インストール不要です。
 - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` をダウンロードし、展開して `./GrazySAI` を実行します（ファイルも渡せます：`./GrazySAI drawing.sai2`）。
 
 Windows 7、Windows 8、FreeBSD 用のビルドも同じページにあります。
 
 ファイルをウィンドウにドラッグ＆ドロップすることで、開くこともできます。
+
+**Android · 1.5.1**
+
+2 本指でタップすると取り消し、3 本指でタップするとやり直しができます。キャンバスを長押しするとクイックパレットが開きます。ペンを使う場合は、設定で指による描画を無効にできます。
+
+**パソコン · 1.5.1**
+
+Ctrl を押しながらレイヤー名をクリックすると個別に、Shift を押しながらクリックすると範囲で選択できます。選択したレイヤーの移動、並べ替え、表示の切り替え、削除はそれぞれ 1 回で取り消せます。Ctrl+Alt を押しながら左右にドラッグするとブラシサイズが変わります。Esc で変更を取り消せます。
 
 ### アップデート
 

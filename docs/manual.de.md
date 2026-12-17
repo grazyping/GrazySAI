@@ -2,7 +2,7 @@
 
 [English](manual.en.md) | [Русский](manual.md) | [Українська](manual.uk.md) | **Deutsch** | [Français](manual.fr.md) | [Español](manual.es.md) | [Português](manual.pt.md) | [日本語](manual.ja.md) | [中文](manual.zh.md) | [한국어](manual.ko.md)
 
-GrazySAI ist ein Zeichenprogramm, das am PaintTool SAI 2 orientiert ist: Pinsel, die Farbe mit der Leinwand mischen, Ebenen, Auswahlen, Lineale und Grafiktablett-Stifte. Es bietet mehr: Animation, Marionetten-Verformung, 3D-Ebenen und Dock-Panelle wie in Clip Studio. Es läuft auf Windows und Linux (es existieren auch FreeBSD-Builds), öffnet und speichert `.sai2`-Dateien und liest PaintTool SAI 1 `.sai`-Dateien.
+GrazySAI ist ein Zeichenprogramm, das am PaintTool SAI 2 orientiert ist: Pinsel, die Farbe mit der Leinwand mischen, Ebenen, Auswahlen, Lineale und Grafiktablett-Stifte. Es bietet mehr: Animation, Marionetten-Verformung, 3D-Ebenen und Dock-Panelle wie in Clip Studio. Es läuft auf Windows und Linux (es existieren auch Builds für FreeBSD und Android), öffnet und speichert `.sai2`-Dateien und liest PaintTool SAI 1 `.sai`-Dateien.
 
 Wenn Sie bereits in SAI gezeichnet haben, ist das meiste, was Sie kennen, vorhanden: „wie in SAI" im Text bedeutet genau das. Falls nicht, kein Problem: „Die ersten zehn Minuten“ führt von einer leeren Leinwand zu einem gespeicherten Bild.
 
@@ -50,12 +50,21 @@ Wenn Sie bereits in SAI gezeichnet haben, ist das meiste, was Sie kennen, vorhan
 
 Ready-Builds finden Sie auf der [Releases](https://github.com/grazyping/GrazySAI/releases)-Seite.
 
+- **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk). Öffnen Sie die Datei auf dem Gerät und bestätigen Sie die Installation. Öffnen und speichern Sie Zeichnungen über die Systemdateiauswahl.
 - **Windows**: laden Sie `GrazySAI-…-windows-x86_64.zip` herunter, entpacken Sie es und starten Sie `GrazySAI.exe`. Eine Installation ist nicht erforderlich.
 - **Linux**: laden Sie `GrazySAI-…-linux-x86_64.tar.gz` herunter, entpacken Sie es und starten Sie `./GrazySAI` (Sie können eine Datei übergeben: `./GrazySAI drawing.sai2`).
 
 Windows 7, Windows 8 und FreeBSD haben ihre eigenen Builds auf derselben Seite.
 
 Eine Datei kann auch durch Ziehen auf das Fenster geöffnet werden.
+
+**Android · 1.5.1**
+
+Tippen Sie mit zwei Fingern, um eine Aktion rückgängig zu machen, oder mit drei, um sie zu wiederholen. Langes Drücken auf die Leinwand öffnet die Schnellpalette. Beim Zeichnen mit dem Stift können Sie die Fingereingabe zum Zeichnen in den Einstellungen deaktivieren.
+
+**Computer · 1.5.1**
+
+Klicken Sie mit Strg auf Ebenennamen, um einzelne Ebenen auszuwählen, oder mit der Umschalttaste für einen Bereich. Verschieben, Umsortieren, Ein- und Ausblenden oder Löschen lässt sich für die gesamte Auswahl in einem Schritt rückgängig machen. Mit Strg+Alt und Ziehen nach links oder rechts ändern Sie die Pinselgröße. Esc bricht ab.
 
 ### Aktualisierung
 

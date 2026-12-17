@@ -12,8 +12,12 @@ Version intégrale · [English](ROADMAP.en.md) · [Русский](ROADMAP.md)
 - **1.3** — Bibliothèque de pinceaux, poses 3D et tablettes graphiques
 - **1.4** — Actions automatiques, styles de calque, chronologie et animation de marionnettes
 
+- **1.5.0** — Android avec prise en charge du stylet et du toucher. Sélection, remplissage, lasso, dégradés et transformations plus rapides. Traitement par blocs des grands traits de pinceau et d’aquarelle. Export de planches de sprites PNG avec métadonnées JSON, mise à jour automatique de l’AppImage et notes de version en dix langues.
+- **[1.5.1](https://github.com/grazyping/GrazySAI/releases/tag/v1.5.1)** — Barre d’outils mobile, menu compact, panneaux coulissants, rejet de la paume et import de modules via SAF. Opérations sur plusieurs calques, tailles de texte prédéfinies et polices regroupées par écriture. Améliorations des icônes de couleur, du point d’ancrage du zoom, de la fin des traits et de la récupération des fichiers.
+
 ## Points en suspens
 
+- [#126](https://github.com/grazyping/GrazySAI/issues/126) — Nous vérifions les sauts du pointeur lors du passage du stylet à la souris, les tremblements du zoom et la latence des traits.
 - [#117](https://github.com/grazyping/GrazySAI/issues/117) — Lenteurs sur les grandes toiles et pointeur de la souris visible lors du dessin au stylet
 - [#118](https://github.com/grazyping/GrazySAI/issues/118) — Latence du stylet sous Windows 11 (Vulkan / DirectX 12) et suppression d’un jeu de pinceaux avec confirmation
 - Accélération par le GPU de l’effet de lentille, du filtre médian et de la rotation

@@ -12,6 +12,10 @@ il y a des gabarits, le test sur l'image d'exemple avec les erreurs par ligne et
 « Exporter vers GrazySAI » — le plugin apparaît aussitôt dans le menu du dessin ouvert. Ci-dessous —
 comment faire la même chose à la main.
 
+## Android · 1.5.1
+
+Le navigateur de modules importe et exporte les fichiers via le sélecteur Android (SAF). Son presse-papiers interne permet de copier des fichiers entre dossiers. Exportez les fichiers à conserver avant de vider le cache privé de l’application.
+
 ## Premier plugin en 10 minutes
 
 1. Créez un dossier avec deux fichiers.

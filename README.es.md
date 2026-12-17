@@ -3,21 +3,21 @@
 [English](README.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | **Español** | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | [한국어](README.ko.md)
 
 **Un programa de pintura gratuito para dibujar y animar, con una sensación y un motor de
-pinceles modelado en PaintTool SAI 2.** Funciona en Windows y Linux (y FreeBSD), trabaja
+pinceles modelado en PaintTool SAI 2.** Funciona en Windows, Linux, FreeBSD y Android, trabaja
 con tabletas gráficas y abre archivos `.sai2` y lee archivos `.sai` de PaintTool SAI 1.
-Versión 1.4.10.
+Versión 1.5.1.
 
 ![GrazySAI: la ventana de pintura con el navegador, la rueda de color, las capas y las herramientas](docs/screenshot.png)
 
 ## Pruébelo en un minuto
 
-1. Abra la página de [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest)
-   y descargue el archivo para su sistema.
-2. Descomprímalo y ejecute el programa. No hay que instalar nada.
+1. Abre [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) y elige el archivo de tu sistema.
+2. En el ordenador, descomprime el archivo y ejecuta el programa. En Android, instala el APK firmado.
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (Windows 7 y 8 tienen su propio archivo).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI`.
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
    - **FreeBSD**: un paquete `.pkg` o un archivo.
-3. Dibuje. Para abrir un dibujo, arrastre el archivo a la ventana.
+3. En el ordenador, arrastra el dibujo a la ventana. En Android, ábrelo con el selector de archivos del sistema.
 
 El programa se actualiza solo desde GitHub: cuando sale una nueva versión, aparece un
 aviso discreto en la barra de menús. La interfaz habla 10 idiomas y elige el suyo
