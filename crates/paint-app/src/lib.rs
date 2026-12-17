@@ -2749,6 +2749,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn autosave_to(&mut self, dir: &std::path::Path, interval: Duration) {
+        let active_dirty = self.active_dirty();
         let mut copies = Vec::new();
         let mut capture = |state: &mut recovery::Canvas, original: Option<&std::path::Path>, doc: &Document| {
             match recovery::snapshot(dir, state, original, doc) {
@@ -2759,7 +2760,7 @@ app.open_canvas_dialog(d == "resolution")
         let busy = self.live.is_some() || self.transform.is_some() || self.filter.is_some()
             || self.move_drag.is_some() || self.gradient.is_some() || self.mask_stroke.is_some()
             || self.line_stroke.is_some() || self.sel_stroke.is_some();
-        if self.dirty && !busy {
+        if active_dirty && !busy {
             capture(&mut self.canvas, self.file.as_deref(), &self.doc);
         }
         for t in self.tabs.iter_mut().flatten().filter(|t| t.dirty) {
@@ -5688,7 +5689,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Закрыть вкладку, спросив, если в ней есть несохранённое.
     fn request_close_tab(&mut self, i: usize) {
-        let dirty = if i == self.active_tab { self.dirty } else { self.tabs.get(i).and_then(|t| t.as_ref()).is_some_and(|t| t.dirty) };
+        let dirty = if i == self.active_tab { self.active_dirty() } else { self.tabs.get(i).and_then(|t| t.as_ref()).is_some_and(|t| t.dirty) };
         if dirty {
             self.close_ask = Some(i);
         } else {
@@ -5966,6 +5967,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.transform.is_some() {
             self.finish_transform(true);
         }
+        self.finish_text(true);
         let started = Instant::now();
         let result: Result<(), Box<dyn std::error::Error>> = match layered_ext(&path) {
             // стили слоя PSD и OpenRaster не хранят — в файл они идут пикселями (в рисовалке остаются стилями)
@@ -7647,7 +7649,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Следующий шаг «Закрыть все виды» (пока окно вопроса закрыто).
     fn close_all_step(&mut self) {
         while self.closing_all && self.close_ask.is_none() {
-            let pristine = self.views.len() == 1 && self.file.is_none() && !self.dirty && !self.doc.can_undo();
+            let pristine = self.views.len() == 1 && self.file.is_none() && !self.active_dirty() && !self.doc.can_undo();
             if pristine {
                 self.closing_all = false;
                 break;
@@ -14852,9 +14854,17 @@ impl PaintApp {
         }
     }
 
+    // Live edits are undoable only after commit. Asking to close must not
+    // silently discard them or finish the edit if the user cancels.
+    fn active_dirty(&self) -> bool {
+        self.dirty
+            || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
+            || self.gradient.as_ref().is_some_and(|e| e.g.from != e.g.to)
+    }
+
     /// Есть ли несохранённое хоть в одном холсте.
     fn any_dirty(&self) -> bool {
-        self.dirty || self.tabs.iter().flatten().any(|t| t.dirty)
+        self.active_dirty() || self.tabs.iter().flatten().any(|t| t.dirty)
     }
 
     /// Закрытие окна программы: при несохранённом — вопрос (как у SAI при выходе).
@@ -14877,7 +14887,7 @@ impl PaintApp {
             return;
         }
         if let Some(c) = self.exit_waiting.take() {
-            let still = if c == self.active_tab { self.dirty } else { self.tabs.get(c).and_then(|t| t.as_ref()).is_some_and(|t| t.dirty) };
+            let still = if c == self.active_tab { self.active_dirty() } else { self.tabs.get(c).and_then(|t| t.as_ref()).is_some_and(|t| t.dirty) };
             if still {
                 // сохранение отменили — программа остаётся открытой
                 self.exit_saving = false;
@@ -14885,7 +14895,8 @@ impl PaintApp {
                 return;
             }
         }
-        if self.dirty {
+        if self.active_dirty() {
+            self.finish_gradient(true);
             self.exit_waiting = Some(self.active_tab);
             self.save();
             return;
@@ -14907,7 +14918,7 @@ impl PaintApp {
         for (i, v) in self.views.iter().enumerate() {
             let (name, dirty) = match &self.tabs[v.canvas] {
                 Some(t) => (t.title(), t.dirty),
-                None => (self.file_name(), self.dirty),
+                None => (self.file_name(), self.active_dirty()),
             };
             if dirty && !names.contains(&name) && i < 1000 {
                 names.push(name);
@@ -15879,7 +15890,7 @@ impl eframe::App for PaintApp {
             "GrazySAI {} — {}{}",
             env!("CARGO_PKG_VERSION"),
             self.file_name(),
-            if self.dirty { " (*)" } else { "" }
+            if self.active_dirty() { " (*)" } else { "" }
         );
         // только при смене: каждая команда окну просит у egui новый кадр, и заголовок в каждом
         // кадре гонял перерисовку без остановки (~130 кадров в секунду в простое)
@@ -16035,7 +16046,7 @@ impl eframe::App for PaintApp {
                     let v = self.views[i];
                     let (name, dirty) = match &self.tabs[v.canvas] {
                         Some(t) => (t.title(), t.dirty),
-                        None => (self.file_name(), self.dirty),
+                        None => (self.file_name(), self.active_dirty()),
                     };
                     let zoom = if active { self.zoom } else { v.view.zoom };
                     // у холста несколько видов — номер вида, как в SAI
@@ -16674,6 +16685,66 @@ mod input_tests {
         app.update_gradient(&egui::Context::default());
         assert!(app.queue.is_empty());
         assert!(app.gradient_job.is_none());
+    }
+
+    #[test]
+    fn pending_text_is_protected_before_close_and_written_to_recovery() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        assert!(!app.any_dirty());
+        app.text_edit.as_mut().unwrap().text = "Draft".into();
+        app.text_changed();
+        app.request_close_view(app.active_view);
+        assert_eq!(app.close_ask, Some(app.active_tab));
+        assert!(app.any_dirty());
+        assert!(app.text_edit.is_some());
+
+        let dir = std::env::temp_dir().join(format!("gs-text-recovery-{}", std::process::id()));
+        app.autosave_to(&dir, Duration::from_secs(1));
+        assert!(app.recovery_job.take().unwrap().join().unwrap().is_empty());
+        let slot = &app.canvas.slot.as_ref().unwrap().file;
+        let doc = paint_formats::sai2_doc::load(slot).unwrap().document;
+        let raw = &doc.layers[1].vector.as_ref().unwrap().raw;
+        assert_eq!(paint_formats::sai2_text::parse(raw).unwrap().text(), "Draft");
+        app.canvas.clear();
+        std::fs::remove_file(dir.join("recovery.lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_save_commits_live_text_once() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().text = "Draft".into();
+        app.text_changed();
+        let path = std::env::temp_dir().join(format!("gs-exit-text-{}.sai2", std::process::id()));
+        app.file = Some(path.clone());
+        app.exit_saving = true;
+        app.check_exit(&egui::Context::default());
+        assert!(!app.exit_ok);
+        std::fs::remove_file(path).unwrap();
+        assert!(app.text_edit.is_none());
+        assert!(!app.any_dirty());
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn pending_gradient_blocks_close_all_but_a_click_does_not() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        assert!(!app.any_dirty());
+        app.gradient.as_mut().unwrap().g.to = [32.0, 0.0];
+        app.close_all_views();
+        assert_eq!(app.close_ask, Some(app.active_tab));
+        assert!(app.any_dirty());
+        assert!(app.gradient.is_some());
     }
 
     #[test]
