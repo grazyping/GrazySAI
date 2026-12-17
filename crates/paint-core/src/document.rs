@@ -75,6 +75,22 @@ pub const HISTORY_STEPS: usize = 100;
 pub const HISTORY_BYTES: usize = 2 << 30;
 
 impl HistoryEntry {
+    // Read the entire disk-backed part before changing the document. On
+    // failure leave the original entry (and its files) available for retry.
+    fn load_tiles(&mut self) -> Option<()> {
+        let mut loaded = Vec::new();
+        for (index, op) in self.0.iter().enumerate() {
+            if let Op::TilesOnDisk { path, spill } = op {
+                let tiles = crate::history_disk::load(spill)?;
+                loaded.push((index, Op::Tiles { path: path.clone(), tiles }));
+            }
+        }
+        for (index, op) in loaded {
+            self.0[index] = op;
+        }
+        Some(())
+    }
+
     /// Сколько памяти занимает шаг (плитки и слои — по их пикселям).
     fn bytes(&self) -> usize {
         fn layer_bytes(l: &Layer) -> usize {
@@ -746,6 +762,7 @@ impl Document {
 
     /// Отменяет последнее действие; возвращает плитки, которые изменились.
     pub fn undo(&mut self) -> Option<Vec<Key>> {
+        self.undo.last_mut()?.load_tiles()?;
         let HistoryEntry(ops) = self.undo.pop()?;
         let (back, keys) = self.apply_entry(ops);
         self.redo.push(HistoryEntry(back));
@@ -753,6 +770,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> Option<Vec<Key>> {
+        self.redo.last_mut()?.load_tiles()?;
         let HistoryEntry(ops) = self.redo.pop()?;
         let (back, keys) = self.apply_entry(ops);
         self.undo.push(HistoryEntry(back));
@@ -2518,6 +2536,29 @@ pub(crate) fn blend_paint(px: Px, rgb: [u8; 3], m: u32, preserve: bool) -> Px {
         out[3] = (m + (px[3] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16;
     }
     out
+}
+
+#[test]
+fn unreadable_history_does_not_partially_change_the_document() {
+    for redo in [false, true] {
+        let mut doc = Document::new(32, 32);
+        let spill = crate::history_disk::spill(&[((0, 0), Some(Tile::filled([0; 4])))]).unwrap();
+        spill.truncate_for_test();
+        let entry = HistoryEntry(vec![
+            Op::Visibility { path: vec![0], visible: false },
+            Op::TilesOnDisk { path: vec![0], spill },
+        ]);
+        if redo {
+            doc.redo.push(entry);
+            assert!(doc.redo().is_none());
+        } else {
+            doc.undo.push(entry);
+            assert!(doc.undo().is_none());
+        }
+        assert!(doc.layers[0].visible);
+        assert_eq!(doc.can_redo(), redo);
+        assert_eq!(doc.can_undo(), !redo);
+    }
 }
 
 #[test]

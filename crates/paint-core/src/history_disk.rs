@@ -37,6 +37,13 @@ pub struct Spill {
     bytes: u64,
 }
 
+#[cfg(test)]
+impl Spill {
+    pub(crate) fn truncate_for_test(&self) {
+        std::fs::File::create(&self.file).unwrap();
+    }
+}
+
 impl Drop for Spill {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file);
