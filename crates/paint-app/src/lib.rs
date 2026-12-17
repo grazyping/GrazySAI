@@ -5968,6 +5968,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn save_to(&mut self, path: PathBuf) {
+        self.finish_gradient(true);
         if self.transform.is_some() {
             self.finish_transform(true);
         }
@@ -6029,6 +6030,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn export_to(&mut self, path: PathBuf, ext: &str) {
+        self.finish_gradient(true);
         let result: Result<(), Box<dyn std::error::Error>> = match ext {
             "psd" | "psb" | "ora" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
             _ if !self.doc.fits_flat() => Err(trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&self.doc.width, &self.doc.height]).into()),
@@ -17463,6 +17465,53 @@ mod input_tests {
         app.queued.clear();
         app.pick_level(0.2);
         assert_eq!(app.queue.len(), 64);
+    }
+
+    #[test]
+    fn png_export_includes_pending_gradient_without_marking_saved() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.watermark_on = false;
+        app.gradient_press(Vec2::ZERO);
+        let edit = app.gradient.as_mut().unwrap();
+        edit.g.to = [32.0, 0.0];
+        edit.dirty = true;
+        let mut expected = Document::new(32, 32);
+        expected.layers[0].pixels = app.gradient_result(app.gradient.as_ref().unwrap());
+        assert_ne!(expected.flatten(), app.doc.flatten());
+        let path = std::env::temp_dir().join(format!("gs-gradient-{}.png", std::process::id()));
+        app.export_to(path.clone(), "png");
+        let (_, _, pixels) = paint_core::io::load_png(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(pixels == expected.flatten());
+        assert!(app.gradient.is_none());
+        assert!(app.dirty);
+        assert!(app.doc.can_undo());
+    }
+
+    #[test]
+    fn save_commits_pending_gradient_pixels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        let edit = app.gradient.as_mut().unwrap();
+        edit.g.to = [32.0, 0.0];
+        edit.dirty = true;
+        let expected = app.gradient_result(app.gradient.as_ref().unwrap());
+        let path = std::env::temp_dir().join(format!("gs-gradient-{}.sai2", std::process::id()));
+        app.save_to(path.clone());
+        let saved = paint_formats::sai2_doc::load(&path).unwrap().document;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.doc.layers[0].pixels.get(2, 2), expected.get(2, 2));
+        // SAI2 round-trips may quantize the color channels.
+        for (actual, target) in saved.layers[0].pixels.get(2, 2).into_iter().zip(expected.get(2, 2)) {
+            assert!(actual.abs_diff(target) <= 1);
+        }
+        assert!(app.gradient.is_none());
+        assert!(!app.dirty);
+        assert!(app.doc.can_undo());
     }
 
     #[test]
