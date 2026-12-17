@@ -930,6 +930,7 @@ fn layout_class(ctx: &egui::Context) -> LayoutClass {
 #[derive(Clone, Copy, PartialEq)]
 struct WindowOpts {
     ui_scale: f32,
+    menu_size: f32,
     /// Цвет и инструменты справа (по умолчанию слева).
     tools_right: bool,
     /// Навигатор и слои справа (по умолчанию справа).
@@ -958,7 +959,7 @@ struct WindowOpts {
 
 impl Default for WindowOpts {
     fn default() -> Self {
-        Self { ui_scale: 1.0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
+        Self { ui_scale: 1.0, menu_size: 12.0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
     }
 }
 
@@ -2559,6 +2560,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.bool("key_hints") {
             keys::set_hints(v);
         }
+        self.win.menu_size = s.f32("menu_size").filter(|v| v.is_finite()).unwrap_or(12.0).clamp(12.0, 18.0);
         if let Some(v) = s.f32("ui_scale") {
             self.win.ui_scale = v.clamp(1.0, 2.0);
         }
@@ -2913,6 +2915,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("grid_rows", self.grid_div[1]);
         s.set("grid_blend", self.grid_blend as u8);
         let w = &self.win;
+        s.set("menu_size", w.menu_size);
         s.set("ui_scale", w.ui_scale);
         s.set("tools_right", w.tools_right as u8);
         for (i, k) in SHOW_KEYS.iter().enumerate() {
@@ -8736,6 +8739,14 @@ app.open_canvas_dialog(d == "resolution")
         self.zoom = zoom;
     }
 
+    fn menu_font(style: &mut egui::Style, size: f32) {
+        for kind in [egui::TextStyle::Body, egui::TextStyle::Button, egui::TextStyle::Heading] {
+            if let Some(font) = style.text_styles.get_mut(&kind) {
+                font.size = if kind == egui::TextStyle::Heading { size + 2.0 } else { size };
+            }
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         // Мобильная адаптация (docs/mobile-adaptation-plan.md, фаза 2): горизонтальная панель
         // меню (~870px в русском, в длинных переводах больше) не влезает в телефон (360–430px)
@@ -9527,6 +9538,13 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 // как меню Window в SAI 2017
                 let w = &mut self.win;
+                ui.menu_button_scrolled(menu_icons::label("Шрифт меню и окон"), |ui| {
+                    for size in [12.0, 14.0, 16.0, 18.0] {
+                        if ui.selectable_value(&mut w.menu_size, size, format!("{size} pt")).clicked() {
+                            ui.close_menu();
+                        }
+                    }
+                });
                 ui.menu_button_scrolled(menu_icons::label("Масштаб интерфейса"), |ui| {
                     for z in [1.0_f32, 1.25, 1.5, 2.0] {
                         if sai_ui::menu_radio(ui, (w.ui_scale - z).abs() < 0.01, format!("{:.0}%", z * 100.0)).clicked() {
@@ -10049,6 +10067,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Колонка цвета и инструментов: `color` и `tools` — какие её части рисовать (в отделённом
     /// окне и во вкладке — одна).
     fn left_panel(&mut self, ui: &mut egui::Ui, color: bool, tools: bool) {
+        Self::menu_font(ui.style_mut(), 12.0);
         if color {
         let hue_stops = [
             Color32::from_rgb(235, 80, 80),
@@ -11566,6 +11585,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Колонка навигатора и слоёв: `nav` и `layers` — какие её части рисовать.
     fn right_panel(&mut self, ui: &mut egui::Ui, nav: bool, layers: bool) {
+        Self::menu_font(ui.style_mut(), 12.0);
         let mut changed = false;
         let show_nav = nav;
         if show_nav {
@@ -15903,6 +15923,10 @@ impl eframe::App for PaintApp {
             bottom: top_margin.bottom + self.safe_insets[3],
             ..top_margin
         });
+        let size = self.win.menu_size;
+        if ctx.style().text_styles[&egui::TextStyle::Body].size != size {
+            ctx.style_mut(|style| Self::menu_font(style, size));
+        }
         egui::TopBottomPanel::top("menu").frame(top_frame).show(ctx, |ui| self.menu_bar(ui));
         egui::TopBottomPanel::bottom("status").frame(bottom_frame).show_animated(ctx, self.win.show[6], |ui| {
             ui.horizontal(|ui| {
