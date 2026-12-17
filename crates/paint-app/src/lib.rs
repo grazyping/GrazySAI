@@ -12347,9 +12347,23 @@ app.open_canvas_dialog(d == "resolution")
                 1.0
             };
             if factor != 1.0 {
-                let anchor = to_canvas(pos, self.zoom, self.offset);
-                self.zoom = (self.zoom * factor).clamp(0.02, 32.0);
-                self.offset += anchor - to_canvas(pos, self.zoom, self.offset);
+                // Tail frames of a smooth wheel impulse must not track a moving pointer.
+                let key = response.id.with("wheel_anchor");
+                let fresh = ui.input(|i| i.raw_scroll_delta.y != 0.0);
+                let fixed = if zoom_delta != 1.0 || fresh {
+                    pos
+                } else {
+                    ui.data(|d| d.get_temp::<Pos2>(key)).unwrap_or(pos)
+                };
+                ui.data_mut(|d| d.insert_temp(key, fixed));
+                let next = (self.zoom * factor).clamp(0.02, 32.0);
+                if next != self.zoom {
+                    let anchor = to_canvas(fixed, self.zoom, self.offset);
+                    self.zoom = next;
+                    self.offset += anchor - to_canvas(fixed, self.zoom, self.offset);
+                }
+            } else {
+                ui.data_mut(|d| d.remove::<Pos2>(response.id.with("wheel_anchor")));
             }
         }
         let panning = middle || space || self.tool == Tool::Hand;
