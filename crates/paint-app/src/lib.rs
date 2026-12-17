@@ -9479,32 +9479,96 @@ app.open_canvas_dialog(d == "resolution")
     /// окне и во вкладке — одна).
     fn left_panel(&mut self, ui: &mut egui::Ui, color: bool, tools: bool) {
         if color {
+        let hue_stops = [
+            Color32::from_rgb(235, 80, 80),
+            Color32::from_rgb(235, 210, 70),
+            Color32::from_rgb(90, 210, 100),
+            Color32::from_rgb(70, 210, 220),
+            Color32::from_rgb(90, 140, 255),
+            Color32::from_rgb(220, 90, 220),
+            Color32::from_rgb(235, 80, 80),
+        ];
         // Переключатели панели цвета, как у образца: круг, ползунки RGB, ползунки HSV — каждый
         // показывается или прячется отдельно.
         ui.horizontal(|ui| {
             let b = Vec2::splat(18.0);
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
-                p.circle_stroke(r.center(), r.width() / 2.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
+                // Как у цветового круга: красный слева вверху, тон растёт по часовой.
+                let center = r.center();
+                let start = -0.75 * std::f32::consts::PI;
+                let color_at = move |t: f32| -> Color32 {
+                    let f = t.rem_euclid(1.0) * (hue_stops.len() - 1) as f32;
+                    let k = (f.floor() as usize).min(hue_stops.len() - 1);
+                    let f = f - k as f32;
+                    let c0 = hue_stops[k];
+                    let c1 = hue_stops[(k + 1).min(hue_stops.len() - 1)];
+                    Color32::from_rgb(
+                        (c0.r() as f32 + (c1.r() as f32 - c0.r() as f32) * f).round() as u8,
+                        (c0.g() as f32 + (c1.g() as f32 - c0.g() as f32) * f).round() as u8,
+                        (c0.b() as f32 + (c1.b() as f32 - c0.b() as f32) * f).round() as u8,
+                    )
+                };
+                let stroke = egui::epaint::PathStroke::new_uv(2.0_f32, move |_, pos| {
+                    let t = ((pos - center).angle() - start) / std::f32::consts::TAU;
+                    color_at(t)
+                });
+                let n = 96;
+                let points: Vec<Pos2> = (0..n)
+                    .map(|i| {
+                        let a = start + std::f32::consts::TAU * i as f32 / n as f32;
+                        center + Vec2::new(a.cos(), a.sin()) * (r.width() / 2.0)
+                    })
+                    .collect();
+                p.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(points, stroke)));
             })
             .clicked()
             {
                 self.color_views[0] = !self.color_views[0];
             }
-            for (i, tip) in [(1, tr("Ползунки RGB")), (2, tr("Ползунки HSV"))] {
-                if sai_ui::icon_button(ui, b, self.color_views[i], true, tip, |p, r, c| {
-                    for k in 0..3 {
-                        let y = r.top() + 2.0 + k as f32 * 4.0;
-                        p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
-                    }
-                })
-                .clicked()
-                {
-                    self.color_views[i] = !self.color_views[i];
+            if sai_ui::icon_button(ui, b, self.color_views[1], true, tr("Ползунки RGB"), |p, r, _| {
+                let colors = [
+                    Color32::from_rgb(235, 80, 80),
+                    Color32::from_rgb(90, 205, 100),
+                    Color32::from_rgb(90, 150, 255),
+                ];
+                for (k, color) in colors.into_iter().enumerate() {
+                    let y = r.top() + 2.0 + k as f32 * 4.0;
+                    p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, color));
                 }
+            })
+            .clicked()
+            {
+                self.color_views[1] = !self.color_views[1];
+            }
+            if sai_ui::icon_button(ui, b, self.color_views[2], true, tr("Ползунки HSV"), |p, r, _| {
+                let gradient = |p: &egui::Painter, y: f32, colors: &[Color32]| {
+                    let mut mesh = egui::Mesh::default();
+                    let last = (colors.len() - 1) as f32;
+                    for (i, color) in colors.iter().enumerate() {
+                        let x = r.left() + r.width() * i as f32 / last;
+                        mesh.colored_vertex(Pos2::new(x, y - 0.75), *color);
+                        mesh.colored_vertex(Pos2::new(x, y + 0.75), *color);
+                        if i > 0 {
+                            let v = (i * 2) as u32;
+                            mesh.add_triangle(v - 2, v - 1, v);
+                            mesh.add_triangle(v - 1, v + 1, v);
+                        }
+                    }
+                    p.add(egui::Shape::mesh(mesh));
+                };
+                gradient(p, r.top() + 2.0, &hue_stops);
+                gradient(p, r.top() + 6.0, &[Color32::WHITE, Color32::from_rgb(235, 80, 80)]);
+                gradient(p, r.top() + 10.0, &[Color32::BLACK, Color32::from_rgb(235, 80, 80)]);
+            })
+            .clicked()
+            {
+                self.color_views[2] = !self.color_views[2];
             }
             if sai_ui::icon_button(ui, b, self.color_views[3], true, tr("Смеситель цвета"), |p, r, c| {
+                let step = 3.5;
+                let y0 = r.center().y - step * 1.5;
                 for k in 0..4 {
-                    let y = r.top() + 2.0 + k as f32 * 3.5;
+                    let y = y0 + k as f32 * step;
                     p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
                 }
             })
@@ -9513,9 +9577,15 @@ app.open_canvas_dialog(d == "resolution")
                 self.color_views[3] = !self.color_views[3];
             }
             if sai_ui::icon_button(ui, b, self.color_views[4], true, tr("Образцы цвета"), |p, r, c| {
+                let gap = 1.0;
+                let cell = (r.width() - 2.0 * gap) / 3.0;
+                let step = cell + gap;
                 for k in 0..3 {
                     for j in 0..3 {
-                        let q = Rect::from_min_size(r.min + Vec2::new(j as f32 * 6.0, k as f32 * 6.0), Vec2::splat(4.5));
+                        let q = Rect::from_min_size(
+                            r.min + Vec2::new(j as f32 * step, k as f32 * step),
+                            Vec2::splat(cell),
+                        );
                         p.rect_filled(q, 0.0, c);
                     }
                 }
