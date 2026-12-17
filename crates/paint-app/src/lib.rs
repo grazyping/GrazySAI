@@ -2718,7 +2718,10 @@ app.open_canvas_dialog(d == "resolution")
         if !self.any_dirty() {
             return;
         }
-        let every = std::env::var("PAINT_AUTOSAVE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(self.opts.recovery_min.max(1) as u64 * 60);
+        // env читается один раз: autosave вызывают каждый кадр, а env::var — аллокация и обход environ
+        static AUTOSAVE_ENV_SECS: OnceLock<Option<u64>> = OnceLock::new();
+        let env_secs = *AUTOSAVE_ENV_SECS.get_or_init(|| std::env::var("PAINT_AUTOSAVE_SECS").ok().and_then(|v| v.parse().ok()));
+        let every = env_secs.unwrap_or(self.opts.recovery_min.max(1) as u64 * 60);
         let interval = Duration::from_secs(every);
         if let Some(wait) = interval.checked_sub(self.recovery_at.elapsed()) {
             if let Some(ctx) = &self.ctx {
