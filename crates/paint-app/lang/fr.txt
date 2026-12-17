@@ -1595,3 +1595,4 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Приватный кэш = Cache privé
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Sélecteur de couleur — roue et couleurs récentes
+Ctrl+Alt: размер кисти от 0,1 пикселя = Ctrl+Alt : taille à partir de 0,1 px
