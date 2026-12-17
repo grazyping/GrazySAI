@@ -15873,6 +15873,29 @@ impl eframe::App for PaintApp {
             }
         }
         self.dialogs(ctx);
+        // A driver can restore the independent mouse position after pen use.
+        // Mark the real click target without moving the OS pointer.
+        let marker = egui::Id::new("pen_cursor_locator");
+        let recent = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)));
+        let (pos, now, down, ink) = ctx.input(|i| (
+            i.pointer.latest_pos(), i.time, i.pointer.any_down(),
+            i.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. })),
+        ));
+        let (prev, mut until, mut pen_until) = ctx.data(|d| d.get_temp::<(Option<Pos2>, f64, f64)>(marker)).unwrap_or_default();
+        if ink || recent { pen_until = now + 1.0; }
+        if let Some(p) = pos {
+            if !down && now < pen_until && prev.is_some_and(|q| q.distance(p) > 120.0) {
+                until = now + 0.45;
+            }
+            if !down && now < until {
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, marker));
+                let radius = 12.0 + ((until - now) * 36.0) as f32;
+                painter.circle_stroke(p, radius, egui::Stroke::new(3.0_f32, Color32::BLACK));
+                painter.circle_stroke(p, radius, egui::Stroke::new(1.5_f32, Color32::WHITE));
+                ctx.request_repaint();
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(marker, (pos.or(prev), until, pen_until)));
 
         let t = Instant::now();
         let rendered = self.render_pending(Duration::from_millis(12));
