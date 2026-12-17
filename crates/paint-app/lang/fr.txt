@@ -1584,3 +1584,10 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Заблокировать ориентацию = Verrouiller l'orientation
 Палец двигает холст — коснуться, чтобы палец рисовал = Le doigt déplace la toile — toucher pour que le doigt dessine
 Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = Le doigt dessine — toucher pour que le doigt déplace (deux doigts)
+Импорт из внешнего хранилища = Importer depuis le stockage externe
+Импортировано: {0} = Importé : {0}
+Не удалось импортировать: {0} = Échec de l'importation : {0}
+
+Экспорт во внешнее хранилище = Exporter vers le stockage externe
+Экспортировано: {0} = Exporté : {0}
+Не удалось экспортировать: {0} = Échec de l'exportation : {0}

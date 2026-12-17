@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
+use crate::files;
 use crate::i18n::{tr, trf};
 use crate::sai_ui;
 
@@ -21,6 +22,7 @@ use crate::sai_ui;
 pub enum Mode {
     Open,
     Save,
+    Browse,
 }
 
 pub enum Outcome {
@@ -54,6 +56,12 @@ pub struct FileViewer {
     pub mode: Mode,
     pub dir: PathBuf,
     pub bookmarks: Vec<PathBuf>,
+    /// Android: граница навигации; на десктопе не задана.
+    root: Option<PathBuf>,
+    /// SAF/системный диалог импорта из внешнего хранилища (только Browse).
+    import: Option<files::Pending>,
+    /// SAF/системный диалог экспорта файла (Android).
+    export: Option<(PathBuf, files::Pending)>,
     pub view: u8,
     pub sort: u8,
     items: Vec<Item>,
@@ -153,12 +161,27 @@ impl FileViewer {
                 }
             });
         }
-        let dir = if dir.is_dir() { dir } else { home() };
+        let root = viewer_root();
+        let mut dir = if dir.is_dir() { dir } else { home() };
+        if let Some(root) = &root {
+            dir = dir
+                .canonicalize()
+                .ok()
+                .filter(|p| p.starts_with(root))
+                .unwrap_or_else(|| root.clone());
+        }
+        let mut bookmarks = bookmarks;
+        if let Some(root) = &root {
+            bookmarks.retain(|b| in_scope(Some(root), b));
+        }
         let save_fmt = SAVE_FORMATS.iter().position(|(e, _)| name.to_lowercase().ends_with(&format!(".{e}"))).unwrap_or(0);
         let mut v = Self {
             mode,
             dir: dir.clone(),
             bookmarks,
+            root,
+            import: None,
+            export: None,
             view: 0,
             sort: 0,
             items: Vec::new(),
@@ -167,7 +190,7 @@ impl FileViewer {
             expanded: HashSet::new(),
             subdirs: HashMap::new(),
             scroll_tree: true,
-            all_files: false,
+            all_files: mode == Mode::Browse,
             thumbs: HashMap::new(),
             queue,
             rx,
@@ -187,16 +210,37 @@ impl FileViewer {
 
     /// Перейти в папку: перечитать, раскрыть дерево до неё.
     fn go(&mut self, dir: PathBuf) {
+        let dir = if let Some(root) = &self.root {
+            let Ok(root) = root.canonicalize() else { return };
+            let Ok(dir) = dir.canonicalize() else { return };
+            if !dir.starts_with(root) {
+                return;
+            }
+            dir
+        } else {
+            dir
+        };
         self.dir = dir.clone();
         self.selected = None;
         self.status.clear();
         let mut p = Some(dir.as_path());
         while let Some(d) = p {
             self.expanded.insert(d.to_path_buf());
+            if self.root.as_deref() == Some(d) {
+                break;
+            }
             p = d.parent();
         }
         self.scroll_tree = true;
         self.reload();
+    }
+
+    fn in_root(&self, path: &Path) -> bool {
+        in_scope(self.root.as_deref(), path)
+    }
+
+    fn parent_dir(&self) -> Option<PathBuf> {
+        self.dir.parent().filter(|p| self.in_root(p)).map(Path::to_path_buf)
     }
 
     fn reload(&mut self) {
@@ -248,6 +292,9 @@ impl FileViewer {
 
     fn thumb(&mut self, ctx: &egui::Context, item: usize) -> Option<egui::TextureId> {
         let it = &self.items[item];
+        if !paint_formats::preview::supported(&it.path) {
+            return None;
+        }
         match self.thumbs.get(&it.path) {
             Some(Thumb::Ready(t)) => Some(t.id()),
             Some(_) => None,
@@ -285,13 +332,19 @@ impl FileViewer {
 
     /// Показ окна; `Some` — выбор сделан или окно закрыто.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        self.poll_import(ctx);
+        self.poll_export(ctx);
         self.take_ready(ctx);
         if self.thumbs.values().any(|t| matches!(t, Thumb::Loading)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         let mut out = None;
         let mut open = true;
-        let title = if self.mode == Mode::Open { tr("Открыть") } else { tr("Сохранить") };
+        let title = match self.mode {
+            Mode::Open => tr("Открыть"),
+            Mode::Save => tr("Сохранить"),
+            Mode::Browse => tr("Плагины"),
+        };
         let screen = ctx.screen_rect();
         egui::Window::new(title)
             .id(egui::Id::new("file_viewer"))
@@ -322,27 +375,113 @@ impl FileViewer {
         }
     }
 
+    /// Начать выбор файла через SAF (Android) или системный диалог (десктоп).
+    fn start_import(&mut self, ctx: &egui::Context) {
+        if self.import.is_some() || self.export.is_some() {
+            return;
+        }
+        self.status.clear();
+        self.import = Some(files::ask(files::Ask::Open, &self.dir.join("import"), ctx));
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android file browser export action"))]
+    fn start_export(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.import.is_some() || self.export.is_some() {
+            return;
+        }
+        self.status.clear();
+        self.export = Some((path.to_path_buf(), files::ask(files::Ask::ExportFile, path, ctx)));
+    }
+
+    fn poll_import(&mut self, ctx: &egui::Context) {
+        let answer = self.import.as_ref().and_then(|p| p.poll());
+        if let Some(answer) = answer {
+            self.import = None;
+            self.finish_import(answer);
+        } else if self.import.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let answer = self.export.as_ref().and_then(|(_, p)| p.poll());
+        if let Some(answer) = answer {
+            let (src, _) = self.export.take().unwrap();
+            self.finish_export(&src, answer);
+        } else if self.export.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn finish_import(&mut self, answer: files::Answer) {
+        match answer {
+            files::Answer::Path(src) => match import_file(&self.dir, &src) {
+                Ok(dest) => {
+                    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.status = trf("Импортировано: {0}", &[&name]);
+                    self.selected = None;
+                    self.reload();
+                }
+                Err(e) => self.status = trf("Не удалось импортировать: {0}", &[&e]),
+            },
+            files::Answer::Cancelled | files::Answer::Unavailable | files::Answer::Many(_) => {}
+        }
+    }
+
+    fn finish_export(&mut self, src: &Path, answer: files::Answer) {
+        match answer {
+            files::Answer::Path(dest) => match export_file(src, &dest) {
+                Ok(()) => {
+                    self.status = trf("Экспортировано: {0}", &[&files::display_path(&dest)]);
+                }
+                Err(e) => self.status = trf("Не удалось экспортировать: {0}", &[&e]),
+            },
+            files::Answer::Cancelled | files::Answer::Unavailable | files::Answer::Many(_) => {}
+        }
+    }
+
     fn contents(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
         let mut out = None;
         // путь цепочкой папок
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Путь:"));
-            let mut acc = PathBuf::new();
             let mut go = None;
-            for c in self.dir.components() {
-                acc.push(c.as_os_str());
-                let label = match c {
-                    std::path::Component::RootDir => "/".to_string(),
-                    other => other.as_os_str().to_string_lossy().into_owned(),
-                };
-                if label.is_empty() {
-                    continue;
+            if let Some(root) = self.root.clone() {
+                let root_label = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
+                if ui.add(egui::Button::new(root_label).small().frame(false)).clicked() {
+                    go = Some(root.clone());
                 }
-                if ui.add(egui::Button::new(label).small().frame(false)).clicked() {
-                    go = Some(acc.clone());
+                if let Ok(rel) = self.dir.strip_prefix(&root) {
+                    let mut acc = root;
+                    for c in rel.components() {
+                        let label = c.as_os_str().to_string_lossy().into_owned();
+                        if label.is_empty() {
+                            continue;
+                        }
+                        acc.push(c.as_os_str());
+                        ui.label("/");
+                        if ui.add(egui::Button::new(label).small().frame(false)).clicked() {
+                            go = Some(acc.clone());
+                        }
+                    }
                 }
-                if !matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_)) {
-                    ui.label("/");
+            } else {
+                let mut acc = PathBuf::new();
+                for c in self.dir.components() {
+                    acc.push(c.as_os_str());
+                    let label = match c {
+                        std::path::Component::RootDir => "/".to_string(),
+                        other => other.as_os_str().to_string_lossy().into_owned(),
+                    };
+                    if label.is_empty() {
+                        continue;
+                    }
+                    if ui.add(egui::Button::new(label).small().frame(false)).clicked() {
+                        go = Some(acc.clone());
+                    }
+                    if !matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_)) {
+                        ui.label("/");
+                    }
                 }
             }
             if let Some(d) = go {
@@ -385,14 +524,18 @@ impl FileViewer {
         // низ: тип файлов, имя и формат (сохранение), состояние, OK / Отмена
         ui.horizontal(|ui| {
             ui.label(tr("Тип:"));
-            let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai, *.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").to_string() };
-            let before = self.all_files;
-            egui::ComboBox::from_id_salt("fv_type").selected_text(label(self.all_files)).width(420.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.all_files, false, label(false));
-                ui.selectable_value(&mut self.all_files, true, label(true));
-            });
-            if before != self.all_files {
-                self.reload();
+            if self.mode == Mode::Browse {
+                ui.label(tr("Все файлы"));
+            } else {
+                let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai, *.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").to_string() };
+                let before = self.all_files;
+                egui::ComboBox::from_id_salt("fv_type").selected_text(label(self.all_files)).width(420.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.all_files, false, label(false));
+                    ui.selectable_value(&mut self.all_files, true, label(true));
+                });
+                if before != self.all_files {
+                    self.reload();
+                }
             }
             if self.mode == Mode::Save {
                 ui.label(tr("Имя:"));
@@ -407,11 +550,22 @@ impl FileViewer {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(170, 40, 30)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Отмена")).clicked() {
-                    out = Some(Outcome::Cancel);
-                }
-                if ui.button("OK").clicked() {
-                    out = self.ok();
+                if self.mode == Mode::Browse {
+                    if ui.button(tr("Закрыть")).clicked() {
+                        out = Some(Outcome::Cancel);
+                    }
+                    let busy = self.import.is_some() || self.export.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Импорт из внешнего хранилища"))).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.start_import(&ctx);
+                    }
+                } else {
+                    if ui.button(tr("Отмена")).clicked() {
+                        out = Some(Outcome::Cancel);
+                    }
+                    if ui.button("OK").clicked() {
+                        out = self.ok();
+                    }
                 }
             });
         });
@@ -424,7 +578,7 @@ impl FileViewer {
             out = out.or_else(|| self.ok());
         }
         if back && !typing {
-            if let Some(p) = self.dir.parent().map(Path::to_path_buf) {
+            if let Some(p) = self.parent_dir() {
                 self.go(p);
             }
         }
@@ -452,6 +606,13 @@ impl FileViewer {
                 } else {
                     Some(Outcome::Save(p))
                 }
+            }
+            Mode::Browse => {
+                let it = self.items.get(self.selected?)?;
+                if it.dir {
+                    self.pending_dir = Some(it.path.clone());
+                }
+                None
             }
         }
     }
@@ -514,6 +675,10 @@ impl FileViewer {
         let mut go = None;
         let mut remove = None;
         let mut swap = None;
+        let root = self.root.clone();
+        if let Some(root) = root.as_deref() {
+            self.bookmarks.retain(|b| in_scope(Some(root), b));
+        }
         if self.bookmarks.is_empty() {
             ui.weak(tr("Закладок нет: звёздочка над миниатюрами добавляет текущую папку"));
         }
@@ -553,8 +718,9 @@ impl FileViewer {
         let mut out = None;
         let b = Vec2::splat(22.0);
         ui.horizontal(|ui| {
-            if sai_ui::icon_button(ui, b, false, self.dir.parent().is_some(), tr("Вверх (Backspace)"), |p, r, c| sai_ui::glyph(p, r, c, "up")).clicked() {
-                if let Some(p) = self.dir.parent().map(Path::to_path_buf) {
+            let up = self.parent_dir();
+            if sai_ui::icon_button(ui, b, false, up.is_some(), tr("Вверх (Backspace)"), |p, r, c| sai_ui::glyph(p, r, c, "up")).clicked() {
+                if let Some(p) = up {
                     self.go(p);
                 }
             }
@@ -562,17 +728,19 @@ impl FileViewer {
                 self.thumbs.clear();
                 self.reload();
             }
-            if sai_ui::icon_button(ui, b, false, true, tr("Новая папка"), |p, r, c| sai_ui::glyph(p, r, c, "new_folder")).clicked() {
-                self.new_folder = Some(tr("Новая папка").to_string());
-            }
-            let sel = self.selected.and_then(|i| self.items.get(i)).map(|it| it.path.clone());
-            if sai_ui::icon_button(ui, b, false, sel.is_some(), tr("Переименовать"), |p, r, c| sai_ui::glyph(p, r, c, "pen")).clicked() {
-                if let Some(p) = &sel {
-                    self.rename = Some((p.clone(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            if self.mode != Mode::Browse {
+                if sai_ui::icon_button(ui, b, false, true, tr("Новая папка"), |p, r, c| sai_ui::glyph(p, r, c, "new_folder")).clicked() {
+                    self.new_folder = Some(tr("Новая папка").to_string());
                 }
-            }
-            if sai_ui::icon_button(ui, b, false, sel.is_some(), tr("Удалить"), |p, r, c| sai_ui::glyph(p, r, c, "delete")).clicked() {
-                self.delete_ask = sel;
+                let sel = self.selected.and_then(|i| self.items.get(i)).map(|it| it.path.clone());
+                if sai_ui::icon_button(ui, b, false, sel.is_some(), tr("Переименовать"), |p, r, c| sai_ui::glyph(p, r, c, "pen")).clicked() {
+                    if let Some(p) = &sel {
+                        self.rename = Some((p.clone(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                    }
+                }
+                if sai_ui::icon_button(ui, b, false, sel.is_some(), tr("Удалить"), |p, r, c| sai_ui::glyph(p, r, c, "delete")).clicked() {
+                    self.delete_ask = sel;
+                }
             }
             let marked = self.bookmarks.contains(&self.dir);
             if sai_ui::icon_button(ui, b, marked, true, tr("Текущую папку — в закладки"), |p, r, c| {
@@ -653,18 +821,30 @@ impl FileViewer {
         }
         let path = self.items[i].path.clone();
         let dir = self.items[i].dir;
+        #[cfg(target_os = "android")]
+        let can_transfer = self.import.is_none() && self.export.is_none();
         resp.context_menu(|ui| {
-            if ui.add(crate::menu_icons::button(if dir || self.mode == Mode::Open { "Открыть" } else { "Сохранить сюда" })).clicked() {
+            if (dir || self.mode == Mode::Open)
+                && ui.add(crate::menu_icons::button("Открыть")).clicked()
+            {
                 self.selected = Some(i);
                 out = self.ok();
                 ui.close_menu();
             }
-            if ui.add(crate::menu_icons::button("Переименовать…")).clicked() {
-                self.rename = Some((path.clone(), path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-                ui.close_menu();
+            if self.mode != Mode::Browse || !dir {
+                if ui.add(crate::menu_icons::button("Переименовать…")).clicked() {
+                    self.rename = Some((path.clone(), path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                    ui.close_menu();
+                }
+                if ui.add(crate::menu_icons::button("Удалить…")).clicked() {
+                    self.delete_ask = Some(path.clone());
+                    ui.close_menu();
+                }
             }
-            if ui.add(crate::menu_icons::button("Удалить…")).clicked() {
-                self.delete_ask = Some(path.clone());
+            #[cfg(target_os = "android")]
+            if !dir && ui.add_enabled(can_transfer, crate::menu_icons::button("Экспорт во внешнее хранилище")).clicked() {
+                let ctx = ui.ctx().clone();
+                self.start_export(&path, &ctx);
                 ui.close_menu();
             }
             if dir && ui.add(crate::menu_icons::button("В закладки")).clicked() {
@@ -712,9 +892,10 @@ impl FileViewer {
                 (None, Some(Thumb::Failed)) => {
                     p.text(area.center(), egui::Align2::CENTER_CENTER, "ERROR", egui::FontId::proportional(12.0), Color32::from_rgb(220, 30, 60));
                 }
-                _ => {
+                _ if paint_formats::preview::supported(&it.path) => {
                     p.text(area.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(16.0), sai_ui::dim());
                 }
+                _ => {}
             }
         }
         let galley = ui.painter().layout(it.name.clone(), egui::FontId::proportional(12.0), sai_ui::ink(), CELL.x - 8.0);
@@ -830,8 +1011,66 @@ impl FileViewer {
 }
 
 /// Корни дерева: в Windows — диски, иначе `/` и домашняя папка.
+fn in_scope(root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = root else { return true };
+    let Ok(root) = root.canonicalize() else { return false };
+    path.canonicalize().is_ok_and(|p| p.starts_with(root))
+}
+
+/// Имя для импорта: сохраняем имя, а при совпадении добавляем « (2)», « (3)»…
+fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let Some(name) = Path::new(name).file_name() else { return dir.join("imported"); };
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = Path::new(name).file_stem().unwrap_or(name).to_string_lossy();
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned());
+    for n in 2.. {
+        let mut candidate = format!("{stem} ({n})");
+        if let Some(ext) = &ext {
+            candidate.push('.');
+            candidate.push_str(ext);
+        }
+        let path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    unreachable!()
+}
+
+fn import_file(dir: &Path, src: &Path) -> Result<PathBuf, String> {
+    let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
+    let dest = unique_destination(dir, name);
+    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+fn export_file(src: &Path, dest: &Path) -> Result<(), String> {
+    let same = src.canonicalize().ok() == dest.canonicalize().ok();
+    if !same {
+        std::fs::copy(src, dest).map_err(|e| e.to_string())?;
+    }
+    files::saf_flush(dest)
+}
+
+#[cfg(target_os = "android")]
+fn viewer_root() -> Option<PathBuf> {
+    let home = home();
+    // На Android дерево и навигация начинаются с приватного files/, а не с /
+    Some(home.canonicalize().unwrap_or(home))
+}
+
+#[cfg(not(target_os = "android"))]
+fn viewer_root() -> Option<PathBuf> {
+    None
+}
+
 fn roots() -> Vec<PathBuf> {
-    if cfg!(windows) {
+    if let Some(root) = viewer_root() {
+        vec![root]
+    } else if cfg!(windows) {
         (b'A'..=b'Z').map(|c| PathBuf::from(format!("{}:\\", c as char))).filter(|p| p.exists()).collect()
     } else {
         vec![PathBuf::from("/")]
@@ -958,6 +1197,77 @@ mod tests {
         v.apply_pending();
         assert_eq!(v.dir, sub);
         assert!(v.items.is_empty());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn browse_mode_shows_all_files_and_never_opens_a_file() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-browse-{}", std::process::id()));
+        let sub = d.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(d.join("plugin.gsplugin"), b"x").unwrap();
+        let mut v = FileViewer::new(Mode::Browse, d.clone(), String::new(), Vec::new());
+        v.reload();
+        let file = v.items.iter().position(|it| it.name == "plugin.gsplugin").unwrap();
+        v.selected = Some(file);
+        assert!(v.ok().is_none(), "browse mode must not open a plugin file");
+        let dir = v.items.iter().position(|it| it.dir).unwrap();
+        v.selected = Some(dir);
+        assert!(v.ok().is_none());
+        assert_eq!(v.pending_dir.as_deref(), Some(sub.as_path()));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn scoped_viewer_cannot_go_above_its_root() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-scope-{}", std::process::id()));
+        let root = d.join("files");
+        let plugins = root.join("GrazySAI").join("plugins");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let mut v = FileViewer::new(Mode::Browse, plugins.clone(), String::new(), Vec::new());
+        v.root = Some(root.clone());
+        v.go(plugins.clone());
+        assert_eq!(v.dir, plugins.canonicalize().unwrap());
+        v.go(root.clone());
+        assert!(v.parent_dir().is_none());
+        v.go(outside.clone());
+        assert_eq!(v.dir, root);
+        assert!(v.in_root(&root));
+        assert!(!v.in_root(&outside));
+        assert!(!in_scope(Some(&root), &outside));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn importing_a_file_copies_it_into_the_browsed_directory() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-import-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("source.gsplugin");
+        std::fs::write(&src, b"plugin payload").unwrap();
+        let dir = d.join("plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = import_file(&dir, &src).unwrap();
+        assert_eq!(first, dir.join("source.gsplugin"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"plugin payload");
+        let second = import_file(&dir, &src).unwrap();
+        assert_eq!(second, dir.join("source (2).gsplugin"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"plugin payload");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn exporting_a_file_copies_it_to_the_chosen_destination() {
+        let d = std::env::temp_dir().join(format!("grazysai-fv-export-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("plugin.gsplugin");
+        let dest = d.join("exported.gsplugin");
+        std::fs::write(&src, b"plugin payload").unwrap();
+        export_file(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"plugin payload");
         std::fs::remove_dir_all(d).ok();
     }
 

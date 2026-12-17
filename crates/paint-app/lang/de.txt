@@ -1584,3 +1584,10 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Заблокировать ориентацию = Bildausrichtung sperren
 Палец двигает холст — коснуться, чтобы палец рисовал = Finger verschiebt die Leinwand — tippen, damit der Finger malt
 Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = Finger malt — tippen, damit der Finger verschiebt (zwei Finger)
+Импорт из внешнего хранилища = Aus externem Speicher importieren
+Импортировано: {0} = Importiert: {0}
+Не удалось импортировать: {0} = Import fehlgeschlagen: {0}
+
+Экспорт во внешнее хранилище = In externen Speicher exportieren
+Экспортировано: {0} = Exportiert: {0}
+Не удалось экспортировать: {0} = Export fehlgeschlagen: {0}

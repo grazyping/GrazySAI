@@ -1585,3 +1585,10 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Заблокировать ориентацию = Lock orientation
 Палец двигает холст — коснуться, чтобы палец рисовал = Finger pans the canvas — tap to let the finger draw
 Палец рисует — коснуться, чтобы палец двигал холст (два пальца) = Finger draws — tap to let the finger pan (two fingers)
+Импорт из внешнего хранилища = Import from external storage
+Импортировано: {0} = Imported: {0}
+Не удалось импортировать: {0} = Failed to import: {0}
+
+Экспорт во внешнее хранилище = Export to external storage
+Экспортировано: {0} = Exported: {0}
+Не удалось экспортировать: {0} = Failed to export: {0}

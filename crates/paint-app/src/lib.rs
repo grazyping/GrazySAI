@@ -4393,6 +4393,9 @@ app.open_canvas_dialog(d == "resolution")
         if ui.add(menu_icons::button("Открыть папку плагинов")).clicked() {
             if let Some(d) = plugins::dir() {
                 let _ = std::fs::create_dir_all(&d);
+                #[cfg(target_os = "android")]
+                self.open_viewer_at(d, file_viewer::Mode::Browse, String::new());
+                #[cfg(not(target_os = "android"))]
                 update::open_url(&d.display().to_string());
             }
             ui.close_menu();
@@ -5754,6 +5757,10 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             String::new()
         };
+        self.open_viewer_at(dir, mode, name);
+    }
+
+    fn open_viewer_at(&mut self, dir: PathBuf, mode: file_viewer::Mode, name: String) {
         let mut v = file_viewer::FileViewer::new(mode, dir, name, self.viewer_marks.clone());
         (v.view, v.sort) = self.viewer_view;
         self.viewer = Some((self.canvas.id, v));
@@ -5766,7 +5773,9 @@ app.open_canvas_dialog(d == "resolution")
         let Some(out) = out else { return };
         let (owner, v) = self.viewer.take().unwrap();
         self.viewer_marks = v.bookmarks.clone();
-        self.viewer_dir = Some(v.dir.clone());
+        if v.mode != file_viewer::Mode::Browse {
+            self.viewer_dir = Some(v.dir.clone());
+        }
         self.viewer_view = (v.view, v.sort);
         self.save_settings();
         match out {
@@ -5895,6 +5904,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.status = tr("Отмена").to_string();
             }
             (files::Answer::Unavailable, files::Ask::Tip) => self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти")),
+            (_, files::Ask::ExportFile) => {}
             (files::Answer::Cancelled, _) | (_, files::Ask::SavePlugin) | (_, files::Ask::OpenWasm) | (_, files::Ask::Watermark) => {}
         }
     }
