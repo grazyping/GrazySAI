@@ -10,7 +10,7 @@ third number.
 On 16 October 2026 **1.0.0** was released: everything on the 1.0 list is done. Next come
 feedback, Clip Studio Paint-like filters and ideas from Krita.
 
-On 23 October 2026 **1.1.0** was released: new features from SAI 2 after 2017. From this version on, releases come by sections: a section is done in full, tested and released as one version with the next second number: 1.2.0 — interface as in SAI 2 (checked on Windows), 1.3.0 (24 October 2026) — brush library, SAI 2 and Photoshop brushes, 3D poses and lines, menu icons, tablets (WinTab, tilt), FreeBSD and Windows 7 builds, 1.4.0 (24 October 2026) — from Clip Studio Paint and After Effects: auto actions, layer styles and correction layers, FBX/VRM/PMX/COLLADA import, command search and quick access, timeline and animation, puppet.
+On 23 October 2026 **1.1.0** was released: new features from SAI 2 after 2017. From this version on, releases come by sections: a section is done in full, tested and released as one version with the next second number: 1.2.0 — interface as in SAI 2 (checked on Windows), 1.3.0 (24 October 2026) — brush library, SAI 2 and Photoshop brushes, 3D poses and lines, menu icons, tablets (WinTab, tilt), FreeBSD and Windows 7 builds, 1.4.0 (24 October 2026) — from Clip Studio Paint and After Effects: auto actions, layer styles and correction layers, FBX/VRM/PMX/COLLADA import, command search and quick access, timeline and animation, puppet. 15 December 2026 — **1.5.0**: first Android support (touch and pen, SAF), tools optimised several times over, chunked Brush and Watercolor, sprite sheet export (#121), AppImage self-update. 17 December 2026 — **1.5.1**: mobile interface (phases 1–3: touch dock, burger menu, palm rejection, gestures), Android plugin file browser with SAF (#129), multiple layers (#135), text presets and language-aware font groups (#137), issue #126 fixes (partially).
 
 On GitHub every stage is a milestone with a progress bar
 ([Milestones](https://github.com/grazyping/GrazySAI/milestones)) and every item is an issue
@@ -351,6 +351,26 @@ From the tester's feedback:
 - [x] GrazySAI Convert, a format converter: pictures (SAI 2, PSD, PSB, OpenRaster, images) and 3D models (glTF, VRM, OBJ, FBX, PMX, COLLADA → GLB, OBJ) in batches (1.4.1)
 - [x] Faster filters, rotation and transform, magic wand, smudge (2–10×); canvases up to 30000×30000 in the window (big ones shown as reduced copies), up to 100000×100000 in `.sai2` and the converter; the program no longer loads the CPU while idle (1.4.2)
 - [x] Smooth left and right dragging with the Zoom tool, enabled in Options (1.4.7, #115)
+
+### 1.5 — Android and mobile interface (current version 1.5.1)
+
+- [x] Android support (arm64, Android 10+): touch and pen drawing, mouse, text input, file picking via the system dialog (SAF) (1.5.0)
+- [x] Tool optimization: selection, fill, lasso, gradient, transform — several times faster (select-all up to ~20x) (1.5.0)
+- [x] Chunked Brush and Watercolor: large stroke batches are split into per-frame chunks — the interface no longer freezes (1.5.0)
+- [x] Sprite sheet export (#121): the animation timeline becomes a PNG cell atlas + JSON metadata (1.5.0)
+- [x] AppImage self-update: the new file replaces the running one in place (1.5.0)
+- [x] Release notes in the interface language — 10 languages (1.5.0)
+- [x] Mobile interface (phases 1–3): bottom touch dock, burger menu, full-width canvas with overlay panels, panel bottom sheets, collapsible Navigator thumbnail — all buttons visible on reference screens in any orientation (1.5.1)
+- [x] Palm rejection: stylus/finger modes and a setting in Settings; two/three-finger tap — undo/redo; long-press — quick palette (size, color, eyedropper) (1.5.1)
+- [x] Finger strokes at full pressure; system bar insets — buttons no longer hide under navigation; color swatch in the dock (wheel + recent) (1.5.1)
+- [x] Plugin file browser with SAF import/export, private cache rescue, and an internal file clipboard (#129); build script and APK naming fixed (#128) (1.5.1)
+- [x] Color panel icons: hue spectrum on the wheel, saturation/value gradients, RGB vs HSV distinction (#127) (1.5.1)
+- [x] Issue #126 (partial): Ctrl+Alt+drag resizes the brush from the press origin, Escape cancels (#130); 16-point pen click tolerance; the zoom tool keeps the nearest document edge fixed outside the sheet (#133); raster strokes end exactly at the pointer (1.5.1)
+- [x] Multiple layers: Ctrl/Shift selection, bulk visibility/move/reorder/hide/delete — one undo operation (#135) (1.5.1)
+- [x] Text: size presets and font grouping by script (Cyrillic incl. Ё, Chinese, kana, hangul) (#137) (1.5.1)
+- [x] Performance: status bar, 3D asset comparison, autosave, canvas, studio plugin dynamics — no per-frame processing; single-pass i18n substitution (1.5.1)
+- [x] Fixes: recovery prompt order (recovery.sai2 first), parallel test runs (SIGSEGV and races), Android code gated for desktop builds (1.5.1)
+- [ ] Issue #126 leftovers: cursor on pen→mouse switch (#131), zoom jitter (#134), first-stroke latency (#136) — need diagnostics and measurements on the author's device; draft PRs are open
 
 ## Ahead
 

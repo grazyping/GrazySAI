@@ -2,7 +2,7 @@
 //! анимации, кадры, проигрывание, Onion skin), вывод в GIF, APNG, PNG-кадры и видео (ffmpeg).
 
 use crate::i18n::{tr, trf};
-use crate::{fit_win_w, files, menu_icons, sai_ui, PaintApp};
+use crate::{fit_win_w, files, menu_icons, sai_ui, MenuScrollExt, PaintApp};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use paint_core::anim::AnimTrack;
 use paint_core::layer::Layer;
@@ -247,7 +247,7 @@ impl PaintApp {
 
     /// Меню «Анимация».
     pub(crate) fn anim_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(tr("Анимация"), |ui| {
+        ui.menu_button_scrolled(tr("Анимация"), |ui| {
             if ui.add(menu_icons::button("Новая папка анимации")).clicked() {
                 self.new_anim_folder();
                 ui.close_menu();
@@ -276,7 +276,7 @@ impl PaintApp {
                 ui.close_menu();
             }
             ui.separator();
-            ui.menu_button(menu_icons::label("Вывод анимации"), |ui| {
+            ui.menu_button_scrolled(menu_icons::label("Вывод анимации"), |ui| {
                 let ffmpeg = *self.timeline.ffmpeg.get_or_insert_with(paint_formats::anim_export::has_ffmpeg);
                 for (k, (label, _)) in EXPORTS.iter().enumerate() {
                     let enabled = k != 3 || ffmpeg;
