@@ -104,31 +104,55 @@ impl Studio {
         }
     }
 
-    /// Своя динамика из плагинов: плагин из вкладки «Плагин» (если в нём есть динамика) и
-    /// установленные в GrazySAI. Ключ — «id/имя».
-    fn plugin_dynamics(&mut self) -> Vec<(String, String, paint_plugin::Plugin)> {
-        // установленные — из кеша (не чаще раза в 2 с), плагин из редактора — всегда свежий
+    /// Установленные в GrazySAI плагины — из кеша (не чаще раза в 2 с); обновляет кеш.
+    fn dyn_cache_fresh(&mut self) {
         let fresh = self.dyn_cache.as_ref().is_some_and(|(t, _)| t.elapsed() < std::time::Duration::from_secs(2));
         if !fresh {
             self.dyn_cache = Some((std::time::Instant::now(), installed_plugins()));
         }
-        let mut list: Vec<paint_plugin::Plugin> = self.plugin.current().filter(|p| !p.dynamics.is_empty()).cloned().into_iter().collect();
-        for p in self.dyn_cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default() {
-            if !list.iter().any(|q| q.id == p.id) {
-                list.push(p);
-            }
-        }
-        list.into_iter().flat_map(|p| p.dynamics.clone().into_iter().map(move |(n, _)| (format!("{}/{n}", p.id), format!("{} — {n}", p.name), p.clone()))).collect()
     }
 
-    /// Мазок кистью с её динамикой из плагина.
+    /// Своя динамика из плагинов: плагин из вкладки «Плагин» (если в нём есть динамика) и
+    /// установленные в GrazySAI. Ключи — «id/имя». Только подписи: байты плагинов не копируются
+    /// (Plugin.files держит wasm-модули, и копия их каждый кадр была бы перегрузкой).
+    fn plugin_dyn_labels(&mut self) -> Vec<(String, String)> {
+        self.dyn_cache_fresh();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(p) = self.plugin.current().filter(|p| !p.dynamics.is_empty()) {
+            for (n, _) in &p.dynamics {
+                out.push((format!("{}/{n}", p.id), format!("{} — {n}", p.name)));
+            }
+            ids.push(p.id.clone());
+        }
+        for p in self.dyn_cache.iter().flat_map(|(_, v)| v.iter()) {
+            if ids.contains(&p.id) {
+                continue;
+            }
+            for (n, _) in &p.dynamics {
+                out.push((format!("{}/{n}", p.id), format!("{} — {n}", p.name)));
+            }
+        }
+        out
+    }
+
+    /// Мазок кистью с её динамикой из плагина: плагин находится по ссылке (сначала редакторский,
+    /// затем установленные), без копирования байтов.
     fn stroke(&mut self) -> Stroke {
         let mut st = self.brush.stroke(None);
         if let Some(spec) = self.brush.dyn_plugin.clone() {
-            if let Some((_, _, p)) = self.plugin_dynamics().into_iter().find(|(k, _, _)| *k == spec) {
-                match paint_plugin::dynamics_hook(&p, spec.split_once('/').map_or("", |s| s.1)) {
-                    Ok((h, _)) => st.dyn_hook = Some(h),
-                    Err(e) => self.status = e,
+            if let Some((id, name)) = spec.split_once('/') {
+                self.dyn_cache_fresh();
+                let found = self
+                    .plugin
+                    .current()
+                    .filter(|p| !p.dynamics.is_empty() && p.id == id)
+                    .or_else(|| self.dyn_cache.iter().flat_map(|(_, v)| v.iter()).find(|p| p.id == id))
+                    .map(|p| paint_plugin::dynamics_hook(p, name));
+                match found {
+                    Some(Ok((h, _))) => st.dyn_hook = Some(h),
+                    Some(Err(e)) => self.status = e,
+                    None => {}
                 }
             }
         }
@@ -274,7 +298,7 @@ impl Studio {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        let plugin_dyns: Vec<(String, String)> = self.plugin_dynamics().into_iter().map(|(k, l, _)| (k, l)).collect();
+        let plugin_dyns = self.plugin_dyn_labels();
         let b = &mut self.brush;
         let mut changed = false;
         egui::CollapsingHeader::new(tr("Кисть")).default_open(true).show(ui, |ui| {
