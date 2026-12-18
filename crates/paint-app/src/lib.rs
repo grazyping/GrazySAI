@@ -3596,11 +3596,10 @@ app.open_canvas_dialog(d == "resolution")
         let mut path = self.selected.clone();
         let index = path.pop().map_or(0, |i| i + 1);
         path.push(index);
-        let layer = Layer::new(tr("Текст"));
-        let uid = layer.uid;
-        let keys = self.doc.insert_layer_quiet(&path, layer);
+        let keys = self.doc.insert_layer_quiet(&path, Layer::new(tr("Текст")));
         self.selected = path.clone();
         self.after_structure_quiet(keys);
+        let Some(uid) = self.doc.layer(&path).map(|l| l.uid) else { return };
         self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path, x, y, text: String::new(), caret: 0, created: true, orig: None, base: None, changed: false });
         self.text_refresh();
     }
