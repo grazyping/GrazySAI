@@ -867,6 +867,9 @@ impl ScratchPad {
 
 /// Холст во вкладке, пока он не активен (у активного эти поля — в `PaintApp`).
 struct Tab {
+    last_end: Option<InputPoint>,
+    line_plot: Option<(Vec<usize>, Vec<[f64; 2]>)>,
+    cp_sel: Option<CpSelection>,
     mask_edit: bool,
     canvas: recovery::Canvas,
     doc: Document,
@@ -5571,6 +5574,9 @@ app.open_canvas_dialog(d == "resolution")
             r.capture(&mut self.doc);
         }
         Tab {
+            last_end: self.last_end.take(),
+            line_plot: self.line_plot.take(),
+            cp_sel: self.cp_sel.take(),
             mask_edit: std::mem::take(&mut self.mask_edit),
             canvas: std::mem::take(&mut self.canvas),
             doc: std::mem::replace(&mut self.doc, Document::new(1, 1)),
@@ -5591,6 +5597,9 @@ app.open_canvas_dialog(d == "resolution")
     /// Сделать вкладку активной: её поля — в `PaintApp`.
     fn put_tab(&mut self, t: Tab) {
         self.picked_layers.clear();
+        self.last_end = t.last_end;
+        self.line_plot = t.line_plot;
+        self.cp_sel = t.cp_sel;
         self.canvas = t.canvas;
         self.doc = t.doc;
         self.nav = None;
@@ -5629,6 +5638,9 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(d) = self.grow_dialog.take() {
             self.doc.selection = d.original;
         }
+        // Finish edits while their layer paths still belong to this canvas.
+        self.end_stroke();
+        self.end_move();
         self.sel_poly = None;
         self.finish_text(true);
         self.layer_props = None;
@@ -5728,6 +5740,9 @@ app.open_canvas_dialog(d == "resolution")
         self.picked_layers.clear();
         if pristine {
             self.mask_edit = false;
+            self.last_end = None;
+            self.line_plot = None;
+            self.cp_sel = None;
             self.canvas = recovery::Canvas::default();
             return;
         }
@@ -5775,6 +5790,9 @@ app.open_canvas_dialog(d == "resolution")
         self.settle();
         self.canvas.clear();
         if self.tabs.len() == 1 {
+            self.last_end = None;
+            self.line_plot = None;
+            self.cp_sel = None;
             self.canvas = recovery::Canvas::default();
             self.new_canvas_in_place(self.doc.width.max(1), self.doc.height.max(1));
             self.dirty = false;
@@ -17450,6 +17468,48 @@ mod input_tests {
         assert_eq!(app.close_ask, Some(app.active_tab));
         assert!(app.any_dirty());
         assert!(app.gradient.is_some());
+    }
+
+    #[test]
+    fn tab_drawing_anchors_follow_the_document() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        let p = InputPoint { x: 12.0, y: 17.0, pressure: 1.0 };
+        app.begin_stroke(p, false);
+        app.end_stroke();
+        assert!(app.last_end.is_some());
+        app.plot_point(p);
+        app.new_canvas(64, 64);
+        assert!(app.last_end.is_none());
+        assert!(app.line_plot.is_none());
+        app.plot_point(InputPoint { x: 44.0, ..p });
+        app.switch_tab(0);
+        assert_eq!(app.last_end.unwrap().x, 12.0);
+        assert_eq!(app.line_plot.as_ref().unwrap().1, [[12.0, 17.0]]);
+        app.close_tab(0);
+        assert!(app.last_end.is_none());
+        assert_eq!(app.line_plot.as_ref().unwrap().1, [[44.0, 17.0]]);
+        app.close_tab(0);
+        assert!(app.line_plot.is_none());
+    }
+
+    #[test]
+    fn tab_switch_commits_a_pending_mask_to_the_original_document() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.mask_command(0);
+        app.new_canvas(64, 64);
+        app.switch_tab(0);
+        let before = app.doc.history_mark();
+        app.begin_stroke(InputPoint { x: 12.0, y: 17.0, pressure: 1.0 }, false);
+        assert!(app.mask_stroke.is_some());
+        app.switch_tab(1);
+        assert!(app.mask_stroke.is_none());
+        assert!(!app.doc.can_undo());
+        app.switch_tab(0);
+        assert_eq!(app.doc.history_mark(), before + 1);
     }
 
     #[test]
