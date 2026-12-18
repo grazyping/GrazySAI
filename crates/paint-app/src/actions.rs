@@ -331,6 +331,10 @@ impl PaintApp {
 
     /// Выполнить один шаг.
     fn run_step(&mut self, step: &Step) {
+        self.run_step_with_clipboard(step, crate::clip::Clip::set_image);
+    }
+
+    fn run_step_with_clipboard(&mut self, step: &Step, write: impl FnOnce(&mut crate::clip::Clip, &crate::clip::Image) -> bool) {
         match step {
             Step::Filter(k, v) => {
                 self.open_filter(*k);
@@ -341,6 +345,8 @@ impl PaintApp {
                 self.filter_job = None;
                 self.finish_filter(true);
             }
+            // A recorded cut must copy the current pixels before erasing them.
+            Step::Layer(LayerAction::ClearCopied) => self.copy_to(true, false, write),
             Step::Layer(a) => self.layer_action(*a),
             Step::LayerTurn(cw, h) => self.layer_turn(*cw, *h),
             Step::Canvas(op) => {
@@ -585,11 +591,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorded_cut_requires_a_successful_clipboard_write() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.doc = paint_core::Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(3, 3, red);
+        let step = Step::Layer(LayerAction::ClearCopied);
+        app.run_step_with_clipboard(&step, |_, _| false);
+        assert_eq!(app.doc.layers[0].pixels.get(3, 3), red);
+        assert!(!app.doc.can_undo());
+        app.run_step_with_clipboard(&step, |_, image| {
+            assert!(image.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+            true
+        });
+        assert_eq!(app.doc.layers[0].pixels.get(3, 3), [0; 4]);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(3, 3), red);
+    }
+
+    #[test]
     fn steps_round_trip() {
         let steps = vec![
             Step::Filter(FilterKind::Distort(DistortKind::Wave), vec![1.0, 2.5, -3.0]),
             Step::Filter(FilterKind::GaussianBlur, vec![]),
             Step::Layer(LayerAction::Duplicate),
+            Step::Layer(LayerAction::ClearCopied),
             Step::LayerTurn(Some(true), None),
             Step::LayerTurn(None, Some(false)),
             Step::Canvas(3),
