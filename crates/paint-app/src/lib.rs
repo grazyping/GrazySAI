@@ -91,6 +91,26 @@ pub(crate) enum TouchSource {
     Pointer,
 }
 
+/// Состояние одного активного Touch pointer: источник и последняя сила.
+#[derive(Clone, Copy, Debug)]
+struct TouchPointerState {
+    source: TouchSource,
+    force: Option<f32>,
+}
+
+/// Владелец активного мазка: исходный pointer (если это Touch) и его источник.
+///
+/// Вместо глобальных `touch_source`/`touch_force` нажим активного мазка
+/// читается из этого снимка; сила обновляется при движении того же pointer.
+#[derive(Clone, Copy, Debug)]
+struct StrokeTouchOrigin {
+    pointer: Option<(u64, u64)>,
+    source: TouchSource,
+    force: Option<f32>,
+    /// The stroke belongs to a finger, so a two-finger gesture may roll it back.
+    finger: bool,
+}
+
 /// Стикус vs палец (palm rejection, план @59-61): может ли палец рисовать мазок, или он
 /// достаётся перу. Хранится в настройках (`opt.finger_mode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1789,12 +1809,13 @@ struct PaintApp {
     cursor_hidden: bool,
     cursor_focused: bool,
     handoff: pointer_handoff::Handoff,
-    /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
-    touch_force: Option<f32>,
-    touch_down: bool,
-    /// Активные касания: ключ `(TouchDeviceId, TouchId)` → источник.
+    /// Активные касания: ключ `(TouchDeviceId, TouchId)` → источник и последняя сила.
     /// Многоточечный жест считает только записи с источником `Touch` (пальцы).
-    active_touches: HashMap<(u64, u64), TouchSource>,
+    active_touches: HashMap<(u64, u64), TouchPointerState>,
+    /// Touch pointer, который egui-winit сейчас эмулирует как mouse pointer.
+    primary_touch_key: Option<(u64, u64)>,
+    /// Источник, сила и pointer активного мазка; `None`, когда мазка нет.
+    stroke_touch: Option<StrokeTouchOrigin>,
     /// Был ли начат многоточечный жест; жест блокирует рисование до поднятия всех пальцев.
     touch_gesture: bool,
     /// Жест-детектор тапов (план @57): начало, макс. число пальцев, накопленный пан, был ли зум.
@@ -1808,8 +1829,6 @@ struct PaintApp {
     /// Показана ли системная экранная клавиатура.
     #[cfg(target_os = "android")]
     ime_open: bool,
-    /// Источник текущего касания (Android): палец/перо/мышь/тачпад.
-    touch_source: TouchSource,
     /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
     #[cfg(target_os = "android")]
     last_pen_use: Option<std::time::Instant>,
@@ -1820,11 +1839,6 @@ struct PaintApp {
     /// дока; десктоп не используется. Не персистится — при запуске всегда свободная ориентация.
     #[cfg(target_os = "android")]
     orientation_locked: bool,
-    /// Текущий мазок начат пером (касанием): до его конца нажим берётся от пера, даже когда
-    /// касание уже кончилось — иначе последняя точка при отрыве шла бы с нажимом мыши 1,0.
-    stroke_by_touch: bool,
-    /// Мазок начат именно пальцем: только его отменяем при переходе к жесту двумя пальцами.
-    stroke_by_finger: bool,
     /// Последний использованный нажим — для строки состояния.
     last_pressure: f32,
     last_source: &'static str,
@@ -2218,9 +2232,9 @@ impl PaintApp {
             cursor_hidden: false,
             cursor_focused: false,
             handoff: Default::default(),
-            touch_force: None,
-            touch_down: false,
             active_touches: HashMap::new(),
+            primary_touch_key: None,
+            stroke_touch: None,
             touch_gesture: false,
             gesture_start: None,
             gesture_fingers: 0,
@@ -2229,15 +2243,12 @@ impl PaintApp {
             focused: true,
             #[cfg(target_os = "android")]
             ime_open: false,
-            touch_source: TouchSource::Unknown,
             #[cfg(target_os = "android")]
             orientation_locked: false,
             #[cfg(target_os = "android")]
             last_pen_use: None,
             #[cfg(target_os = "android")]
             android_pointer_touch_id: None,
-            stroke_by_touch: false,
-            stroke_by_finger: false,
             last_pressure: 1.0,
             last_source: tr("мышь"),
             view: Rect::NOTHING,
@@ -6724,8 +6735,8 @@ app.open_canvas_dialog(d == "resolution")
             .is_some_and(|l| l.children.is_none() && l.visible && l.paintable())
     }
 
-    fn touch_source_name(&self) -> &'static str {
-        match self.touch_source {
+    fn touch_source_name(source: TouchSource) -> &'static str {
+        match source {
             #[cfg(target_os = "android")]
             TouchSource::Pen => tr("перо (Android)"),
             #[cfg(target_os = "android")]
@@ -6742,19 +6753,53 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn fallback_touch_source(&self) -> TouchSource {
+        #[cfg(target_os = "android")]
+        {
+            let source = android::current_source();
+            if source != TouchSource::Unknown {
+                return source;
+            }
+        }
+        TouchSource::Unknown
+    }
+
+    /// Источник/сила pointer, которым сейчас начинается мазок или нажатие.
+    fn pointer_touch_context(&self) -> (TouchSource, Option<f32>, Option<(u64, u64)>) {
+        if let Some(key) = self.primary_touch_key {
+            if let Some(point) = self.active_touches.get(&key) {
+                return (point.source, point.force, Some(key));
+            }
+        }
+        (self.fallback_touch_source(), None, None)
+    }
+
+    /// Источник/сила активного мазка; после поднятия его pointer берём снимок.
+    fn pressure_touch_context(&self) -> (TouchSource, Option<f32>) {
+        if let Some(origin) = self.stroke_touch {
+            if let Some(point) = origin.pointer.and_then(|key| self.active_touches.get(&key)) {
+                return (point.source, point.force);
+            }
+            return (origin.source, origin.force);
+        }
+        let (source, force, _) = self.pointer_touch_context();
+        (source, force)
+    }
+
     /// Текущий нажим и признак «ластик на обратном конце пера».
     fn pressure(&mut self) -> (f32, bool) {
         let (fresh, pose, api) = self.pen.lock().ok().map_or((None, [0.0; 3], ""), |s| {
             let fresh = s.at.filter(|t| t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
             (fresh, [s.tilt, s.tilt_heading, s.rotation], s.api)
         });
+        let (source, touch_force) = self.pressure_touch_context();
         // наклон и поворот пера — для динамики кисти
         if let Some(live) = self.live.as_mut() {
             if fresh.is_some() {
                 live.stroke.pen = pose;
             } else {
                 #[cfg(target_os = "android")]
-                if self.touch_source == TouchSource::Pen {
+                if source == TouchSource::Pen {
                     live.stroke.pen = [android::stylus_tilt(), android::stylus_orientation(), 0.0];
                 } else {
                     live.stroke.pen = [0.0; 3];
@@ -6767,13 +6812,13 @@ app.open_canvas_dialog(d == "resolution")
         }
         let m = self.opts.min_pressure;
         let gate = |p: f32| ((p - m) / (1.0 - m)).max(0.0);
-        let (raw, pressure, eraser, source) = match (fresh, self.touch_force) {
+        let (raw, pressure, eraser, label) = match (fresh, touch_force) {
             (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "WinTab" { tr("перо (WinTab)") } else { tr("перо (XInput 2)") }),
-            (None, Some(f)) if self.touch_down || (self.stroke_by_touch && (self.live.is_some() || self.line_stroke.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some())) => {
+            (None, Some(f)) => {
                 let eraser = {
                     #[cfg(target_os = "android")]
                     {
-                        self.touch_source == TouchSource::Pen && android::stylus_eraser()
+                        source == TouchSource::Pen && android::stylus_eraser()
                     }
                     #[cfg(not(target_os = "android"))]
                     {
@@ -6786,16 +6831,16 @@ app.open_canvas_dialog(d == "resolution")
                 // (TouchSource::Touch существует только на Android; virtual_pen льёт force
                 // при touch_source=Unknown и идёт этой же веткой с сырым f).
                 #[cfg(target_os = "android")]
-                let f = if self.touch_source != TouchSource::Pen { 1.0 } else { f };
-                (f, gate(self.opts.pressure_curve.apply(f)), eraser, self.touch_source_name())
+                let f = if source != TouchSource::Pen { 1.0 } else { f };
+                (f, gate(self.opts.pressure_curve.apply(f)), eraser, Self::touch_source_name(source))
             },
-            _ => (1.0, 1.0, false, if self.touch_source == TouchSource::Unknown { tr("мышь") } else { self.touch_source_name() }),
+            _ => (1.0, 1.0, false, if source == TouchSource::Unknown { tr("мышь") } else { Self::touch_source_name(source) }),
         };
         // нажим слабее порога — перо будто не касается (мышь не в счёт)
         self.below_min = m > 0.0 && self.opts.pressure_curve.apply(raw) < m;
         self.last_pressure = pressure;
-        self.last_source = source;
-        let e = self.pen_stats.entry(source).or_insert((f32::MAX, f32::MIN, 0));
+        self.last_source = label;
+        let e = self.pen_stats.entry(label).or_insert((f32::MAX, f32::MIN, 0));
         *e = (e.0.min(pressure), e.1.max(pressure), e.2 + 1);
         (pressure, eraser)
     }
@@ -6856,7 +6901,7 @@ app.open_canvas_dialog(d == "resolution")
     #[cfg(target_os = "android")]
     fn finger_rejected(&self) -> bool {
         // Отвергается только палец; перо и указатель рисуют всегда.
-        if self.touch_source != TouchSource::Touch {
+        if self.pressure_touch_context().0 != TouchSource::Touch {
             return false;
         }
         match self.opts.finger_mode {
@@ -6885,15 +6930,12 @@ app.open_canvas_dialog(d == "resolution")
     fn begin_modified_stroke(&mut self, p: InputPoint, eraser_end: bool, remove: Option<bool>) {
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
-        self.stroke_by_touch = self.touch_down;
+        let (source, force, pointer) = self.pointer_touch_context();
         #[cfg(target_os = "android")]
-        {
-            self.stroke_by_finger = self.touch_source == TouchSource::Touch;
-        }
+        let finger = source == TouchSource::Touch;
         #[cfg(not(target_os = "android"))]
-        {
-            self.stroke_by_finger = false;
-        }
+        let finger = false;
+        self.stroke_touch = Some(StrokeTouchOrigin { pointer, source, force, finger });
         // A mask or selection brush must not dispatch to the underlying
         // vector tool, even when the selected layer contains linework.
         let vector_input = !self.mask_edit && !self.sel_tool();
@@ -7023,7 +7065,6 @@ app.open_canvas_dialog(d == "resolution")
             let lum = (c.r() as u32 * 77 + c.g() as u32 * 150 + c.b() as u32 * 29) >> 8;
             let target = if erase { 0 } else { ((255 - lum.min(255)) * 0x4000 / 255) as u16 };
             self.smoother = Stabilizer::with_level(self.stabilizer);
-            self.stroke_by_touch = self.touch_down;
             let mut st = Stroke::new(params);
             st.mirror = self.mirror();
             st.set_grain(self.grain_for(if eraser_end { self.eraser_index() } else { self.brush }));
@@ -7070,7 +7111,6 @@ app.open_canvas_dialog(d == "resolution")
             params.erase = true;
             params.mix = None;
         }
-        self.stroke_by_touch = self.touch_down;
         self.smoother = Stabilizer::with_level(self.stabilizer);
         let c = self.color();
         if !params.erase {
@@ -7112,7 +7152,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Отменяет мазок, начатый первым пальцем, когда начинается жест двумя пальцами.
     fn cancel_touch_stroke(&mut self) {
-        if !self.stroke_by_touch || !self.stroke_by_finger {
+        if !self.is_finger_stroke() {
             return;
         }
         if let Some(live) = self.live.take() {
@@ -7137,8 +7177,11 @@ app.open_canvas_dialog(d == "resolution")
         self.raw_last = None;
         self.shift_lock = None;
         self.below_min = false;
-        self.stroke_by_touch = false;
-        self.stroke_by_finger = false;
+        self.stroke_touch = None;
+    }
+
+    fn is_finger_stroke(&self) -> bool {
+        self.stroke_touch.is_some_and(|origin| origin.finger)
     }
 
     /// Во время перетаскивания меняется только конец отрезка. Отпечатки
@@ -7354,6 +7397,7 @@ app.open_canvas_dialog(d == "resolution")
     fn end_stroke(&mut self) {
         self.pending_start = None;
         self.shift_lock = None;
+        self.stroke_touch = None;
         if self.live.is_some() {
             // Сглаженная точка отстаёт от указателя на несколько пикселей — дотянуть линию
             // ровно до места отрыва пера (как у слоёв контура и крючков). В режиме крючков
@@ -12932,8 +12976,6 @@ app.open_canvas_dialog(d == "resolution")
                     multi_translation,
                 )
             });
-        #[cfg(target_os = "android")]
-        let primary_down = ui.input(|i| i.pointer.primary_down());
         // Перо через Windows Ink приходит касанием с силой нажима.
         // несколько видов: ввод принимает тот, в котором нажали; другой в это время только показывает
         if pressed && response.hovered() {
@@ -12947,18 +12989,6 @@ app.open_canvas_dialog(d == "resolution")
             if !response.hovered() {
                 scroll = 0.0;
                 zoom_delta = 1.0;
-            }
-        }
-        #[cfg(target_os = "android")]
-        if touches.is_empty() && (pressed || primary_down) && !self.touch_down {
-            // Мышь/тачпад без отдельных Touch-событий: источник по device id недоступен.
-            self.touch_source = TouchSource::Pointer;
-        }
-        #[cfg(target_os = "android")]
-        if touches.is_empty() {
-            let source = android::current_source();
-            if source != TouchSource::Unknown {
-                self.touch_source = source;
             }
         }
         // указатель над окном поверх холста (опорная картинка, «История», диалоги): колесо и
@@ -12985,9 +13015,8 @@ app.open_canvas_dialog(d == "resolution")
                     TouchSource::Unknown => TouchSource::Pointer,
                     other => other,
                 };
-                self.touch_source = source;
                 // Palm rejection (план @61): запоминаем момент использования ПЕРА.
-                if self.touch_source == TouchSource::Pen {
+                if source == TouchSource::Pen {
                     self.last_pen_use = Some(std::time::Instant::now());
                 }
                 Some(source)
@@ -13002,34 +13031,46 @@ app.open_canvas_dialog(d == "resolution")
             match phase {
                 egui::TouchPhase::Start | egui::TouchPhase::Move => {
                     if let Some(source) = source {
-                        self.active_touches.insert(key, source);
+                        let previous_force = self.active_touches.get(&key).and_then(|p| p.force);
+                        let force = match force {
+                            Some(f) => Some(f.clamp(0.0, 1.0)),
+                            // Перо уже известно, а силы нет — это касание легче первого уровня нажима.
+                            None if previous_force.is_some() => Some(0.0),
+                            None => None,
+                        };
+                        self.active_touches.insert(key, TouchPointerState { source, force });
+                        if matches!(phase, egui::TouchPhase::Start) && self.primary_touch_key.is_none() {
+                            self.primary_touch_key = Some(key);
+                        }
+                        if let Some(origin) = self.stroke_touch.as_mut().filter(|o| o.pointer == Some(key)) {
+                            origin.source = source;
+                            origin.force = force;
+                        }
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    let last_point = self.active_touches.get(&key).copied();
+                    if let Some(origin) = self.stroke_touch.as_mut().filter(|o| o.pointer == Some(key)) {
+                        if let Some(point) = last_point {
+                            origin.source = point.source;
+                            origin.force = point.force;
+                        }
+                    }
+                    if self.primary_touch_key == Some(key) {
+                        self.primary_touch_key = None;
+                    }
                     self.active_touches.remove(&key);
                 }
-            }
-            match phase {
-                egui::TouchPhase::Start | egui::TouchPhase::Move => {
-                    self.touch_down = true;
-                    match force {
-                        Some(f) => self.touch_force = Some(f.clamp(0.0, 1.0)),
-                        // Перо уже известно, а силы нет — это касание легче первого уровня нажима.
-                        None if self.touch_force.is_some() => self.touch_force = Some(0.0),
-                        None => {}
-                    }
-                }
-                egui::TouchPhase::End | egui::TouchPhase::Cancel => self.touch_down = false,
             }
         }
         let any_touches = ui.input(|i| i.any_touches());
         if !any_touches {
             self.active_touches.clear();
+            self.primary_touch_key = None;
             self.touch_gesture = false;
         }
-        self.touch_down = any_touches;
         #[cfg(target_os = "android")]
-        let finger_touches = self.active_touches.values().filter(|s| **s == TouchSource::Touch).count();
+        let finger_touches = self.active_touches.values().filter(|p| p.source == TouchSource::Touch).count();
         #[cfg(not(target_os = "android"))]
         let finger_touches = self.active_touches.len();
         let multi_touch = ui.input(|i| i.multi_touch().is_some());
@@ -13493,16 +13534,17 @@ app.open_canvas_dialog(d == "resolution")
             // below_min / covered / gesture) блокирует. TouchSource::Touch и т.п. — только Android.
             #[cfg(target_os = "android")]
             if touches.iter().any(|t| t.0 == egui::TouchPhase::Start) {
+                let (touch_source, touch_force) = self.pressure_touch_context();
                 logcat_e(&format!(
                     "[touch-dbg] pressed={pressed} hovered={} ptr={pointer:?} touches={} active={} force={:?} below_min={} covered={covered} gesture={} live={} isTouch={}",
                     response.hovered(),
                     touches.len(),
                     self.active_touches.len(),
-                    self.touch_force,
+                    touch_force,
                     self.below_min,
                     self.touch_gesture,
                     self.live.is_some(),
-                    self.touch_source == TouchSource::Touch,
+                    touch_source == TouchSource::Touch,
                 ));
             }
             // точка пера — середина пикселя экрана под ним, как в SAI (позиция указателя — угол)
@@ -18581,13 +18623,12 @@ mod input_tests {
         let initial = app.doc.mask_snapshot(&[0]).unwrap();
         let steps = app.doc.undo_steps();
         let p = InputPoint { x: 12.0, y: 12.0, pressure: 1.0 };
-        app.touch_down = true;
         app.begin_stroke(p, false);
         app.cancel_touch_stroke();
         assert!(app.mask_stroke.is_some());
         app.doc.add_layer("Other");
         app.selected = vec![1];
-        app.stroke_by_finger = true;
+        app.stroke_touch.as_mut().unwrap().finger = true;
         app.cancel_touch_stroke();
         assert!(app.mask_stroke.is_none());
         assert!(app.doc.layers[1].mask.is_none());
@@ -18598,7 +18639,7 @@ mod input_tests {
         app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::SelPen).unwrap();
         app.sel_subtract = true;
         app.begin_stroke(p, false);
-        app.stroke_by_finger = true;
+        app.stroke_touch.as_mut().unwrap().finger = true;
         app.cancel_touch_stroke();
         assert!(app.sel_stroke.is_none() && !app.sel_subtract);
         app.brush = brush;
@@ -18606,7 +18647,7 @@ mod input_tests {
         app.line_tool = LineTool::Pen;
         app.begin_stroke(p, false);
         assert!(app.line_stroke.is_some());
-        app.stroke_by_finger = true;
+        app.stroke_touch.as_mut().unwrap().finger = true;
         app.cancel_touch_stroke();
         assert!(app.line_stroke.is_none());
         assert_eq!(app.doc.undo_steps(), steps);
