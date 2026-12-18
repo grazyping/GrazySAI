@@ -1792,8 +1792,9 @@ struct PaintApp {
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
     touch_down: bool,
-    /// Активные пальцы: пока их два и больше, рисование заблокировано.
-    active_touches: HashSet<u64>,
+    /// Активные касания: ключ `(TouchDeviceId, TouchId)` → источник.
+    /// Многоточечный жест считает только записи с источником `Touch` (пальцы).
+    active_touches: HashMap<(u64, u64), TouchSource>,
     /// Был ли начат многоточечный жест; жест блокирует рисование до поднятия всех пальцев.
     touch_gesture: bool,
     /// Жест-детектор тапов (план @57): начало, макс. число пальцев, накопленный пан, был ли зум.
@@ -2216,7 +2217,7 @@ impl PaintApp {
             handoff: Default::default(),
             touch_force: None,
             touch_down: false,
-            active_touches: HashSet::new(),
+            active_touches: HashMap::new(),
             touch_gesture: false,
             gesture_start: None,
             gesture_fingers: 0,
@@ -12966,9 +12967,10 @@ app.open_canvas_dialog(d == "resolution")
         // `.iter()` + `&`-паттерн (все элементы Copy) — чтобы `touches` не перемещался:
         // диагностика касания ниже читает его уже после цикла.
         for &(phase, force, device_id, id) in touches.iter() {
+            let key = (device_id.0, id);
             #[cfg(target_os = "android")]
-            if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
-                let raw = android::touch_source(device_id.0);
+            let source = if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
+                let raw = android::touch_source(device_id.0, id);
                 let source = match raw {
                     TouchSource::Hybrid => {
                         if force.unwrap_or(1.0) < 0.95 { TouchSource::Pen } else { TouchSource::Touch }
@@ -12983,15 +12985,23 @@ app.open_canvas_dialog(d == "resolution")
                 if self.touch_source == TouchSource::Pen {
                     self.last_pen_use = Some(std::time::Instant::now());
                 }
-            }
+                Some(source)
+            } else {
+                None
+            };
             #[cfg(not(target_os = "android"))]
-            let _ = device_id;
+            let source = {
+                let _ = device_id;
+                Some(TouchSource::Unknown)
+            };
             match phase {
                 egui::TouchPhase::Start | egui::TouchPhase::Move => {
-                    self.active_touches.insert(id);
+                    if let Some(source) = source {
+                        self.active_touches.insert(key, source);
+                    }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
-                    self.active_touches.remove(&id);
+                    self.active_touches.remove(&key);
                 }
             }
             match phase {
@@ -13013,14 +13023,18 @@ app.open_canvas_dialog(d == "resolution")
             self.touch_gesture = false;
         }
         self.touch_down = any_touches;
+        #[cfg(target_os = "android")]
+        let finger_touches = self.active_touches.values().filter(|s| **s == TouchSource::Touch).count();
+        #[cfg(not(target_os = "android"))]
+        let finger_touches = self.active_touches.len();
         let multi_touch = ui.input(|i| i.multi_touch().is_some());
-        if (multi_touch || self.active_touches.len() >= 2) && !self.touch_gesture {
+        if (multi_touch || finger_touches >= 2) && !self.touch_gesture {
             self.touch_gesture = true;
             self.pending_start = None;
             self.cancel_touch_stroke();
             // Начало жеста для детектора тапов (план @57).
             self.gesture_start = Some(std::time::Instant::now());
-            self.gesture_fingers = self.active_touches.len();
+            self.gesture_fingers = finger_touches;
             self.gesture_pan = 0.0;
             self.gesture_zoomed = false;
         }
@@ -13030,7 +13044,7 @@ app.open_canvas_dialog(d == "resolution")
             released = false;
             moves.clear();
             // Трекинг для детекции тапа: число пальцев, пан, зум (план @57).
-            self.gesture_fingers = self.gesture_fingers.max(self.active_touches.len());
+            self.gesture_fingers = self.gesture_fingers.max(finger_touches);
             self.gesture_pan += multi_translation.length();
             if zoom_delta != 1.0 {
                 self.gesture_zoomed = true;
@@ -13038,7 +13052,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Многоточечный жест закончился (все пальцы подняты): быстрый и без пана/зума — тап
         // (план @57). 2 пальца = undo, 3 = redo. Иначе это была панорама/зум — ничего не делаем.
-        if self.touch_gesture && self.active_touches.is_empty() {
+        if self.touch_gesture && finger_touches == 0 {
             let tapped = !self.gesture_zoomed
                 && self.gesture_pan < TAP_PAN_MAX
                 && self.gesture_start.is_some_and(|t| t.elapsed() < TAP_MAX);
@@ -13952,7 +13966,9 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
         // а не над открытым меню, которое перекрывает холст.
-        if let Some(pos) = pointer.filter(|p| rect.contains(*p) && response.contains_pointer()) {
+        if let Some(pos) = pointer.filter(|p| {
+            !self.touch_gesture && rect.contains(*p) && response.contains_pointer()
+        }) {
             if self.tool == Tool::Brush {
                 let size = self.brushes[self.brush].params.size;
                 let g = &self.brushes[self.brush].grain;
@@ -16018,6 +16034,18 @@ impl eframe::App for PaintApp {
 
     /// Виртуальное перо: события касания с силой нажима и указателя, как от Windows Ink.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // egui-winit turns every Touch into a TouchState entry. Move stylus/eraser
+        // touches to a synthetic device so i.multi_touch()/zoom_delta() and the
+        // app's finger counter only see fingers; the Touch event itself stays
+        // available to PaintApp for pen pressure and tilt.
+        #[cfg(target_os = "android")]
+        for event in &mut raw.events {
+            if let egui::Event::Touch { device_id, id, force, .. } = event {
+                if android::is_pen_touch(device_id.0, id.0, *force) {
+                    device_id.0 = android::PEN_TOUCH_DEVICE_ID;
+                }
+            }
+        }
         // CursorPosition is unsupported by native Wayland. Never rebase
         // clicks there without a corresponding system cursor move.
         if cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()

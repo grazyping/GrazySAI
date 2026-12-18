@@ -1,9 +1,9 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
@@ -48,6 +48,123 @@ static LAST_STYLUS_ORIENTATION: AtomicI32 = AtomicI32::new(0);
 static LAST_STYLUS_BUTTONS: AtomicI32 = AtomicI32::new(0);
 static LAST_STYLUS_ERASER: AtomicBool = AtomicBool::new(false);
 static PAUSE_CALLBACK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Snapshot of one Android pointer (finger, stylus, eraser or mouse).
+///
+/// Unlike the legacy `last_*` accessors this state is keyed by
+/// `(device_id, pointer_id)`, so a finger touching the screen at the same time
+/// as a stylus cannot overwrite the stylus source or position.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerInfo {
+    pub device_id: i32,
+    pub pointer_id: i32,
+    pub source: i32,
+    pub tool: i32,
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f32,
+    pub tilt: f32,
+    pub orientation: f32,
+    pub buttons: i32,
+    pub eraser: bool,
+}
+
+#[derive(Default)]
+struct PointerRegistry {
+    pointers: HashMap<(i32, i32), PointerInfo>,
+    active_touches: HashSet<(i32, i32)>,
+    last: Option<PointerInfo>,
+}
+
+fn pointer_registry() -> &'static Mutex<PointerRegistry> {
+    static REGISTRY: OnceLock<Mutex<PointerRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(PointerRegistry::default()))
+}
+
+fn record_pointer(
+    device_id: i32,
+    source: i32,
+    buttons: i32,
+    pointer: &android_activity::input::Pointer<'_>,
+) -> PointerInfo {
+    let info = PointerInfo {
+        device_id,
+        pointer_id: pointer.pointer_id(),
+        source,
+        tool: u32::from(pointer.tool_type()) as i32,
+        x: pointer.x() as f64,
+        y: pointer.y() as f64,
+        pressure: pointer.pressure(),
+        tilt: pointer.axis_value(Axis::Tilt),
+        orientation: pointer.axis_value(Axis::Orientation),
+        buttons,
+        eraser: pointer.tool_type() == ToolType::Eraser,
+    };
+    {
+        let mut registry = pointer_registry().lock().unwrap_or_else(|e| e.into_inner());
+        registry.pointers.insert((info.device_id, info.pointer_id), info);
+        registry.last = Some(info);
+    }
+    // Keep the legacy accessors working for older callers, while new code
+    // reads the pointer-keyed state above.
+    LAST_INPUT_SOURCE.store(info.source, Ordering::Relaxed);
+    LAST_INPUT_TOOL.store(info.tool, Ordering::Relaxed);
+    LAST_STYLUS_TILT.store(info.tilt.to_bits() as i32, Ordering::Relaxed);
+    LAST_STYLUS_ORIENTATION.store(info.orientation.to_bits() as i32, Ordering::Relaxed);
+    LAST_STYLUS_BUTTONS.store(info.buttons, Ordering::Relaxed);
+    LAST_STYLUS_ERASER.store(info.eraser, Ordering::Relaxed);
+    info
+}
+
+/// Most recent state of a pointer with this Android pointer id.
+pub fn pointer_info(pointer_id: i32) -> Option<PointerInfo> {
+    let registry = pointer_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = registry.last.filter(|p| p.pointer_id == pointer_id) {
+        return Some(last);
+    }
+    registry.pointers.values().find(|p| p.pointer_id == pointer_id).copied()
+}
+
+/// State for a specific `(MotionEvent.device_id(), pointer_id)` pair.
+pub fn pointer_info_for_device(device_id: i32, pointer_id: i32) -> Option<PointerInfo> {
+    pointer_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pointers
+        .get(&(device_id, pointer_id))
+        .copied()
+}
+
+/// Snapshot of all known pointers (used to match the hashed egui device id).
+pub fn pointer_infos() -> Vec<PointerInfo> {
+    pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).pointers.values().copied().collect()
+}
+
+/// State of the pointer that produced the latest MotionEvent (including hover).
+pub fn last_pointer_info() -> Option<PointerInfo> {
+    pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).last
+}
+
+fn set_pointer_active(device_id: i32, pointer_id: i32, active: bool) {
+    let mut registry = pointer_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if active {
+        registry.active_touches.insert((device_id, pointer_id));
+    } else {
+        registry.active_touches.remove(&(device_id, pointer_id));
+    }
+}
+
+fn has_active_pointers() -> bool {
+    !pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).active_touches.is_empty()
+}
+
+fn pointer_is_active(device_id: i32, pointer_id: i32) -> bool {
+    pointer_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_touches
+        .contains(&(device_id, pointer_id))
+}
 
 pub fn last_input_source() -> i32 {
     LAST_INPUT_SOURCE.load(Ordering::Relaxed)
@@ -461,8 +578,12 @@ impl<T: 'static> EventLoop<T> {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
                 let source = motion_event.source();
+                let source_raw = u32::from(source) as i32;
+                let buttons_raw = motion_event.button_state().0 as i32;
+                let action = motion_event.action();
                 let first_pointer = motion_event.pointer_at_index(motion_event.pointer_index());
                 if source == Source::Mouse || source == Source::MouseRelative || first_pointer.tool_type() == ToolType::Mouse {
+                    record_pointer(motion_event.device_id(), source_raw, buttons_raw, &first_pointer);
                     self.mouse_position = PhysicalPosition {
                         x: first_pointer.x() as f64,
                         y: first_pointer.y() as f64,
@@ -527,6 +648,43 @@ impl<T: 'static> EventLoop<T> {
                     return input_status;
                 }
 
+                let stylus_tool = first_pointer.tool_type() == ToolType::Stylus
+                    || first_pointer.tool_type() == ToolType::Eraser;
+                // Some OEM stylus drivers report an out-of-range hover as plain
+                // Move instead of HoverMove.  Only a Move for a pointer that is
+                // not in contact belongs to the hover channel.
+                let hover_action = matches!(action, MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::HoverExit)
+                    || (action == MotionAction::Move
+                        && !pointer_is_active(motion_event.device_id(), first_pointer.pointer_id()));
+                let stylus_hover = stylus_tool && hover_action;
+                if stylus_hover {
+                    // A hovering stylus must not drive egui's single mouse pointer or
+                    // replace a finger's source while one or more fingers are touching.
+                    if has_active_pointers() {
+                        return input_status;
+                    }
+                    record_pointer(motion_event.device_id(), source_raw, buttons_raw, &first_pointer);
+                    if matches!(action, MotionAction::HoverExit) {
+                        let event = event::Event::WindowEvent {
+                            window_id,
+                            event: event::WindowEvent::CursorLeft { device_id },
+                        };
+                        callback(event, self.window_target());
+                    } else {
+                        self.mouse_position = PhysicalPosition {
+                            x: first_pointer.x() as f64,
+                            y: first_pointer.y() as f64,
+                        };
+                        let position = self.mouse_position;
+                        let event = event::Event::WindowEvent {
+                            window_id,
+                            event: event::WindowEvent::CursorMoved { device_id, position },
+                        };
+                        callback(event, self.window_target());
+                    }
+                    return input_status;
+                }
+
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
                         Some(event::TouchPhase::Started)
@@ -552,11 +710,18 @@ impl<T: 'static> EventLoop<T> {
                         };
 
                     for pointer in pointers {
-                        LAST_INPUT_TOOL.store(u32::from(pointer.tool_type()) as i32, Ordering::Relaxed);
-                        LAST_STYLUS_TILT.store(pointer.axis_value(Axis::Tilt).to_bits() as i32, Ordering::Relaxed);
-                        LAST_STYLUS_ORIENTATION.store(pointer.axis_value(Axis::Orientation).to_bits() as i32, Ordering::Relaxed);
-                        LAST_STYLUS_BUTTONS.store(motion_event.button_state().0 as i32, Ordering::Relaxed);
-                        LAST_STYLUS_ERASER.store(pointer.tool_type() == ToolType::Eraser, Ordering::Relaxed);
+                        record_pointer(motion_event.device_id(), source_raw, buttons_raw, &pointer);
+                        match phase {
+                            event::TouchPhase::Started => {
+                                set_pointer_active(motion_event.device_id(), pointer.pointer_id(), true);
+                            },
+                            event::TouchPhase::Ended | event::TouchPhase::Cancelled => {
+                                set_pointer_active(motion_event.device_id(), pointer.pointer_id(), false);
+                            },
+                            // A Moved event must not create an active contact from
+                            // nothing: some devices inject MOVE-only hover batches.
+                            event::TouchPhase::Moved => {},
+                        }
                         let location =
                             PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
                         trace!(
