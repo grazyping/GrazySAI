@@ -799,30 +799,51 @@ impl Document {
     /// Очищает обычный слой (с отменой).
     /// Очищает слой; при выделении — только выделенное (как Delete в SAI).
     pub fn clear_layer(&mut self, path: &[usize]) -> Vec<Key> {
+        self.clear_pixels(path, false)
+    }
+
+    /// Cut only copies pixels inside the canvas, even for a larger selection.
+    pub fn clear_copied_pixels(&mut self, path: &[usize]) -> Vec<Key> {
+        self.clear_pixels(path, true)
+    }
+
+    fn clear_pixels(&mut self, path: &[usize], canvas_only: bool) -> Vec<Key> {
         let Some(layer) = self.layer(path) else { return Vec::new() };
         if layer.children.is_some() || !layer.paintable() {
             return Vec::new();
         }
-        let tiles: TileBackup = if self.selection.is_empty() {
-            layer.pixels.tiles.keys().map(|k| (*k, None)).collect()
-        } else {
-            let mut out = Vec::new();
-            for (key, tile) in &layer.pixels.tiles {
-                let Some(sel) = self.selection.tile(*key) else { continue };
-                if sel.0.iter().all(|&v| v == 0) {
-                    continue;
-                }
-                let mut t = tile.clone();
-                for (px, &s) in t.0.iter_mut().zip(sel.0.iter()) {
-                    let keep = ONE - s as u32;
-                    for c in px.iter_mut() {
+        let whole = self.selection.is_empty();
+        let mut tiles = TileBackup::new();
+        for (&key, tile) in &layer.pixels.tiles {
+            let (w, h) = if canvas_only {
+                if key.0 < 0 || key.1 < 0 { continue; }
+                let w = (self.width as i32 - key.0 * TILE).min(TILE);
+                let h = (self.height as i32 - key.1 * TILE).min(TILE);
+                if w <= 0 || h <= 0 { continue; }
+                (w, h)
+            } else {
+                (TILE, TILE)
+            };
+            if whole && w == TILE && h == TILE {
+                tiles.push((key, None));
+                continue;
+            }
+            let mask = self.selection.tile(key);
+            if !whole && mask.is_none_or(|m| m.0.iter().all(|&v| v == 0)) {
+                continue;
+            }
+            let mut t = tile.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * TILE + x) as usize;
+                    let keep = mask.map_or(0, |m| ONE - m.0[i] as u32);
+                    for c in &mut t.0[i] {
                         *c = ((*c as u32 * keep + ONE / 2) / ONE) as u16;
                     }
                 }
-                out.push((*key, Some(t)));
             }
-            out
-        };
+            tiles.push((key, Some(t)));
+        }
         self.perform(vec![Op::Tiles { path: path.to_vec(), tiles }])
     }
 

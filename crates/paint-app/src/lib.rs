@@ -1530,6 +1530,7 @@ enum LayerAction {
     Duplicate,
     Delete,
     Clear,
+    ClearCopied,
     Merge,
     Transfer,
     Up,
@@ -3159,7 +3160,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.clip_own = Some((x0, y0, w, h));
         if cut {
-            self.layer_action(LayerAction::Clear);
+            self.layer_action(LayerAction::ClearCopied);
         }
         self.status = trf("Скопировано {0}×{1}", &[&w, &h]);
     }
@@ -8943,6 +8944,7 @@ app.open_canvas_dialog(d == "resolution")
                 Some((path.clone(), keys))
             }
             LayerAction::Clear => Some((path.clone(), self.doc.clear_layer(&path))),
+            LayerAction::ClearCopied => Some((path.clone(), self.doc.clear_copied_pixels(&path))),
             LayerAction::Merge => self.doc.merge_down(&path),
             LayerAction::Transfer => self.doc.transfer_down(&path).map(|(_, k)| (path.clone(), k)),
             LayerAction::Up => self.doc.move_layer(&path, 1),
@@ -17782,6 +17784,32 @@ mod input_tests {
         assert!(app.doc.layers[0].pixels.tiles.is_empty());
         app.doc.redo().unwrap();
         assert!(result == app.doc.layers[0].pixels.read_rect(0, 0, 512, 256));
+    }
+
+    #[test]
+    fn cut_preserves_pixels_outside_the_copied_canvas() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        for x in [-1, 0, 31, 32, 80] {
+            app.doc.layers[0].pixels.set(x, 0, red);
+        }
+        for selected in [false, true] {
+            if selected {
+                app.doc.selection.mask = paint_core::selection::rect(-2.0, 0.0, 82.0, 1.0);
+            }
+            app.copy_to(true, false, |_, image| {
+                assert_eq!((image.width, image.height), (32, 1));
+                true
+            });
+            for x in [-1, 32, 80] {
+                assert_eq!(app.doc.layers[0].pixels.get(x, 0), red);
+            }
+            assert_eq!(app.doc.layers[0].pixels.get(0, 0)[3], 0);
+            app.undo();
+            assert_eq!(app.doc.layers[0].pixels.get(0, 0), red);
+        }
     }
 
     #[test]
