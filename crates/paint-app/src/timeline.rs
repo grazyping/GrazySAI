@@ -17,10 +17,15 @@ pub struct TimelineUi {
     pub playing: Option<(Instant, u32)>,
     pub onion_settings: bool,
     pub ffmpeg: Option<bool>,
-    /// Скопированный cel: папка анимации и имя слоя.
-    pub copied_cel: Option<(Vec<usize>, String)>,
+    copied_cel: Option<CopiedCel>,
     /// Скопированный ключ марионетки: положение каждой булавки.
     pub copied_pose: Option<Vec<paint_core::puppet::PinPose>>,
+}
+
+struct CopiedCel {
+    canvas: u64,
+    folder: u64,
+    layer: Box<Layer>,
 }
 
 /// Что сделать с дорожкой по итогам кадра окна.
@@ -186,18 +191,41 @@ impl PaintApp {
         self.set_frame(b);
     }
 
-    /// Вставить скопированный cel в кадр `f`: копия слоя — новым cel папки, метка на него.
+    fn copy_cel(&mut self, folder: &[usize], name: &str) {
+        let Some(parent) = self.doc.layer(folder) else { return };
+        let Some(source) = parent.children.iter().flatten().find(|c| c.name == name) else { return };
+        self.timeline.copied_cel = Some(CopiedCel {
+            canvas: self.canvas.id,
+            folder: parent.uid,
+            layer: Box::new(source.clone()),
+        });
+    }
+
+    fn copied_cel_for(&self, folder: &Layer) -> Option<&Layer> {
+        self.timeline.copied_cel.as_ref()
+            .filter(|c| c.canvas == self.canvas.id && c.folder == folder.uid)
+            .map(|c| c.layer.as_ref())
+    }
+
+    /// Paste the snapshot, not the current contents of a similarly named layer.
     fn paste_cel(&mut self, folder: &[usize], f: u32) {
-        let Some((_, name)) = self.timeline.copied_cel.clone() else { return };
-        let Some(i) = self.doc.layer(folder).and_then(|l| l.children.as_ref()?.iter().position(|c| c.name == name)) else { return };
+        let Some(parent) = self.doc.layer(folder) else { return };
+        let Some(source) = self.copied_cel_for(parent) else { return };
+        let Some(children) = parent.children.as_ref() else { return };
+        let Some(mut track) = parent.anim.as_deref().cloned() else { return };
+        let mut copy = folder.to_vec();
+        copy.push(children.iter().position(|c| c.uid == source.uid).map_or(children.len(), |i| i + 1));
+        let mut layer = source.clone();
+        layer.fresh_uid();
+        let names: std::collections::HashSet<_> = children.iter().map(|c| c.name.as_str()).collect();
+        let mut suffix = 2;
+        while names.contains(layer.name.as_str()) {
+            layer.name = format!("{}-{suffix}", source.name);
+            suffix += 1;
+        }
+        let new_name = layer.name.clone();
         let mark = self.doc.history_mark();
-        let mut src = folder.to_vec();
-        src.push(i);
-        let mut keys = self.doc.duplicate_layer(&src);
-        let mut copy = src.clone();
-        *copy.last_mut().unwrap_or(&mut 0) += 1;
-        let Some(new_name) = self.doc.rename_layer(&copy, &name) else { return };
-        let mut track = self.doc.layer(folder).and_then(|l| l.anim.as_deref().cloned()).unwrap_or_default();
+        let mut keys = self.doc.insert_layer(&copy, layer);
         track.keys.insert(f, new_name);
         keys.extend(self.doc.set_anim(folder, Some(track)));
         // копия слоя и метка — одна отмена
@@ -583,7 +611,7 @@ impl PaintApp {
                                 copy_cel = shown.clone().map(|c| (path.clone(), c));
                                 ui.close_menu();
                             }
-                            let can_paste = self.timeline.copied_cel.as_ref().is_some_and(|(p, _)| p == path);
+                            let can_paste = self.copied_cel_for(layer).is_some();
                             if ui.add_enabled(can_paste, egui::Button::new(tr("Вставить cel"))).on_hover_text(tr("Копия слоя — новым cel в этот кадр")).clicked() {
                                 cmd = Some(TrackCmd::PasteCel(path.clone(), f));
                                 ui.close_menu();
@@ -673,8 +701,8 @@ impl PaintApp {
         if let Some(p) = select {
             self.focus_timeline_layer(p);
         }
-        if copy_cel.is_some() {
-            self.timeline.copied_cel = copy_cel;
+        if let Some((folder, name)) = copy_cel {
+            self.copy_cel(&folder, &name);
         }
         if copy_pose.is_some() {
             self.timeline.copied_pose = copy_pose;
@@ -718,4 +746,42 @@ impl PaintApp {
             self.set_frame(f);
         }
     }
+}
+
+#[test]
+fn paste_cel_uses_the_copied_pixels_even_after_source_edits() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+    app.doc.layer_mut(&[0, 0]).unwrap().pixels.set(4, 4, red);
+    app.copy_cel(&[0], "1");
+    app.doc.layer_mut(&[0, 0]).unwrap().pixels.set(4, 4, [0; 4]);
+    app.paste_cel(&[0], 1);
+    assert_eq!(app.doc.layer(&[0, 1]).unwrap().pixels.get(4, 4), red);
+    let original = app.doc.layer(&[0, 0]).unwrap().uid;
+    assert_ne!(app.doc.layer(&[0, 1]).unwrap().uid, original);
+    app.undo();
+    assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+    assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().cel_at(1), Some("1"));
+    app.redo();
+    assert_eq!(app.doc.layer(&[0, 1]).unwrap().pixels.get(4, 4), red);
+}
+
+#[test]
+fn paste_cel_rejects_a_different_canvas_with_the_same_track_names() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.copy_cel(&[0], "1");
+    app.new_canvas(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.paste_cel(&[0], 1);
+    assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
 }
