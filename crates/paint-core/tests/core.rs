@@ -2002,3 +2002,29 @@ fn render_tile_fingerprint() {
     eprintln!("RENDERHASH {h:x}");
     assert!(h != 0);
 }
+
+#[test]
+fn action_in_full_history_consumes_only_one_slot() {
+    use paint_core::document::HISTORY_STEPS;
+    let mut doc = Document::new(16, 16);
+    for i in 0..HISTORY_STEPS {
+        doc.insert_layer(&[i + 1], layer::Layer::new("before"));
+    }
+    doc.begin_history_group();
+    let mark = doc.history_mark();
+    for _ in 0..5 {
+        doc.insert_layer(&[1], layer::Layer::new("group"));
+    }
+    doc.squash_since(mark);
+    doc.end_history_group();
+    assert_eq!(doc.undo_steps(), HISTORY_STEPS);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), HISTORY_STEPS + 1);
+    for _ in 1..HISTORY_STEPS {
+        doc.undo().unwrap();
+    }
+    assert_eq!(doc.layers.len(), 2);
+    assert!(!doc.can_undo());
+    doc.insert_layer(&[1], layer::Layer::new("after"));
+    assert!(!doc.can_redo());
+}
