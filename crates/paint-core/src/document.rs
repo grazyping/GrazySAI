@@ -167,6 +167,7 @@ pub struct Document {
     undo: Vec<HistoryEntry>,
     /// Сколько шагов записано в историю с начала (метки автодействий).
     pushes: u64,
+    grouping_history: bool,
     redo: Vec<HistoryEntry>,
 }
 
@@ -342,6 +343,7 @@ impl Document {
             selection: Selection::default(),
             undo: Vec::new(),
             pushes: 0,
+            grouping_history: false,
             redo: Vec::new(),
         }
     }
@@ -362,6 +364,7 @@ impl Document {
             selection: self.selection.clone(),
             undo: Vec::new(),
             pushes: 0,
+            grouping_history: false,
             redo: Vec::new(),
         }
     }
@@ -588,9 +591,9 @@ impl Document {
         self.pushes += 1;
         self.undo.push(HistoryEntry(ops));
         self.redo.clear();
-        // как в SAI: не больше 100 шагов
-        while self.undo.len() > HISTORY_STEPS {
-            self.undo.remove(0);
+        // Count completed user actions, not intermediate macro steps.
+        if !self.grouping_history {
+            self.trim_history_count();
         }
         // сверх бюджета памяти — старые плитки на диск, начиная с самых старых шагов
         let budget = crate::history_disk::ram_budget();
@@ -612,6 +615,22 @@ impl Document {
         while total > HISTORY_BYTES && self.undo.len() > 1 {
             total -= self.undo.remove(0).bytes();
         }
+    }
+
+    fn trim_history_count(&mut self) {
+        let excess = self.undo.len().saturating_sub(HISTORY_STEPS);
+        self.undo.drain(..excess);
+    }
+
+    /// Defer the entry count limit until the caller has squashed the action.
+    /// Disk spill and the hard memory limit stay active during playback.
+    pub fn begin_history_group(&mut self) {
+        self.grouping_history = true;
+    }
+
+    pub fn end_history_group(&mut self) {
+        self.grouping_history = false;
+        self.trim_history_count();
     }
 
     /// Сколько шагов отмены сейчас доступно.
