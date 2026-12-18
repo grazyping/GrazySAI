@@ -357,7 +357,7 @@ let options = eframe::NativeOptions {
 
 - `settings::dir()` последовательно проверяет `PAINT_SETTINGS`, `PAINT_VIRTUAL_PEN`, `APPDATA`, `XDG_CONFIG_HOME`, `HOME/.config` ([`settings.rs:39-62`](../../crates/paint-app/src/settings.rs#L39-L62)).
 - Android-приложения обычно не имеют `APPDATA`/`XDG_CONFIG_HOME`; `HOME` может быть не задан или равен `/`, из-за чего `/.config/GrazySAI` недоступен для записи. `dir()` всё ещё может вернуть `Some`, а последующая запись тихо не удастся.
-- `history_disk` использует `std::env::temp_dir()/GrazySAI-history` ([`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)), а `/tmp` в Android обычно отсутствует или недоступен для записи.
+- `history_disk` использует `std::env::temp_dir()/GrazySAI-history-v2` ([`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)), а `/tmp` в Android обычно отсутствует или недоступен для записи.
 - `file_viewer::home()` использует `HOME` ([`file_viewer.rs:841-843`](../../crates/paint-app/src/file_viewer.rs#L841-L843)).
 - Восстановление/запись/миниатюры/плагины/библиотека кистей завязаны на `settings::dir()`.
 
@@ -632,7 +632,7 @@ Android MotionEvent
 | Назначение | Расположение в коде | Доступный путь в Android | Примечание |
 |---|---|---|---|
 | Настройки | `settings::dir()` | `<files>/GrazySAI/settings.txt` | Внедрить через `PAINT_SETTINGS` |
-| Выгрузка истории отмены | `history_disk::dir()` | `<cache>/GrazySAI-history` | Внедрить `TMPDIR` |
+| Выгрузка истории отмены | `history_disk::dir()` | `<cache>/GrazySAI-history-v2` | Внедрить `TMPDIR` |
 | Снимок восстановления | `recovery.rs` | `<files>/GrazySAI/recovery...` | Нужно сохранять при приостановке |
 | Запись | `recording.rs` | `<files>/GrazySAI/recordings` | Когда не сохранено |
 | Миниатюры | `file_viewer::cache_dir()` | `<files>/GrazySAI/thumbnails` | Можно очищать |

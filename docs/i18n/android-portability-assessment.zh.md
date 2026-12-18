@@ -357,7 +357,7 @@ let options = eframe::NativeOptions {
 
 - `settings::dir()` 依次看 `PAINT_SETTINGS`、`PAINT_VIRTUAL_PEN`、`APPDATA`、`XDG_CONFIG_HOME`、`HOME/.config`（[`settings.rs:39-62`](../../crates/paint-app/src/settings.rs#L39-L62)）。
 - Android 应用通常没有 `APPDATA`/`XDG_CONFIG_HOME`；`HOME` 可能未设置或为 `/`，导致 `/.config/GrazySAI` 不可写。`dir()` 仍可能返回 `Some`，后续写入静默失败。
-- `history_disk` 使用 `std::env::temp_dir()/GrazySAI-history`（[`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)），Android 的 `/tmp` 通常不存在或不可写。
+- `history_disk` 使用 `std::env::temp_dir()/GrazySAI-history-v2`（[`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)），Android 的 `/tmp` 通常不存在或不可写。
 - `file_viewer::home()` 用 `HOME`（[`file_viewer.rs:841-843`](../../crates/paint-app/src/file_viewer.rs#L841-L843)）。
 - 恢复/录制/缩略图/插件/笔刷库都挂在 `settings::dir()` 下。
 
@@ -632,7 +632,7 @@ Android MotionEvent
 | 用途 | 代码位置 | Android 可用路径 | 备注 |
 |---|---|---|---|
 | 设置 | `settings::dir()` | `<files>/GrazySAI/settings.txt` | 用 `PAINT_SETTINGS` 注入 |
-| 撤销溢出 | `history_disk::dir()` | `<cache>/GrazySAI-history` | 注入 `TMPDIR` |
+| 撤销溢出 | `history_disk::dir()` | `<cache>/GrazySAI-history-v2` | 注入 `TMPDIR` |
 | 恢复快照 | `recovery.rs` | `<files>/GrazySAI/recovery...` | 需在暂停时保存 |
 | 录制 | `recording.rs` | `<files>/GrazySAI/recordings` | 未保存时 |
 | 缩略图 | `file_viewer::cache_dir()` | `<files>/GrazySAI/thumbnails` | 可清理 |

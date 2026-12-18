@@ -2,7 +2,7 @@
 //! больших холстах держать все 100 шагов (как в SAI, который пишет историю на диск).
 //!
 //! Файл на шаг — подряд плитки 64×64 по 8 байт на точку (u16 LE ×4). Папка —
-//! `<временная>/GrazySAI-history/<номер процесса>`; файл удаляется вместе с шагом, папки прошлых
+//! `<временная>/GrazySAI-history-v2/<номер процесса>`; файл удаляется вместе с шагом, папки прошлых
 //! запусков старше суток убираются при первой выгрузке. `PAINT_HISTORY_RAM` — сколько байт
 //! истории держать в памяти (по умолчанию 1 ГБ).
 
@@ -51,21 +51,40 @@ impl Drop for Spill {
     }
 }
 
-fn dir() -> std::io::Result<PathBuf> {
-    let root = std::env::temp_dir().join("GrazySAI-history");
-    let d = root.join(std::process::id().to_string());
-    if !d.exists() {
-        // папки прошлых запусков (программа могла закрыться аварийно)
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            for e in rd.flatten() {
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                if old.is_some_and(|age| age.as_secs() > 24 * 3600) {
+fn clean_old(root: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || e.file_name().to_string_lossy().parse::<u32>().is_err() {
+                continue;
+            }
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if old.is_some_and(|age| age.as_secs() > 24 * 3600) {
+                // A long-running editor may not have spilled a new tile for days.
+                let Ok(lock) = std::fs::File::options().write(true).open(e.path().join("session.lock")) else { continue };
+                if lock.try_lock().is_ok() {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
         }
-        std::fs::create_dir_all(&d)?;
     }
+}
+
+// A separate root also protects these sessions from older, age-only cleaners.
+pub const HISTORY_DIR: &str = "GrazySAI-history-v2";
+static SESSION: std::sync::Mutex<Option<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(None);
+
+fn dir() -> std::io::Result<PathBuf> {
+    let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, _)) = session.as_ref() {
+        return Ok(path.clone());
+    }
+    let root = std::env::temp_dir().join(HISTORY_DIR);
+    let d = root.join(std::process::id().to_string());
+    std::fs::create_dir_all(&d)?;
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(d.join("session.lock"))?;
+    file.try_lock()?;
+    *session = Some((d.clone(), file));
+    clean_old(&root);
     Ok(d)
 }
 
@@ -126,5 +145,39 @@ pub fn load(s: &Spill) -> Option<Vec<(Key, Option<Tile<Px>>)>> {
 
 /// Убрать папку истории этого запуска (при выходе из программы).
 pub fn cleanup() {
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("GrazySAI-history").join(std::process::id().to_string()));
+    let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, file)) = session.take() {
+        drop(file);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn history_cleanup_skips_an_open_session() {
+    use std::fs::File;
+    use std::time::{Duration, SystemTime};
+    let root = std::env::temp_dir().join(format!("gs-old-history-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let active = root.join("123");
+    let stale = root.join("456");
+    let mut lock = None;
+    for d in [&active, &stale] {
+        std::fs::create_dir(d).unwrap();
+        let file = File::create(d.join("session.lock")).unwrap();
+        if d == &active {
+            file.try_lock().unwrap();
+            lock = Some(file);
+        }
+        std::fs::write(d.join("1.tiles"), b"data").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 86400);
+        std::fs::File::open(d).unwrap().set_modified(old).unwrap();
+    }
+    clean_old(&root);
+    let preserved = active.join("1.tiles").exists();
+    let removed = !stale.exists();
+    drop(lock);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(preserved);
+    assert!(removed);
 }
