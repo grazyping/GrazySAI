@@ -3127,6 +3127,10 @@ app.open_canvas_dialog(d == "resolution")
     /// без выделения — весь рисунок слоя. `bounds` — «Копировать по границам выделения»:
     /// прямоугольник выделения целиком, без мягкого края.
     fn copy(&mut self, cut: bool, bounds: bool) {
+        self.copy_to(cut, bounds, clip::Clip::set_image);
+    }
+
+    fn copy_to(&mut self, cut: bool, bounds: bool, write: impl FnOnce(&mut clip::Clip, &clip::Image) -> bool) {
         let Some(layer) = self.doc.layer(&self.selected) else { return };
         if layer.children.is_some() {
             self.status = String::from(tr("Копируется рисунок обычного слоя"));
@@ -3149,7 +3153,10 @@ app.open_canvas_dialog(d == "resolution")
                 rgba.extend(paint_core::pixel::to_rgba8(p));
             }
         }
-        self.clip.set_image(&clip::Image { width: w, height: h, rgba });
+        if !write(&mut self.clip, &clip::Image { width: w, height: h, rgba }) {
+            self.status = tr("Не удалось скопировать изображение в буфер обмена").to_string();
+            return;
+        }
         self.clip_own = Some((x0, y0, w, h));
         if cut {
             self.layer_action(LayerAction::Clear);
@@ -17775,6 +17782,25 @@ mod input_tests {
         assert!(app.doc.layers[0].pixels.tiles.is_empty());
         app.doc.redo().unwrap();
         assert!(result == app.doc.layers[0].pixels.read_rect(0, 0, 512, 256));
+    }
+
+    #[test]
+    fn failed_clipboard_write_cannot_cut_the_drawing() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(3, 4, red);
+        app.copy_to(true, false, |_, _| false);
+        assert_eq!(app.doc.layers[0].pixels.get(3, 4), red);
+        assert!(!app.dirty && !app.doc.can_undo() && app.clip_own.is_none());
+        app.copy_to(true, false, |_, img| {
+            assert_eq!(img.rgba, [255, 0, 0, 255]);
+            true
+        });
+        assert_eq!(app.doc.layers[0].pixels.get(3, 4)[3], 0);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(3, 4), red);
     }
 
     #[test]

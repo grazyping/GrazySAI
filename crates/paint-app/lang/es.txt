@@ -452,6 +452,7 @@ S-кривая = Curva en S
 Копируется рисунок обычного слоя = Solo se copia el dibujo de una capa normal
 Нечего копировать = Nada que copiar
 Скопировано {0}×{1} = Copiado {0}×{1}
+Не удалось скопировать изображение в буфер обмена = No se pudo copiar la imagen al portapapeles
 В буфере обмена нет картинки = No hay imagen en el portapapeles
 Вставлено {0}×{1} = Pegado {0}×{1}
 

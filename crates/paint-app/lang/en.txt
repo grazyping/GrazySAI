@@ -453,6 +453,7 @@ S-кривая = S-Curve Gradation
 Копируется рисунок обычного слоя = Only a normal layer's painting can be copied
 Нечего копировать = Nothing to copy
 Скопировано {0}×{1} = Copied {0}×{1}
+Не удалось скопировать изображение в буфер обмена = Could not copy the image to the clipboard
 В буфере обмена нет картинки = No picture in the clipboard
 Вставлено {0}×{1} = Pasted {0}×{1}
 

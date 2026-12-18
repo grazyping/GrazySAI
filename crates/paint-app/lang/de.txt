@@ -452,6 +452,7 @@ S-кривая = S-Kurve
 Копируется рисунок обычного слоя = Kopiert wird das Bild einer normalen Ebene
 Нечего копировать = Nichts zu kopieren
 Скопировано {0}×{1} = {0}×{1} kopiert
+Не удалось скопировать изображение в буфер обмена = Das Bild konnte nicht in die Zwischenablage kopiert werden
 В буфере обмена нет картинки = Kein Bild in der Zwischenablage
 Вставлено {0}×{1} = {0}×{1} eingefügt
 

@@ -452,6 +452,7 @@ S-кривая = Courbe en S
 Копируется рисунок обычного слоя = Seul le dessin d'un calque normal se copie
 Нечего копировать = Rien à copier
 Скопировано {0}×{1} = {0}×{1} copié
+Не удалось скопировать изображение в буфер обмена = Impossible de copier l’image dans le presse-papiers
 В буфере обмена нет картинки = Pas d'image dans le presse-papiers
 Вставлено {0}×{1} = {0}×{1} collé
 
