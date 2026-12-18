@@ -392,9 +392,11 @@ impl PaintApp {
     fn play_with_clipboard(&mut self, si: usize, ai: usize, from: usize, mut write: impl FnMut(&mut crate::clip::Clip, &crate::clip::Image) -> bool) {
         let Some(act) = self.actions.sets.get(si).and_then(|s| s.actions.get(ai)).cloned() else { return };
         self.actions.playing = true;
+        self.doc.begin_history_group();
         let mark = self.doc.history_mark();
         let completed = act.steps.iter().skip(from).all(|(on, st)| !*on || self.run_step(st, &mut write));
         self.doc.squash_since(mark);
+        self.doc.end_history_group();
         self.actions.playing = false;
         if !completed && self.doc.history_mark() == mark {
             return;
@@ -645,5 +647,25 @@ mod tests {
         assert_eq!(ActionSet::from_text("н", &set.to_text()), set);
         assert_eq!(Step::from_text("canvas 9"), None);
         assert_eq!(Step::from_text("что-то"), None);
+    }
+
+    #[test]
+    fn long_action_undo_preserves_the_whole_action_and_previous_step() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.doc = paint_core::Document::new(16, 16);
+        app.selected = vec![0];
+        app.add_layer(false);
+        let count = paint_core::document::HISTORY_STEPS + 2;
+        let action = Action { name: "many layers".into(), steps: vec![(true, Step::NewLayer(0)); count] };
+        app.actions.sets = vec![ActionSet { name: "test".into(), actions: vec![action] }];
+        app.play_action(0, 0, 0);
+        assert_eq!(app.doc.layers.len(), 2 + count);
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 2);
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 1);
+        app.redo();
+        app.redo();
+        assert_eq!(app.doc.layers.len(), 2 + count);
     }
 }
