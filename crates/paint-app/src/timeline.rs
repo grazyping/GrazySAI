@@ -78,6 +78,14 @@ impl PaintApp {
         self.doc.layer(parent).filter(|l| l.anim.is_some()).map(|_| parent.to_vec())
     }
 
+    fn focus_timeline_layer(&mut self, path: Vec<usize>) {
+        if self.selected != path {
+            self.selected = path;
+            self.mask_edit = false;
+            self.picked_layers.clear();
+        }
+    }
+
     /// Перейти к кадру: показать его, выбрать его cel в папке выбранного слоя.
     pub(crate) fn set_frame(&mut self, f: u32) {
         let t = &mut self.doc.timeline;
@@ -89,7 +97,7 @@ impl PaintApp {
                 if let Some(i) = cel.and_then(|c| l.children.as_ref()?.iter().position(|x| x.name == c)) {
                     let mut p = folder.clone();
                     p.push(i);
-                    self.selected = p;
+                    self.focus_timeline_layer(p);
                 }
             }
         }
@@ -665,7 +673,7 @@ impl PaintApp {
             self.dirty = true;
         }
         if let Some(p) = select {
-            self.selected = p;
+            self.focus_timeline_layer(p);
         }
         if copy_cel.is_some() {
             self.timeline.copied_cel = copy_cel;

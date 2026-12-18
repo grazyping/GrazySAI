@@ -17647,6 +17647,26 @@ mod input_tests {
     }
 
     #[test]
+    fn changing_cels_clears_stale_mask_and_group_targets() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        app.doc.timeline.frame = 1;
+        app.new_cel();
+        app.mask_command(0);
+        let children = app.doc.layers[0].children.as_ref().unwrap();
+        app.picked_layers = children.iter().map(|l| l.uid).collect();
+        app.set_frame(0);
+        assert_eq!(app.selected, [0, 0]);
+        assert!(!app.mask_edit);
+        assert!(app.picked_layers.is_empty());
+        app.layer_action(LayerAction::Delete);
+        assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
     fn new_layer_keeps_outer_group_around_animation() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(64, 64);
