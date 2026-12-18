@@ -1689,6 +1689,33 @@ fn correction_layers() {
     assert_eq!(pixel(&doc, 70, 70), [0, 0, 0, 255], "коррекция легла только на слой под ней");
 }
 
+#[test]
+fn shrinking_and_reexpanding_canvas_does_not_revive_folder_masks() {
+    let mut doc = Document::new(64, 32);
+    doc.layers = vec![Layer::folder("outer", vec![Layer::folder("inner", vec![Layer::new("paint")])])];
+    let paths = [vec![0], vec![0, 0], vec![0, 0, 0]];
+    for path in &paths {
+        doc.new_mask(path);
+        let mask = &mut doc.layer_mut(path).unwrap().mask.as_mut().unwrap().hide;
+        mask.set(3, 4, 100);
+        mask.set(19, 4, 200);
+        mask.set(50, 4, 300);
+    }
+    doc.reframe_canvas(24, 32, -8, 0);
+    doc.undo().unwrap();
+    for path in &paths {
+        assert_eq!(doc.mask_snapshot(path).unwrap().get(50, 4), 300);
+    }
+    doc.redo().unwrap();
+    doc.reframe_canvas(64, 32, 8, 0);
+    for path in &paths {
+        let mask = doc.mask_snapshot(path).unwrap();
+        assert_eq!(mask.get(19, 4), 200);
+        assert_eq!(mask.get(3, 4), 0, "left of crop at {path:?}");
+        assert_eq!(mask.get(50, 4), 0, "right of crop at {path:?}");
+    }
+}
+
 /// Шаги после метки сливаются в один: одна отмена возвращает всё (автодействия).
 #[test]
 fn squash_history_since_mark() {
