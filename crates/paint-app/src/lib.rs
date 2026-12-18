@@ -305,6 +305,8 @@ enum Tool {
 
 /// Надпись, которая сейчас правится в окне «Текст».
 struct TextEditing {
+    uid: u64,
+    preview_color: Color32,
     /// Слой надписи (новый слой вставлен сразу, без записи в историю).
     path: Vec<usize>,
     x: f64,
@@ -3612,11 +3614,17 @@ app.open_canvas_dialog(d == "resolution")
             .and_then(|l| l.vector.as_ref())
             .filter(|v| &v.kind == b"text")
             .and_then(|v| sai2_text::parse(&v.raw))
-            .filter(|t| text_hit(t, x, y).is_some());
-        if let Some(t) = existing {
+            .and_then(|t| text_hit(&t, x, y).map(|caret| (t, caret)));
+        if let Some((t, caret)) = existing {
             let layer = self.doc.layer(&self.selected).unwrap();
+            if layer.lock_all || layer.lock_paint || !layer.visible {
+                return;
+            }
+            let uid = layer.uid;
             let orig = (layer.vector.clone(), layer.pixels.clone());
             if let Some(first) = t.runs.first() {
+                let [r, g, b] = first.color;
+                self.set_color(Color32::from_rgb(r, g, b));
                 self.text_font = first.font.clone();
                 self.text_size = first.size;
                 self.text_bold = first.style & sai2_text::STYLE_BOLD != 0;
@@ -3624,7 +3632,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             self.text_vertical = t.flags[0] & sai2_text::FLAG_VERTICAL != 0;
             let text = t.text();
-            self.text_edit = Some(TextEditing { path: self.selected.clone(), x: t.x, y: t.y, caret: text.chars().count(), text, created: false, orig: Some(orig), base: Some(t), changed: false });
+            self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path: self.selected.clone(), x: t.x, y: t.y, caret, text, created: false, orig: Some(orig), base: Some(t), changed: false });
             return;
         }
         // новый слой «Текст» над текущим — сразу, как в SAI
@@ -3632,7 +3640,8 @@ app.open_canvas_dialog(d == "resolution")
         let keys = self.doc.insert_layer_quiet(&path, Layer::new(tr("Текст")));
         self.selected = path.clone();
         self.after_structure_quiet(keys);
-        self.text_edit = Some(TextEditing { path, x, y, text: String::new(), caret: 0, created: true, orig: None, base: None, changed: false });
+        let Some(uid) = self.doc.layer(&path).map(|l| l.uid) else { return };
+        self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path, x, y, text: String::new(), caret: 0, created: true, orig: None, base: None, changed: false });
         self.text_refresh();
     }
 
@@ -3665,15 +3674,33 @@ app.open_canvas_dialog(d == "resolution")
         layer
     }
 
+    fn text_target(&self, edit: &TextEditing) -> Option<Vec<usize>> {
+        if self.doc.layer(&edit.path).is_some_and(|l| l.uid == edit.uid) {
+            Some(edit.path.clone())
+        } else {
+            self.doc.picked_roots(&std::collections::HashSet::from([edit.uid])).pop()
+        }
+    }
+
     /// Перерисовать правящуюся надпись на холсте (без записи в историю).
     fn text_refresh(&mut self) {
         use paint_formats::sai2_text;
         let Some(e) = self.text_edit.as_ref() else { return };
+        let Some(path) = self.text_target(e) else {
+            self.text_edit = None;
+            return;
+        };
+        if self.doc.layer(&path).is_none_or(|l| l.lock_all || l.lock_paint) {
+            return;
+        }
         let layer = self.text_now(e);
         let mut pixels = paint_core::tile::ColorMap::new();
         sai2_text::render(&layer, &mut pixels);
         let vector = paint_core::layer::VectorData { kind: *b"text", raw: sai2_text::to_bytes(&layer) };
-        let path = e.path.clone();
+        let color = self.color();
+        if let Some(e) = self.text_edit.as_mut() {
+            e.preview_color = color;
+        }
         let keys = self.doc.set_vector_quiet(&path, Some(vector), pixels);
         self.invalidate(keys);
         self.thumbs.clear();
@@ -3691,16 +3718,27 @@ app.open_canvas_dialog(d == "resolution")
     /// или надпись возвращается как была. Пустая новая надпись исчезает.
     fn finish_text(&mut self, commit: bool) {
         use paint_formats::sai2_text;
-        let Some(e) = self.text_edit.take() else { return };
+        let Some(mut e) = self.text_edit.take() else { return };
+        let Some(path) = self.text_target(&e) else { return };
+        e.path = path;
         // слой за время правки мог исчезнуть или смениться — тогда правка просто бросается
         let ours = self.doc.layer(&e.path).is_some_and(|l| l.vector.as_ref().is_some_and(|v| &v.kind == b"text") || (e.created && l.vector.is_none()));
         if !ours {
             return;
         }
-        let layer = self.text_now(&e);
-        let keep = commit && !e.text.is_empty() && (e.created || e.changed);
+        let current = self.doc.layer(&e.path).unwrap();
+        // If the layer was locked mid-edit, keep the last visible preview.
+        let layer = if commit && (current.lock_all || current.lock_paint) {
+            let Some(preview) = current.vector.as_ref().and_then(|v| sai2_text::parse(&v.raw)) else { return };
+            preview
+        } else {
+            self.text_now(&e)
+        };
+        let keep = commit && !layer.text().is_empty() && (e.created || e.changed);
+        let mut draft = None;
         if e.created {
-            let (_, keys) = self.doc.remove_layer_quiet(&e.path);
+            let (removed, keys) = self.doc.remove_layer_quiet(&e.path);
+            draft = removed;
             self.invalidate(keys);
         } else if let Some((v, px)) = e.orig.clone() {
             let keys = self.doc.set_vector_quiet(&e.path, v, px);
@@ -3711,7 +3749,7 @@ app.open_canvas_dialog(d == "resolution")
             sai2_text::render(&layer, &mut pixels);
             let vector = paint_core::layer::VectorData { kind: *b"text", raw: sai2_text::to_bytes(&layer) };
             if e.created {
-                let mut l = Layer::new(tr("Текст"));
+                let Some(mut l) = draft else { return };
                 l.vector = Some(vector);
                 l.pixels = pixels;
                 let keys = self.doc.insert_layer(&e.path, l);
@@ -3895,8 +3933,7 @@ app.open_canvas_dialog(d == "resolution")
             });
         });
         // цвет надписи — основной цвет: сменили на круге — надпись тоже
-        let col = [c.r(), c.g(), c.b()];
-        if self.text_edit.is_some() && self.text_edit.as_ref().map(|e| self.text_now(e).runs.first().map(|r| r.color)) != Some(Some(col)) {
+        if self.text_edit.as_ref().is_some_and(|e| e.preview_color != c) {
             ch = true;
         }
         if ch && self.text_edit.is_some() {
@@ -17530,6 +17567,56 @@ mod input_tests {
     }
 
     #[test]
+    fn locking_a_draft_preserves_its_last_visible_text_and_properties() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().text = "Visible".into();
+        app.text_changed();
+        let uid = app.doc.layers[1].uid;
+        app.doc.layers[1].lock_all = true;
+        app.text_edit.as_mut().unwrap().text = "Ignored".into();
+        app.text_changed();
+        app.finish_text(true);
+        let layer = &app.doc.layers[1];
+        assert_eq!(layer.uid, uid);
+        assert!(layer.lock_all);
+        assert_eq!(paint_formats::sai2_text::parse(&layer.vector.as_ref().unwrap().raw).unwrap().text(), "Visible");
+    }
+
+    #[test]
+    fn text_hit_respects_layer_locks() {
+        for lock_all in [false, true] {
+            let mut app = PaintApp::new(None, pen::new_feed());
+            app.doc = Document::new(128, 64);
+            app.selected = vec![0];
+            app.begin_text(3.0, 3.0);
+            app.text_edit.as_mut().unwrap().text = "Locked".into();
+            app.finish_text(true);
+            app.doc.layers[1].lock_all = lock_all;
+            app.doc.layers[1].lock_paint = !lock_all;
+            app.begin_text(3.0, 3.0);
+            assert!(app.text_edit.is_none());
+            assert_eq!(app.doc.layers.len(), 2);
+        }
+    }
+
+    #[test]
+    fn text_preview_never_overwrites_a_replacement_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.begin_text(3.0, 3.0);
+        app.doc.layers[1] = Layer::new("replacement");
+        app.text_edit.as_mut().unwrap().text = "Draft".into();
+        app.text_changed();
+        app.finish_text(true);
+        assert_eq!(app.doc.layers[1].name, "replacement");
+        assert!(app.doc.layers[1].vector.is_none());
+    }
+
+    #[test]
     fn pending_text_is_protected_before_close_and_written_to_recovery() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(64, 64);
@@ -17553,6 +17640,29 @@ mod input_tests {
         app.canvas.clear();
         std::fs::remove_file(dir.join("recovery.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_existing_text_preserves_its_color_and_clicked_caret() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 128);
+        app.selected = vec![0];
+        app.set_color(Color32::RED);
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().text = "Color".into();
+        app.finish_text(true);
+        app.set_color(Color32::BLUE);
+        app.begin_text(3.0, 3.0);
+        let edit = app.text_edit.as_ref().unwrap();
+        assert!(!edit.created);
+        let caret = edit.caret;
+        app.text_edit.as_mut().unwrap().text.push('!');
+        app.text_changed();
+        app.finish_text(true);
+        let v = app.doc.layers[1].vector.as_ref().unwrap();
+        let saved = paint_formats::sai2_text::parse(&v.raw).unwrap();
+        assert_eq!(saved.runs[0].color, [255, 0, 0]);
+        assert_eq!(caret, 0);
     }
 
     #[test]
