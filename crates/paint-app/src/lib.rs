@@ -3196,13 +3196,20 @@ app.open_canvas_dialog(d == "resolution")
             self.status = String::from(tr("В буфере обмена нет картинки"));
             return;
         };
-        self.new_canvas(img.width, img.height);
+        self.canvas_from_image(img);
+    }
+
+    fn canvas_from_image(&mut self, img: clip::Image) {
+        if !self.new_canvas(img.width, img.height) {
+            return;
+        }
         for (i, px) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
             if px[3] > 0 {
                 let (x, y) = ((i as u32 % img.width) as i32, (i as u32 / img.width) as i32);
                 self.doc.layers[0].pixels.set(x, y, paint_core::pixel::from_rgba8(*px));
             }
         }
+        self.dirty = true;
         self.invalidate_all();
     }
 
@@ -5818,12 +5825,13 @@ app.open_canvas_dialog(d == "resolution")
         false
     }
 
-    fn new_canvas(&mut self, w: u32, h: u32) {
-        if !self.shows(w, h) {
-            return;
+    fn new_canvas(&mut self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 || !self.shows(w, h) {
+            return false;
         }
         self.prepare_tab();
         self.new_canvas_in_place(w, h);
+        true
     }
 
     fn new_canvas_in_place(&mut self, w: u32, h: u32) {
@@ -17468,6 +17476,31 @@ mod input_tests {
         assert!(app.gradient_job.is_none());
         assert_eq!(app.tabs.len(), 2, "edited canvas must remain open in its own tab");
         assert!(app.tabs[0].as_ref().unwrap().doc.can_undo());
+    }
+
+    #[test]
+    fn oversized_clipboard_canvas_leaves_the_original_untouched() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let id = app.canvas.id;
+        let w = MAX_SIDE + 1;
+        app.canvas_from_image(clip::Image { width: w, height: 1, rgba: vec![255; 4 * w as usize] });
+        assert_eq!(app.canvas.id, id);
+        assert_eq!(app.doc.width, 32);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn clipboard_canvas_needs_save_even_before_the_first_stroke() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.canvas_from_image(clip::Image { width: 1, height: 1, rgba: vec![255; 4] });
+        assert!(app.dirty);
+        app.request_close_view(app.active_view);
+        assert_eq!(app.close_ask, Some(app.active_tab));
     }
 
     #[test]
