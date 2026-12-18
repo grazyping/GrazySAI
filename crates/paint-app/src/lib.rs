@@ -6116,7 +6116,9 @@ app.open_canvas_dialog(d == "resolution")
             self.status = tr("Отмена").to_string();
             return;
         }
-        let flush_after = matches!(ask, files::Ask::AnimExport(_) | files::Ask::RecordExport(_));
+        // AnimExport пишет синхронно — flush сразу. RecordExport пишет в отдельном
+        // потоке, его flush отложен в recording_tick (иначе гонка: пустой файл в URI).
+        let flush_after = matches!(ask, files::Ask::AnimExport(_));
         let saf_path = path.clone();
         match ask {
             files::Ask::SaveAs => self.save_to(path),

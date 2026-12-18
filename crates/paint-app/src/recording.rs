@@ -26,9 +26,12 @@ pub struct ExportDialog {
 }
 
 /// Идущая выгрузка: доля готовности (×1000) и ответ.
+/// `saf_path` — путь для отложенного SAF-flush после успешной выгрузки (Android:
+/// файл копируется в content-URI только когда поток выгрузки дописал его).
 pub struct Job {
     progress: Arc<AtomicU32>,
     done: Receiver<Result<String, String>>,
+    saf_path: Option<PathBuf>,
 }
 
 /// Запись рядом с рисунком: `рисунок.sai2` → `рисунок.sai2.gsrec`.
@@ -180,8 +183,16 @@ impl PaintApp {
         if let Some(job) = &self.rec_job {
             match job.done.try_recv() {
                 Ok(Ok(s)) => {
+                    let saf = job.saf_path.clone();
                     self.status = s;
                     self.rec_job = None;
+                    // SAF-flush только после того, как поток выгрузки дописал файл
+                    // (иначе на Android в content-URI уходил пустой/неполный файл).
+                    if let Some(p) = saf {
+                        if let Err(e) = files::saf_flush(&p) {
+                            self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&p), &e]);
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     self.status = trf("Не удалось выгрузить запись: {0}", &[&e]);
@@ -326,16 +337,18 @@ impl PaintApp {
         let p = progress.clone();
         let rec = d.rec;
         let ctx = self.ctx.clone();
+        // Путь для отложенного SAF-flush: копируем до переноса в поток выгрузки.
+        let saf_path = out.clone();
         std::thread::spawn(move || {
             let r = record::export(&rec, &out, &opts, &|f| p.store((f * 1000.0) as u32, Ordering::Relaxed))
-                .map(|n| trf("Запись выгружена: {0} (кадров: {1})", &[&out.display(), &n]))
+                .map(|n| trf("Запись выгружена: {0} (кадров: {1})", &[&files::display_path(&out), &n]))
                 .map_err(|e| e.to_string());
             let _ = tx.send(r);
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
-        self.rec_job = Some(Job { progress, done: rx });
+        self.rec_job = Some(Job { progress, done: rx, saf_path: Some(saf_path) });
     }
 }
 
