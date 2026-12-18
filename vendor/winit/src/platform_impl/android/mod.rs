@@ -73,6 +73,7 @@ pub struct PointerInfo {
 struct PointerRegistry {
     pointers: HashMap<(i32, i32), PointerInfo>,
     active_touches: HashSet<(i32, i32)>,
+    stylus_hover: Option<(f64, f64)>,
     last: Option<PointerInfo>,
 }
 
@@ -143,6 +144,14 @@ pub fn pointer_infos() -> Vec<PointerInfo> {
 /// State of the pointer that produced the latest MotionEvent (including hover).
 pub fn last_pointer_info() -> Option<PointerInfo> {
     pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).last
+}
+
+pub fn stylus_hover_position() -> Option<(f64, f64)> {
+    pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).stylus_hover
+}
+
+fn set_stylus_hover(position: Option<(f64, f64)>) {
+    pointer_registry().lock().unwrap_or_else(|e| e.into_inner()).stylus_hover = position;
 }
 
 fn set_pointer_active(device_id: i32, pointer_id: i32, active: bool) {
@@ -601,6 +610,22 @@ impl<T: 'static> EventLoop<T> {
                     return input_status;
                 }
                 if source == Source::Mouse || source == Source::MouseRelative || first_pointer.tool_type() == ToolType::Mouse {
+                    let mouse_stylus_tool = first_pointer.tool_type() == ToolType::Stylus
+                        || first_pointer.tool_type() == ToolType::Eraser;
+                    if mouse_stylus_tool {
+                        match action {
+                            MotionAction::HoverEnter | MotionAction::HoverMove => {
+                                set_stylus_hover(Some((first_pointer.x() as f64, first_pointer.y() as f64)));
+                            },
+                            MotionAction::HoverExit
+                            | MotionAction::Down
+                            | MotionAction::PointerDown
+                            | MotionAction::Up
+                            | MotionAction::PointerUp
+                            | MotionAction::Cancel => set_stylus_hover(None),
+                            _ => {},
+                        }
+                    }
                     record_pointer(motion_event.device_id(), source_raw, buttons_raw, &first_pointer);
                     self.mouse_position = PhysicalPosition {
                         x: first_pointer.x() as f64,
@@ -676,6 +701,11 @@ impl<T: 'static> EventLoop<T> {
                         && !pointer_is_active(motion_event.device_id(), first_pointer.pointer_id()));
                 let stylus_hover = stylus_tool && hover_action;
                 if stylus_hover {
+                    if matches!(action, MotionAction::HoverExit) {
+                        set_stylus_hover(None);
+                    } else {
+                        set_stylus_hover(Some((first_pointer.x() as f64, first_pointer.y() as f64)));
+                    }
                     // A hovering stylus must not drive egui's single mouse pointer or
                     // replace a finger's source while one or more fingers are touching.
                     if has_active_pointers() {
@@ -743,6 +773,9 @@ impl<T: 'static> EventLoop<T> {
                         };
 
                     for pointer in pointers {
+                        if matches!(phase, event::TouchPhase::Started) && stylus_tool {
+                            set_stylus_hover(None);
+                        }
                         record_pointer(motion_event.device_id(), source_raw, buttons_raw, &pointer);
                         match phase {
                             event::TouchPhase::Started => {

@@ -226,6 +226,12 @@ pub fn last_pointer_info() -> Option<PointerInfo> {
     crate::platform_impl::android::last_pointer_info()
 }
 
+/// Latest screen-space position of a hovering stylus/eraser, if any.
+#[cfg(android_platform)]
+pub fn stylus_hover_position() -> Option<(f64, f64)> {
+    crate::platform_impl::android::stylus_hover_position()
+}
+
 pub fn last_stylus_tilt() -> f32 {
     crate::platform_impl::android::last_stylus_tilt()
 }

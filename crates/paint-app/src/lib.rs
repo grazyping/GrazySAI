@@ -6774,6 +6774,14 @@ app.open_canvas_dialog(d == "resolution")
         (self.fallback_touch_source(), None, None)
     }
 
+    #[cfg(target_os = "android")]
+    fn stylus_hover_over_canvas(&self, ctx: &egui::Context) -> bool {
+        let ppp = ctx.pixels_per_point();
+        android::stylus_hover_position().is_some_and(|(x, y)| {
+            self.view.contains(egui::pos2(x as f32 / ppp, y as f32 / ppp))
+        })
+    }
+
     /// Источник/сила активного мазка; после поднятия его pointer берём снимок.
     fn pressure_touch_context(&self) -> (TouchSource, Option<f32>) {
         if let Some(origin) = self.stroke_touch {
@@ -14013,10 +14021,9 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
         // а не над открытым меню, которое перекрывает холст.
-        if let Some(pos) = pointer.filter(|p| {
-            !self.touch_gesture && rect.contains(*p) && response.contains_pointer()
-        }) {
+        if let Some(pos) = pointer.filter(|p| rect.contains(*p) && response.contains_pointer()) {
             if self.tool == Tool::Brush {
+                if !self.touch_gesture {
                 let size = self.brushes[self.brush].params.size;
                 let g = &self.brushes[self.brush].grain;
                 let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
@@ -14051,6 +14058,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if self.win.dot_cursor {
                     painter.circle_filled(pos, 1.5, Color32::from_gray(40));
+                }
                 }
                 // Круг или точка уже служат курсором кисти. Системная стрелка поверх них
                 // особенно заметна при работе с планшетом через XInput 2.
@@ -16096,12 +16104,14 @@ impl eframe::App for PaintApp {
             let modifiers = raw.modifiers;
             let mut filtered = Vec::with_capacity(raw.events.len() + 1);
             let mut drop_moves = false;
+            let mut skip_pen_end_gone = false;
             let mut cancel_finger_stroke = false;
             for mut event in std::mem::take(&mut raw.events) {
                 let mut inject_release = None;
                 match &mut event {
                     egui::Event::Touch { device_id, id, force, phase, pos } => {
-                        if android::is_pen_touch(device_id.0, id.0, *force) {
+                        let is_pen = android::is_pen_touch(device_id.0, id.0, *force);
+                        if is_pen {
                             device_id.0 = android::PEN_TOUCH_DEVICE_ID;
                         }
                         match *phase {
@@ -16115,6 +16125,10 @@ impl eframe::App for PaintApp {
                                 if self.android_pointer_touch_id == Some(id.0) {
                                     self.android_pointer_touch_id = None;
                                     drop_moves = true;
+                                    // Keep the pointer position for a pen lift: the
+                                    // next hover move restores the brush cursor in
+                                    // place, without flashing the system arrow.
+                                    skip_pen_end_gone = is_pen;
                                 }
                             }
                             egui::TouchPhase::Cancel => {
@@ -16130,6 +16144,10 @@ impl eframe::App for PaintApp {
                     }
                     egui::Event::PointerButton { pressed: true, .. } => drop_moves = false,
                     egui::Event::PointerMoved(_) if drop_moves => continue,
+                    egui::Event::PointerGone if skip_pen_end_gone => {
+                        skip_pen_end_gone = false;
+                        continue;
+                    }
                     _ => {}
                 }
                 filtered.push(event);
@@ -17067,9 +17085,24 @@ impl eframe::App for PaintApp {
         let (focused, entered) = ctx.input(|i| (i.focused,
             i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)
                 | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))));
-        let hidden = focused && ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+        let pen_cursor_hold = {
+            #[cfg(target_os = "android")]
+            {
+                self.stylus_hover_over_canvas(ctx)
+                    && (self.touch_gesture
+                        || (self.cursor_hidden && ctx.input(|i| i.pointer.latest_pos().is_none())))
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                false
+            }
+        };
+        let hidden = focused
+            && (ctx.output(|o| o.cursor_icon == egui::CursorIcon::None) || pen_cursor_hold);
         if self.cursor_hidden != hidden || (hidden && (!self.cursor_focused || entered)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hidden));
+            #[cfg(target_os = "android")]
+            android::set_cursor_visible(!hidden);
         }
         self.cursor_hidden = hidden;
         self.cursor_focused = focused;

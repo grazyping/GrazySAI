@@ -197,6 +197,11 @@ pub fn current_source() -> TouchSource {
     input_kind_from_event(source, tool)
 }
 
+/// Last screen-space position of a hovering stylus/eraser (Android pixels).
+pub fn stylus_hover_position() -> Option<(f64, f64)> {
+    winit::platform::android::stylus_hover_position()
+}
+
 /// Локаль из контекста Activity: `Resources.getConfiguration().getLocales().get(0)`.
 pub fn system_locale() -> Option<String> {
     let app = APP.with(|a| a.borrow().clone())?;
@@ -380,6 +385,29 @@ pub fn lock_orientation(locked: bool) {
             jni_str!("lockOrientation"),
             jni_sig!("(Landroid/app/Activity;Z)V"),
             &[JValue::Object(&activity), JValue::Bool(locked)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Show or hide the Android system pointer (external tablet/mouse).
+///
+/// The Java surface view resolves it to a null pointer icon while the app has
+/// its own brush cursor over the canvas; other areas keep the default arrow.
+pub fn set_cursor_visible(visible: bool) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `lock_orientation`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        env.call_static_method(
+            &class,
+            jni_str!("setPointerVisible"),
+            jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(&activity), JValue::Bool(visible)],
         )?;
         Ok(())
     });
