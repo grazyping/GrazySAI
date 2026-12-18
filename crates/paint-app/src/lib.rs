@@ -1813,6 +1813,9 @@ struct PaintApp {
     /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
     #[cfg(target_os = "android")]
     last_pen_use: Option<std::time::Instant>,
+    /// Touch id, который egui-winit сейчас эмулирует как mouse pointer.
+    #[cfg(target_os = "android")]
+    android_pointer_touch_id: Option<u64>,
     /// Блокировка ориентации (Dev3): заморозить текущую ориентацию экрана. Android — кнопка
     /// дока; десктоп не используется. Не персистится — при запуске всегда свободная ориентация.
     #[cfg(target_os = "android")]
@@ -2231,6 +2234,8 @@ impl PaintApp {
             orientation_locked: false,
             #[cfg(target_os = "android")]
             last_pen_use: None,
+            #[cfg(target_os = "android")]
+            android_pointer_touch_id: None,
             stroke_by_touch: false,
             stroke_by_finger: false,
             last_pressure: 1.0,
@@ -16038,12 +16043,66 @@ impl eframe::App for PaintApp {
         // touches to a synthetic device so i.multi_touch()/zoom_delta() and the
         // app's finger counter only see fingers; the Touch event itself stays
         // available to PaintApp for pen pressure and tilt.
+        //
+        // egui-winit 0.29 also has two release bugs: a cancelled touch emits
+        // PointerGone without releasing the emulated primary button, and a
+        // pointer move arriving after a touch release in the same frame can
+        // extend a live finger stroke to a newly hovering pen. Mirror its
+        // pointer_touch_id, release cancels, and drop post-release moves.
         #[cfg(target_os = "android")]
-        for event in &mut raw.events {
-            if let egui::Event::Touch { device_id, id, force, .. } = event {
-                if android::is_pen_touch(device_id.0, id.0, *force) {
-                    device_id.0 = android::PEN_TOUCH_DEVICE_ID;
+        {
+            let modifiers = raw.modifiers;
+            let mut filtered = Vec::with_capacity(raw.events.len() + 1);
+            let mut drop_moves = false;
+            let mut cancel_finger_stroke = false;
+            for mut event in std::mem::take(&mut raw.events) {
+                let mut inject_release = None;
+                match &mut event {
+                    egui::Event::Touch { device_id, id, force, phase, pos } => {
+                        if android::is_pen_touch(device_id.0, id.0, *force) {
+                            device_id.0 = android::PEN_TOUCH_DEVICE_ID;
+                        }
+                        match *phase {
+                            egui::TouchPhase::Start => {
+                                if self.android_pointer_touch_id.is_none() {
+                                    self.android_pointer_touch_id = Some(id.0);
+                                }
+                                drop_moves = false;
+                            }
+                            egui::TouchPhase::End => {
+                                if self.android_pointer_touch_id == Some(id.0) {
+                                    self.android_pointer_touch_id = None;
+                                    drop_moves = true;
+                                }
+                            }
+                            egui::TouchPhase::Cancel => {
+                                if self.android_pointer_touch_id == Some(id.0) {
+                                    self.android_pointer_touch_id = None;
+                                    drop_moves = true;
+                                    inject_release = Some(*pos);
+                                    cancel_finger_stroke = true;
+                                }
+                            }
+                            egui::TouchPhase::Move => {}
+                        }
+                    }
+                    egui::Event::PointerButton { pressed: true, .. } => drop_moves = false,
+                    egui::Event::PointerMoved(_) if drop_moves => continue,
+                    _ => {}
                 }
+                filtered.push(event);
+                if let Some(pos) = inject_release {
+                    filtered.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers,
+                    });
+                }
+            }
+            raw.events = filtered;
+            if cancel_finger_stroke {
+                self.cancel_touch_stroke();
             }
         }
         // CursorPosition is unsupported by native Wayland. Never rebase

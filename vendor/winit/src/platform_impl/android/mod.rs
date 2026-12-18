@@ -582,6 +582,24 @@ impl<T: 'static> EventLoop<T> {
                 let buttons_raw = motion_event.button_state().0 as i32;
                 let action = motion_event.action();
                 let first_pointer = motion_event.pointer_at_index(motion_event.pointer_index());
+                // Wacom pen devices also expose their touch rings and express
+                // keys as JOYSTICK MotionEvents.  Those carry a synthetic
+                // pointer at (0,0) and are not cursor movement; feeding them
+                // into the Touch path made the brush jump to the screen top.
+                if source.is_joystick_class()
+                    || matches!(
+                        source,
+                        Source::Gamepad
+                            | Source::Dpad
+                            | Source::Keyboard
+                            | Source::RotaryEncoder
+                            | Source::Sensor
+                            | Source::Hdmi
+                            | Source::TouchNavigation
+                    )
+                {
+                    return input_status;
+                }
                 if source == Source::Mouse || source == Source::MouseRelative || first_pointer.tool_type() == ToolType::Mouse {
                     record_pointer(motion_event.device_id(), source_raw, buttons_raw, &first_pointer);
                     self.mouse_position = PhysicalPosition {

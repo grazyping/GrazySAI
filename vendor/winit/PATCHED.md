@@ -53,6 +53,10 @@ pointer id, а не последнего MotionEvent.
 идёт через `WindowEvent::CursorMoved`/`MouseInput`/`MouseWheel`, а не через
 `Touch`.
 
+MotionEvent с непойнтерным источником (`SOURCE_JOYSTICK` и т.п.) не
+превращается в Touch. У Wacom кольца/кнопки приходят как `SOURCE_JOYSTICK`
+с синтетическим pointer `(0,0)`; раньше это дёргало кисть в верх экрана.
+
 `MainEvent::Pause` вызывает зарегистрированный `set_pause_callback`, а также
 эмитит `WindowEvent::Focused(false)`, чтобы приложение успело сохранить копию
 до остановки цикла событий.
