@@ -15285,6 +15285,9 @@ impl PaintApp {
     /// Окно истории: шаги по порядку, щелчок — вернуться к состоянию после шага.
     fn history_window(&mut self, ctx: &egui::Context) {
         let (undo, redo) = self.doc.history_steps();
+        let busy = self.live.is_some() || self.outline_dialog.is_some() || self.grow_dialog.is_some()
+            || self.move_drag.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some()
+            || self.sel_stroke.is_some() || self.line_plot.is_some() || self.s3d.is_some() || self.layer_props.is_some();
         let label = |i: &paint_core::StepInfo| {
             use paint_core::StepKind as K;
             let what = match i.kind {
@@ -15307,6 +15310,9 @@ impl PaintApp {
         // сколько шагов отменить (+) или повторить (−)
         let mut go: Option<i64> = None;
         egui::Window::new(tr("История")).id(egui::Id::new("history_window")).open(&mut open).default_width(240.0).default_height(360.0).resizable(true).show(ctx, |ui| {
+            if busy {
+                ui.disable();
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 let n = undo.len() as i64;
                 if ui.selectable_label(undo.is_empty(), tr("Исходное состояние")).clicked() {
@@ -15318,6 +15324,10 @@ impl PaintApp {
                     }
                 }
                 for (j, step) in redo.iter().enumerate() {
+                    // Committing pending text would replace the redo branch.
+                    if self.text_edit.is_some() {
+                        ui.disable();
+                    }
                     let text = egui::RichText::new(format!("{}. {}", undo.len() + j + 1, label(step))).color(sai_ui::dim());
                     if ui.selectable_label(false, text).clicked() {
                         go = Some(-(j as i64 + 1));
@@ -15328,10 +15338,37 @@ impl PaintApp {
         if !open {
             self.show_history = false;
         }
-        match go {
-            Some(k) if k > 0 => (0..k).for_each(|_| self.undo()),
-            Some(k) if k < 0 => (0..-k).for_each(|_| self.redo()),
-            _ => {}
+        self.jump_history(go);
+    }
+
+    fn jump_history(&mut self, go: Option<i64>) {
+        let Some(delta) = go.filter(|&d| d != 0) else { return };
+        if delta < 0 && self.text_edit.is_some() {
+            return;
+        }
+        // The displayed rows count stored entries only. Cancel previews separately.
+        if self.gradient.is_some() {
+            self.finish_gradient(false);
+        }
+        if self.filter.is_some() {
+            self.finish_filter(false);
+        }
+        if self.transform.is_some() {
+            self.finish_transform(false);
+        }
+        let mark = self.doc.history_mark();
+        self.finish_text(true);
+        let added = self.doc.history_mark().saturating_sub(mark);
+        for _ in 0..delta.unsigned_abs().saturating_add(added) {
+            let depth = self.doc.undo_depth();
+            if delta > 0 {
+                self.undo();
+            } else {
+                self.redo();
+            }
+            if self.doc.undo_depth() == depth {
+                break;
+            }
         }
     }
 
@@ -17664,6 +17701,57 @@ mod input_tests {
         assert_eq!(app.doc.layers[0].pixels.get(14, 10), red, "перетаскивание не сдвинуло слой");
         app.nudge(0, 2, false);
         assert_eq!(app.doc.layers[0].pixels.get(14, 12), red, "nudge не сдвинул слой");
+    }
+
+    #[test]
+    fn history_jump_counts_document_steps_after_a_preview() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        app.doc.insert_layer(&[2], Layer::new("C"));
+        app.gradient_press(Vec2::ZERO);
+        app.jump_history(Some(2));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(app.gradient.is_none());
+        app.gradient_press(Vec2::ZERO);
+        app.jump_history(Some(-2));
+        assert_eq!(app.doc.layers.len(), 3);
+        assert!(app.gradient.is_none());
+    }
+
+    #[test]
+    fn history_jump_forward_preserves_text_and_the_existing_redo_branch() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        app.undo();
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().text = "Draft".into();
+        app.text_changed();
+        app.jump_history(Some(-1));
+        assert_eq!(app.text_edit.as_ref().unwrap().text, "Draft");
+        assert!(app.doc.can_redo());
+        app.finish_text(false);
+        app.jump_history(Some(-1));
+        assert_eq!(app.doc.layers[1].name, "B");
+    }
+
+    #[test]
+    fn history_jump_keeps_pending_text_redoable() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().text = "Hello".into();
+        app.text_changed();
+        app.jump_history(Some(1));
+        assert_eq!(app.doc.layers.len(), 1);
+        app.jump_history(Some(-2));
+        assert_eq!(app.doc.layers[2].name, "B");
+        assert_eq!(app.doc.layers[1].vector.as_ref().unwrap().kind, *b"text");
     }
 
     #[test]
