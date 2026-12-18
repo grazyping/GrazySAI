@@ -2811,6 +2811,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn autosave_to(&mut self, dir: &std::path::Path, interval: Duration) {
+        let scene_busy = self.scene_pending();
         let active_dirty = self.active_dirty();
         let mut copies = Vec::new();
         let mut capture = |state: &mut recovery::Canvas, original: Option<&std::path::Path>, doc: &Document| {
@@ -2822,6 +2823,7 @@ app.open_canvas_dialog(d == "resolution")
         let busy = self.live.is_some() || self.transform.is_some() || self.filter.is_some()
             || self.move_drag.is_some() || self.gradient.is_some() || self.mask_stroke.is_some()
             || self.line_stroke.is_some() || self.sel_stroke.is_some();
+        let busy = busy || scene_busy;
         if active_dirty && !busy {
             capture(&mut self.canvas, self.file.as_deref(), &self.doc);
         }
@@ -2855,6 +2857,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Сохранить копию при уходе приложения в фон (потеря фокуса на Android).
     /// В отличие от `on_exit` слоты не удаляются: если процесс убьют, копия останется.
     fn save_on_pause(&mut self) {
+        self.finish_pending_scene();
         let dirty = self.any_dirty();
         if !dirty {
             return;
@@ -5724,7 +5727,7 @@ app.open_canvas_dialog(d == "resolution")
     /// (как в SAI каждый холст — своя вкладка), иначе — на месте пустого.
     fn prepare_tab(&mut self) {
         self.settle();
-        let pristine = self.file.is_none() && !self.dirty && !self.doc.can_undo();
+        let pristine = self.file.is_none() && !self.active_dirty() && !self.doc.can_undo();
         self.picked_layers.clear();
         if pristine {
             self.mask_edit = false;
@@ -6089,6 +6092,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn save_to(&mut self, path: PathBuf) {
+        self.finish_pending_scene();
         self.finish_gradient(true);
         if self.transform.is_some() {
             self.finish_transform(true);
@@ -6152,6 +6156,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn export_to(&mut self, path: PathBuf, ext: &str) {
+        self.finish_pending_scene();
         self.finish_gradient(true);
         let result: Result<(), Box<dyn std::error::Error>> = match ext {
             "psd" | "psb" | "ora" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
@@ -15402,7 +15407,7 @@ impl PaintApp {
     // Live edits are undoable only after commit. Asking to close must not
     // silently discard them or finish the edit if the user cancels.
     fn active_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.scene_pending()
             || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
             || self.gradient.as_ref().is_some_and(|e| e.g.from != e.g.to)
     }
