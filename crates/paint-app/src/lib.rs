@@ -3190,6 +3190,10 @@ app.open_canvas_dialog(d == "resolution")
             self.status = String::from(tr("В буфере обмена нет картинки"));
             return;
         };
+        self.paste_image(img);
+    }
+
+    fn paste_image(&mut self, img: clip::Image) {
         let (x, y) = match self.clip_own {
             Some((x, y, w, h)) if (w, h) == (img.width, img.height) => (x, y),
             _ => ((self.doc.width as i32 - img.width as i32) / 2, (self.doc.height as i32 - img.height as i32) / 2),
@@ -3205,9 +3209,7 @@ app.open_canvas_dialog(d == "resolution")
                 layer.pixels.set(x + dx, y + dy, paint_core::pixel::from_rgba8(*px));
             }
         }
-        let mut path = self.selected.clone();
-        let index = path.pop().map_or(0, |i| i + 1);
-        path.push(index);
+        let path = self.new_layer_path();
         let keys = self.doc.insert_layer(&path, layer);
         self.selected = path;
         self.after_structure(keys);
@@ -3618,9 +3620,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         // новый слой «Текст» над текущим — сразу, как в SAI
-        let mut path = self.selected.clone();
-        let index = path.pop().map_or(0, |i| i + 1);
-        path.push(index);
+        let path = self.new_layer_path();
         let keys = self.doc.insert_layer_quiet(&path, Layer::new(tr("Текст")));
         self.selected = path.clone();
         self.after_structure_quiet(keys);
@@ -17783,6 +17783,44 @@ mod input_tests {
         assert_eq!(app.exit_waiting, Some(0));
         app.close_tab(0);
         assert!(app.exit_waiting.is_none());
+    }
+
+    #[test]
+    fn adjustment_and_second_track_are_not_inserted_as_unassigned_cels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        app.add_adjust_layer(paint_core::adjust::Adjust::Invert);
+        assert_eq!(app.selected, [1]);
+        app.selected = vec![0, 0];
+        app.new_anim_folder();
+        assert_eq!(app.selected, [1, 0]);
+        assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+        assert!(app.doc.layers[1].anim.is_some());
+    }
+
+    #[test]
+    fn paste_and_text_stay_visible_above_animation_cels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        assert_eq!(app.selected, [0, 0]);
+        app.paste_image(clip::Image { width: 1, height: 1, rgba: vec![255; 4] });
+        assert_eq!(app.selected, [1]);
+        assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+        app.selected = vec![0, 0];
+        app.begin_text(1.0, 1.0);
+        assert_eq!(app.selected, [1]);
+        app.text_edit.as_mut().unwrap().text = "Test".into();
+        app.text_changed();
+        app.finish_text(true);
+        assert!(app.doc.layers[1].vector.is_some());
+        assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
     }
 
     #[test]
