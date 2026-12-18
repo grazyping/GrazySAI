@@ -107,13 +107,11 @@ impl PaintApp {
 
     /// Новая папка анимации с первым cel «1» в кадре 0; таймлайн включается.
     pub(crate) fn new_anim_folder(&mut self) {
-        let mut path = self.selected.clone();
-        let index = path.pop().map_or(0, |i| i + 1);
+        let mut path = self.new_layer_path();
         let mut folder = Layer::folder(tr("Анимация"), vec![Layer::new("1")]);
         let mut track = AnimTrack::default();
         track.keys.insert(self.doc.timeline.frame, "1".into());
         folder.anim = Some(Box::new(track));
-        path.push(index);
         let keys = self.doc.insert_layer(&path, folder);
         path.push(0);
         self.selected = path;

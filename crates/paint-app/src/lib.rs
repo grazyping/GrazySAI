@@ -17687,6 +17687,22 @@ mod input_tests {
     }
 
     #[test]
+    fn adjustment_and_second_track_are_not_inserted_as_unassigned_cels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        app.add_adjust_layer(paint_core::adjust::Adjust::Invert);
+        assert_eq!(app.selected, [1]);
+        app.selected = vec![0, 0];
+        app.new_anim_folder();
+        assert_eq!(app.selected, [1, 0]);
+        assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+        assert!(app.doc.layers[1].anim.is_some());
+    }
+
+    #[test]
     fn paste_and_text_stay_visible_above_animation_cels() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(32, 32);
