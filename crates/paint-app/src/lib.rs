@@ -8880,7 +8880,18 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Действия со слоем из кнопок под списком, меню «Слой» и клавиш образца.
     /// Маска выбранного слоя: 0 — новая, 1 — применить, 2 — удалить.
+    fn can_mask_command(&self, what: u8) -> bool {
+        self.doc.layer(&self.selected).is_some_and(|l| !l.lock_all && match what {
+            0 => l.mask.is_none(),
+            1 => l.can_apply_mask(),
+            _ => l.mask.is_some(),
+        })
+    }
+
     fn mask_command(&mut self, what: u8) {
+        if !self.can_mask_command(what) {
+            return;
+        }
         if self.filter.is_some() {
             self.finish_filter(true);
         }
@@ -9371,21 +9382,20 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
                 ui.separator();
-                let masked = self.doc.layer(&self.selected).is_some_and(|l| l.mask.is_some());
-                let raster = self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none());
-                if ui.add_enabled(!masked, menu_icons::button("Новая маска слоя")).clicked() {
+                if ui.add_enabled(self.can_mask_command(0), menu_icons::button("Новая маска слоя")).clicked() {
                     self.mask_command(0);
                     ui.close_menu();
                 }
-                if ui.add_enabled(masked && raster, menu_icons::button("Применить маску")).clicked() {
+                if ui.add_enabled(self.can_mask_command(1), menu_icons::button("Применить маску")).clicked() {
                     self.mask_command(1);
                     ui.close_menu();
                 }
-                if ui.add_enabled(masked, menu_icons::button("Удалить маску")).clicked() {
+                if ui.add_enabled(self.can_mask_command(2), menu_icons::button("Удалить маску")).clicked() {
                     self.mask_command(2);
                     ui.close_menu();
                 }
                 ui.separator();
+                let raster = self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none());
                 if ui.add_enabled(raster, menu_icons::button("Раскрасить по контуру")).on_hover_text(tr("Цветные пятна текущего слоя растекаются до линий остальных видимых слоёв; результат — новый слой под текущим")).clicked() {
                     self.colorize_by_lines();
                     ui.close_menu();
@@ -12120,8 +12130,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.ruler.visible = false;
                 }
             });
-            let masked = self.doc.layer(&self.selected).is_some_and(|l| l.mask.is_some());
-            if sai_ui::icon_button(ui, b2, false, !masked, tr("Новая маска слоя"), |p, r, c| sai_ui::glyph(p, r, c, "mask")).clicked() {
+            if sai_ui::icon_button(ui, b2, false, self.can_mask_command(0), tr("Новая маска слоя"), |p, r, c| sai_ui::glyph(p, r, c, "mask")).clicked() {
                 self.mask_command(0);
             }
         });
@@ -17882,6 +17891,35 @@ mod input_tests {
             }
             assert!(app.doc.layers[0].pixels == original);
         }
+    }
+
+    #[test]
+    fn applying_an_unsupported_mask_preserves_the_layer_and_history() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.doc.new_mask(&[0]);
+        app.doc.layers[0].vector = Some(paint_formats::linework::empty());
+        let steps = app.doc.undo_steps();
+        app.mask_edit = true;
+        app.mask_command(1);
+        assert!(app.doc.layers[0].mask.is_some());
+        assert!(app.mask_edit && !app.dirty);
+        app.doc.apply_mask(&[0]);
+        assert_eq!(app.doc.undo_steps(), steps);
+        app.doc.layers[0].vector = None;
+        app.doc.layers[0].lock_all = true;
+        app.mask_command(2);
+        assert!(app.doc.layers[0].mask.is_some());
+        app.doc.layers[0].lock_all = false;
+        app.doc.layers[0].lock_paint = true;
+        app.mask_command(1);
+        assert_eq!(app.doc.undo_steps(), steps);
+        app.doc.layers[0].lock_paint = false;
+        app.mask_command(1);
+        assert!(app.doc.layers[0].mask.is_none());
+        app.undo();
+        assert!(app.doc.layers[0].mask.is_some());
     }
 
     #[test]

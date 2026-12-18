@@ -1730,7 +1730,7 @@ impl Document {
     pub fn apply_mask(&mut self, path: &[usize]) -> Vec<Key> {
         let Some(layer) = self.layer(path) else { return Vec::new() };
         let Some(mask) = &layer.mask else { return Vec::new() };
-        if layer.children.is_some() {
+        if !layer.can_apply_mask() {
             return Vec::new();
         }
         let mut pixels = layer.pixels.clone();

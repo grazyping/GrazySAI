@@ -159,6 +159,13 @@ impl Layer {
         !self.lock_paint && !self.lock_all && self.vector.is_none() && self.scene3d.is_none()
     }
 
+    /// Applying a mask permanently replaces pixels, so generated previews
+    /// and locked raster layers must keep their editable mask.
+    pub fn can_apply_mask(&self) -> bool {
+        self.mask.is_some() && self.paintable() && self.children.is_none()
+            && self.adjust.is_none() && self.puppet.is_none()
+    }
+
     /// Двигать и трансформировать слой можно.
     pub fn movable(&self) -> bool {
         !self.lock_move && !self.lock_all && self.vector.is_none() && self.scene3d.is_none()
