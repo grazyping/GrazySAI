@@ -3170,18 +3170,18 @@ app.open_canvas_dialog(d == "resolution")
         self.copy_to(cut, bounds, clip::Clip::set_image);
     }
 
-    fn copy_to(&mut self, cut: bool, bounds: bool, write: impl FnOnce(&mut clip::Clip, &clip::Image) -> bool) {
-        let Some(layer) = self.doc.layer(&self.selected) else { return };
-        if layer.children.is_some() {
+    fn copy_to(&mut self, cut: bool, bounds: bool, write: impl FnOnce(&mut clip::Clip, &clip::Image) -> bool) -> bool {
+        let Some(layer) = self.doc.layer(&self.selected) else { return false };
+        if layer.children.is_some() || (cut && !layer.paintable()) {
             self.status = String::from(tr("Копируется рисунок обычного слоя"));
-            return;
+            return false;
         }
         let sel = &self.doc.selection;
         let whole = sel.is_empty();
         let area = if whole { paint_core::selection::content_bounds(&layer.pixels) } else { sel.bounds() };
         let Some((x0, y0, x1, y1)) = area.map(|(a, b, c, d)| (a.max(0), b.max(0), c.min(self.doc.width as i32), d.min(self.doc.height as i32))).filter(|b| b.0 < b.2 && b.1 < b.3) else {
             self.status = String::from(tr("Нечего копировать"));
-            return;
+            return false;
         };
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -3195,13 +3195,14 @@ app.open_canvas_dialog(d == "resolution")
         }
         if !write(&mut self.clip, &clip::Image { width: w, height: h, rgba }) {
             self.status = tr("Не удалось скопировать изображение в буфер обмена").to_string();
-            return;
+            return false;
         }
         self.clip_own = Some((x0, y0, w, h));
         if cut {
             self.layer_action(LayerAction::ClearCopied);
         }
         self.status = trf("Скопировано {0}×{1}", &[&w, &h]);
+        true
     }
 
     /// Вставить картинку из буфера новым слоем над текущим, как Ctrl+V в SAI: своё — на то же
