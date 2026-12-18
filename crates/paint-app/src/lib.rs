@@ -15209,7 +15209,8 @@ impl PaintApp {
     fn history_window(&mut self, ctx: &egui::Context) {
         let (undo, redo) = self.doc.history_steps();
         let busy = self.live.is_some() || self.outline_dialog.is_some() || self.grow_dialog.is_some()
-            || self.line_plot.is_some() || self.s3d.is_some() || self.layer_props.is_some();
+            || self.move_drag.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some()
+            || self.sel_stroke.is_some() || self.line_plot.is_some() || self.s3d.is_some() || self.layer_props.is_some();
         let label = |i: &paint_core::StepInfo| {
             use paint_core::StepKind as K;
             let what = match i.kind {
@@ -17597,6 +17598,24 @@ mod input_tests {
         app.jump_history(Some(-2));
         assert_eq!(app.doc.layers.len(), 3);
         assert!(app.gradient.is_none());
+    }
+
+    #[test]
+    fn history_jump_forward_preserves_text_and_the_existing_redo_branch() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("B"));
+        app.undo();
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().text = "Draft".into();
+        app.text_changed();
+        app.jump_history(Some(-1));
+        assert_eq!(app.text_edit.as_ref().unwrap().text, "Draft");
+        assert!(app.doc.can_redo());
+        app.finish_text(false);
+        app.jump_history(Some(-1));
+        assert_eq!(app.doc.layers[1].name, "B");
     }
 
     #[test]
