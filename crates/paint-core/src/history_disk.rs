@@ -63,6 +63,7 @@ fn clean_old(root: &std::path::Path) {
 }
 
 // A separate root also protects these sessions from older, age-only cleaners.
+pub const HISTORY_DIR: &str = "GrazySAI-history-v2";
 static SESSION: std::sync::Mutex<Option<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(None);
 
 fn dir() -> std::io::Result<PathBuf> {
@@ -70,7 +71,7 @@ fn dir() -> std::io::Result<PathBuf> {
     if let Some((path, _)) = session.as_ref() {
         return Ok(path.clone());
     }
-    let root = std::env::temp_dir().join("GrazySAI-history-v2");
+    let root = std::env::temp_dir().join(HISTORY_DIR);
     let d = root.join(std::process::id().to_string());
     std::fs::create_dir_all(&d)?;
     let file = std::fs::File::options().create(true).truncate(false).write(true).open(d.join("session.lock"))?;

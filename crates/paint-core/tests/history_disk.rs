@@ -6,7 +6,7 @@ use paint_core::{BrushParams, Document, InputPoint, LiveStroke, Stroke};
 #[test]
 fn undo_from_disk_restores_every_step() {
     std::env::set_var("PAINT_HISTORY_RAM", "1");
-    let dir = std::env::temp_dir().join("GrazySAI-history").join(std::process::id().to_string());
+    let dir = std::env::temp_dir().join(paint_core::history_disk::HISTORY_DIR).join(std::process::id().to_string());
     let mut doc = Document::new(300, 200);
     let mut shots = vec![doc.flatten()];
     for i in 0..10 {
@@ -19,7 +19,12 @@ fn undo_from_disk_restores_every_step() {
         doc.live_finish(live);
         shots.push(doc.flatten());
     }
-    let files = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    let marker = std::fs::File::options().write(true).open(dir.join("session.lock")).unwrap();
+    assert!(matches!(marker.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(marker);
+    let count_tiles = || std::fs::read_dir(&dir).unwrap().flatten()
+        .filter(|e| e.path().extension().is_some_and(|e| e == "tiles")).count();
+    let files = count_tiles();
     assert!(files >= 9, "на диск ушло шагов: {files}");
     for i in (0..10).rev() {
         doc.undo().unwrap();
@@ -30,6 +35,8 @@ fn undo_from_disk_restores_every_step() {
         assert!(doc.flatten() == *shot, "повтор шага {i} разошёлся");
     }
     drop(doc);
-    let left = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    let left = count_tiles();
     assert_eq!(left, 0, "файлы истории остались");
+    paint_core::history_disk::cleanup();
+    assert!(!dir.exists());
 }

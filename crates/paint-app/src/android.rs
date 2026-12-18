@@ -54,7 +54,7 @@ pub fn init(app: &AndroidApp) {
     for name in ["recovery", "recordings", "thumbnails", "plugins"] {
         report.push_str(&format!("{name}={}\n", dir.join(name).is_dir()));
     }
-    report.push_str(&format!("history={}\n", cache.join("GrazySAI-history").is_dir()));
+    report.push_str(&format!("history={}\n", cache.join(paint_core::history_disk::HISTORY_DIR).is_dir()));
     note(report.trim_end());
 }
 
@@ -557,7 +557,7 @@ fn configure(files: &Path, cache: &Path) {
         dir.join("thumbnails"),
         dir.join("plugins"),
         cache.to_path_buf(),
-        cache.join("GrazySAI-history"),
+        cache.join(paint_core::history_disk::HISTORY_DIR),
     ] {
         let _ = std::fs::create_dir_all(d);
     }

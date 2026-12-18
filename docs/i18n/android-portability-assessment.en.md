@@ -357,7 +357,7 @@ Key facts:
 
 - `settings::dir()` checks `PAINT_SETTINGS`, `PAINT_VIRTUAL_PEN`, `APPDATA`, `XDG_CONFIG_HOME`, `HOME/.config` in order ([`settings.rs:39-62`](../../crates/paint-app/src/settings.rs#L39-L62)).
 - Android apps usually have no `APPDATA`/`XDG_CONFIG_HOME`; `HOME` may be unset or be `/`, making `/.config/GrazySAI` unwritable. `dir()` may still return `Some`, so subsequent writes fail silently.
-- `history_disk` uses `std::env::temp_dir()/GrazySAI-history` ([`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)); Android's `/tmp` usually does not exist or is not writable.
+- `history_disk` uses `std::env::temp_dir()/GrazySAI-history-v2` ([`history_disk.rs:48`](../../crates/paint-core/src/history_disk.rs#L48)); Android's `/tmp` usually does not exist or is not writable.
 - `file_viewer::home()` uses `HOME` ([`file_viewer.rs:841-843`](../../crates/paint-app/src/file_viewer.rs#L841-L843)).
 - Recovery/recording/thumbnails/plugins/brush library all hang off `settings::dir()`.
 
@@ -632,7 +632,7 @@ These are not v1 blockers, but must be explicitly disabled or marked "Not suppor
 | Purpose | Code location | Usable Android path | Notes |
 |---|---|---|---|
 | Settings | `settings::dir()` | `<files>/GrazySAI/settings.txt` | Inject via `PAINT_SETTINGS` |
-| Undo spill | `history_disk::dir()` | `<cache>/GrazySAI-history` | Inject `TMPDIR` |
+| Undo spill | `history_disk::dir()` | `<cache>/GrazySAI-history-v2` | Inject `TMPDIR` |
 | Recovery snapshot | `recovery.rs` | `<files>/GrazySAI/recovery...` | Must save on pause |
 | Recording | `recording.rs` | `<files>/GrazySAI/recordings` | When unsaved |
 | Thumbnails | `file_viewer::cache_dir()` | `<files>/GrazySAI/thumbnails` | Can be cleaned |
