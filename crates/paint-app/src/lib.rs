@@ -7735,7 +7735,6 @@ app.open_canvas_dialog(d == "resolution")
         }
         keys.extend(self.doc.update_puppets());
         self.after_structure(keys);
-        self.mask_edit &= layer_has_mask(&self.doc, &self.selected);
     }
 
     /// Соединить новую область с выделением и обновить показ.
@@ -8997,6 +8996,11 @@ app.open_canvas_dialog(d == "resolution")
         };
         match result {
             Some((p, keys)) => {
+                // Deleting a masked layer may leave another masked row at
+                // exactly the same path. Never inherit its mask as a target.
+                if matches!(action, LayerAction::Delete) {
+                    self.mask_edit = false;
+                }
                 self.selected = p;
                 let keep = matches!(action, LayerAction::Up | LayerAction::Down) && self.picked_layers.len() > 1;
                 let picked = keep.then(|| std::mem::take(&mut self.picked_layers));
@@ -9035,6 +9039,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             self.selected = if self.doc.layer(&p).is_some() { p } else { first_raster(&self.doc.layers).unwrap_or_default() };
         }
+        self.mask_edit &= layer_has_mask(&self.doc, &self.selected);
         self.thumbs.clear();
         self.invalidate(keys);
     }
@@ -18591,6 +18596,34 @@ mod input_tests {
         let start = Instant::now();
         assert!(!std::hint::black_box(app.visible_pending()));
         println!("zoom-out empty queue: {:.4} ms", start.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn a_new_layer_accepts_the_first_stroke_after_mask_editing() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.mask_command(0);
+        app.add_layer(false);
+        app.begin_stroke(InputPoint { x: 15.0, y: 15.0, pressure: 1.0 }, false);
+        assert!(app.live.is_some());
+        app.end_stroke();
+        assert!(!app.doc.layers[1].pixels.tiles.is_empty());
+        assert!(app.doc.layers[0].mask.as_ref().unwrap().hide.tiles.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_masked_layer_does_not_target_a_neighbors_mask() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.doc.new_mask(&[0]);
+        app.doc.add_layer("B");
+        app.selected = vec![1];
+        app.mask_command(0);
+        app.layer_action(LayerAction::Delete);
+        assert_eq!(app.selected, vec![0]);
+        assert!(!app.mask_edit);
+        assert!(app.doc.layers[0].mask.is_some());
     }
 
     #[test]
