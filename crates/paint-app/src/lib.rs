@@ -9391,6 +9391,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 ui.separator();
+                let raster = self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none());
                 if ui.add_enabled(raster, menu_icons::button("Раскрасить по контуру")).on_hover_text(tr("Цветные пятна текущего слоя растекаются до линий остальных видимых слоёв; результат — новый слой под текущим")).clicked() {
                     self.colorize_by_lines();
                     ui.close_menu();
