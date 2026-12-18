@@ -6782,6 +6782,22 @@ app.open_canvas_dialog(d == "resolution")
         })
     }
 
+    /// Screen-space stylus hover position, but only while it is over this canvas
+    /// and not hidden by a menu or another foreground layer.
+    #[cfg(target_os = "android")]
+    fn stylus_hover_canvas_pos(&self, ctx: &egui::Context, rect: egui::Rect) -> Option<egui::Pos2> {
+        let ppp = ctx.pixels_per_point();
+        let (x, y) = android::stylus_hover_position()?;
+        let pos = egui::pos2(x as f32 / ppp, y as f32 / ppp);
+        if !rect.contains(pos) {
+            return None;
+        }
+        if ctx.layer_id_at(pos).is_some_and(|layer| layer.order != egui::Order::Background) {
+            return None;
+        }
+        Some(pos)
+    }
+
     /// Источник/сила активного мазка; после поднятия его pointer берём снимок.
     fn pressure_touch_context(&self) -> (TouchSource, Option<f32>) {
         if let Some(origin) = self.stroke_touch {
@@ -14021,9 +14037,23 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
         // а не над открытым меню, которое перекрывает холст.
-        if let Some(pos) = pointer.filter(|p| rect.contains(*p) && response.contains_pointer()) {
-            if self.tool == Tool::Brush {
-                if !self.touch_gesture {
+        let pointer_in_canvas = pointer.filter(|p| rect.contains(*p) && response.contains_pointer());
+        let ring_pos = {
+            #[cfg(target_os = "android")]
+            {
+                if self.touch_gesture {
+                    self.stylus_hover_canvas_pos(ui.ctx(), rect)
+                } else {
+                    pointer_in_canvas
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                if self.touch_gesture { None } else { pointer_in_canvas }
+            }
+        };
+        if self.tool == Tool::Brush {
+            if let Some(pos) = ring_pos {
                 let size = self.brushes[self.brush].params.size;
                 let g = &self.brushes[self.brush].grain;
                 let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
@@ -14059,12 +14089,13 @@ app.open_canvas_dialog(d == "resolution")
                 if self.win.dot_cursor {
                     painter.circle_filled(pos, 1.5, Color32::from_gray(40));
                 }
-                }
-                // Круг или точка уже служат курсором кисти. Системная стрелка поверх них
-                // особенно заметна при работе с планшетом через XInput 2.
-                if self.win.brush_circle || self.win.dot_cursor {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                }
+            }
+            // Круг или точка уже служат курсором кисти. Системная стрелка поверх них
+            // особенно заметна при работе с планшетом через XInput 2.
+            if (self.win.brush_circle || self.win.dot_cursor)
+                && (ring_pos.is_some() || pointer_in_canvas.is_some())
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
         }
     }
