@@ -835,6 +835,7 @@ PSB (большой PSD, со слоями) = PSB (large PSD, with layers)
 Палитра не открылась: {0} = Palette could not be opened: {0}
 Кривая нажима пера = Pen pressure curve
 По горизонтали — нажим пера, по вертикали — нажим для кисти. Тяните точки; выше прямой — мягче, ниже — жёстче. = Horizontal — pen pressure, vertical — pressure for the brush. Drag the points; above the line is softer, below is harder.
+Не удалось прочитать шаг истории. Изменения не применены. = Could not read the history step. No changes were applied.
 История = History
 Исходное состояние = Initial state
 Рисование = Painting

@@ -7653,6 +7653,8 @@ app.open_canvas_dialog(d == "resolution")
         let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
         if let Some(keys) = self.doc.undo() {
             self.after_history(active, keys);
+        } else if self.doc.can_undo() {
+            self.status = tr("Не удалось прочитать шаг истории. Изменения не применены.").to_string();
         }
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
@@ -7670,6 +7672,8 @@ app.open_canvas_dialog(d == "resolution")
         let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
         if let Some(keys) = self.doc.redo() {
             self.after_history(active, keys);
+        } else if self.doc.can_redo() {
+            self.status = tr("Не удалось прочитать шаг истории. Изменения не применены.").to_string();
         }
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
