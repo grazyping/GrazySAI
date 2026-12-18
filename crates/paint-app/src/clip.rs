@@ -16,6 +16,9 @@ pub struct Clip {
     #[cfg(not(target_os = "android"))]
     board: Option<arboard::Clipboard>,
     key: PasteKey,
+    written_image: Option<u64>,
+    #[cfg(test)]
+    pub test_image: Option<Image>,
 }
 
 impl Clip {
@@ -24,6 +27,9 @@ impl Clip {
             #[cfg(not(target_os = "android"))]
             board: None,
             key: PasteKey::new(),
+            written_image: None,
+            #[cfg(test)]
+            test_image: None,
         }
     }
 
@@ -35,11 +41,32 @@ impl Clip {
         self.board.as_mut()
     }
 
+    // Identify our own pixels without keeping another copy of a large image.
+    fn fingerprint(img: &Image) -> u64 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hash = DefaultHasher::new();
+        hash.write(&img.rgba);
+        hash.finish()
+    }
+
+    pub fn matches_write(&self, img: &Image) -> bool {
+        self.written_image.is_some_and(|hash| hash == Self::fingerprint(img))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn remember_write(&mut self, img: &Image) {
+        self.written_image = Some(Self::fingerprint(img));
+    }
+
     /// Положить картинку в буфер системы; `false` — буфера нет.
     #[cfg(not(target_os = "android"))]
     pub fn set_image(&mut self, img: &Image) -> bool {
         let data = arboard::ImageData { width: img.width as usize, height: img.height as usize, bytes: std::borrow::Cow::Borrowed(&img.rgba) };
-        self.board().is_some_and(|b| b.set_image(data).is_ok())
+        let written = self.board().is_some_and(|b| b.set_image(data).is_ok());
+        if written {
+            self.remember_write(img);
+        }
+        written
     }
 
     /// На Android системного буфера картинок пока нет (нужен JNI `ClipboardManager`).
@@ -50,6 +77,10 @@ impl Clip {
 
     #[cfg(not(target_os = "android"))]
     pub fn get_image(&mut self) -> Option<Image> {
+        #[cfg(test)]
+        if self.test_image.is_some() {
+            return self.test_image.take();
+        }
         let img = self.board()?.get_image().ok()?;
         Some(Image { width: img.width as u32, height: img.height as u32, rgba: img.bytes.into_owned() })
     }

@@ -3195,7 +3195,9 @@ app.open_canvas_dialog(d == "resolution")
 
     fn paste_image(&mut self, img: clip::Image) {
         let (x, y) = match self.clip_own {
-            Some((x, y, w, h)) if (w, h) == (img.width, img.height) => (x, y),
+            Some((x, y, w, h)) if (w, h) == (img.width, img.height)
+                && x < self.doc.width as i32 && y < self.doc.height as i32
+                && self.clip.matches_write(&img) => (x, y),
             _ => ((self.doc.width as i32 - img.width as i32) / 2, (self.doc.height as i32 - img.height as i32) / 2),
         };
         if self.transform.is_some() {
@@ -17878,6 +17880,28 @@ mod input_tests {
         app.check_exit(&ctx);
         assert!(!app.exit_saving && !app.exit_ok);
         assert!(app.dirty && app.tabs[0].as_ref().unwrap().dirty);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn same_size_external_image_and_outside_origins_are_centered() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.clip_own = Some((2, 3, 2, 2));
+        app.clip.remember_write(&clip::Image { width: 2, height: 2, rgba: vec![128; 16] });
+        app.clip.test_image = Some(clip::Image { width: 2, height: 2, rgba: vec![255; 16] });
+        app.paste();
+        assert_ne!(app.doc.layers[1].pixels.get(15, 15)[3], 0);
+        app.clip.remember_write(&clip::Image { width: 2, height: 2, rgba: vec![255; 16] });
+        app.clip_own = Some((99, 99, 2, 2));
+        app.clip.test_image = Some(clip::Image { width: 2, height: 2, rgba: vec![255; 16] });
+        app.paste();
+        assert_ne!(app.doc.layers[2].pixels.get(15, 15)[3], 0);
+        app.clip_own = Some((2, 3, 2, 2));
+        app.clip.test_image = Some(clip::Image { width: 2, height: 2, rgba: vec![255; 16] });
+        app.paste();
+        assert_ne!(app.doc.layers[3].pixels.get(2, 3)[3], 0);
     }
 
     #[test]
