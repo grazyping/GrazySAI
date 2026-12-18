@@ -680,6 +680,7 @@ fn read_guarded<T>(f: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>) ->
 /// Копия дешёвая (пиксели и выделение — общие): её считает фоновый поток предпросмотра.
 #[derive(Clone)]
 struct FilterDialog {
+    uid: u64,
     kind: FilterKind,
     hue_target: Option<Color32>,
     hue_width: u32,
@@ -1022,6 +1023,7 @@ struct GradientOpts {
 
 /// Градиент до OK: концы можно двигать, настройки — менять (как в SAI).
 struct GradientEdit {
+    uid: u64,
     path: Vec<usize>,
     original: Arc<paint_core::tile::ColorMap>,
     g: paint_core::filters::Gradient,
@@ -1031,6 +1033,16 @@ struct GradientEdit {
     grab: [f64; 2],
     gesture: Instant,
     dirty: bool,
+}
+
+// Layer indices can change while a preview or its worker is active.
+fn resolve_preview(doc: &Document, uid: u64, path: &mut Vec<usize>) -> bool {
+    if doc.layer(path).is_some_and(|layer| layer.uid == uid) {
+        return true;
+    }
+    let Some(current) = doc.picked_roots(&std::collections::HashSet::from([uid])).pop() else { return false };
+    *path = current;
+    true
 }
 
 impl GradientEdit {
@@ -1153,6 +1165,7 @@ enum Handle {
 /// Идёт трансформация (Ctrl+T). Рамка — прямоугольник источника `src`, переведённый в
 /// «местные» края `l, r, t, b` (от центра источника), повёрнутый на `angle` и сдвинутый на `shift`.
 struct Transform {
+    uid: u64,
     path: Vec<usize>,
     source: Arc<TransformSource>,
     job: Option<std::sync::mpsc::Receiver<TransformSource>>,
@@ -8133,6 +8146,7 @@ app.open_canvas_dialog(d == "resolution")
         let src = [x0 as f64, y0 as f64, x1 as f64, y1 as f64];
         let (cx, cy) = ((src[0] + src[2]) / 2.0, (src[1] + src[3]) / 2.0);
         self.transform = Some(Transform {
+            uid: layer.uid,
             path: self.selected.clone(),
             source: Arc::new(TransformSource {
                 pixels: layer.pixels.clone_parallel(),
@@ -8199,6 +8213,10 @@ app.open_canvas_dialog(d == "resolution")
     /// следующий расчёт использует только последнее положение ручек.
     fn update_transform(&mut self, interactive: bool) {
         let Some(t) = self.transform.as_mut() else { return };
+        if !resolve_preview(&self.doc, t.uid, &mut t.path) {
+            self.transform = None;
+            return;
+        }
         let mut changed = Vec::new();
         let mut installed = false;
         if let Some(rx) = t.job.take() {
@@ -8266,7 +8284,8 @@ app.open_canvas_dialog(d == "resolution")
         if apply {
             self.update_transform(false);
         }
-        let Some(t) = self.transform.take() else { return };
+        let Some(mut t) = self.transform.take() else { return };
+        if !resolve_preview(&self.doc, t.uid, &mut t.path) { return; }
         if apply {
             if t.shown {
                 let source = Arc::unwrap_or_clone(t.source);
@@ -8364,7 +8383,10 @@ app.open_canvas_dialog(d == "resolution")
             self.status = String::from(tr("Фильтр применяется к обычному слою без запрета рисования"));
             return;
         }
+        self.filter_job = None;
+        self.filter_shown = None;
         self.filter = Some(FilterDialog {
+            uid: layer.uid,
             kind,
             hue_target: None,
             hue_width: 45,
@@ -8426,7 +8448,7 @@ app.open_canvas_dialog(d == "resolution")
                 // середина — от прежнего холста, если на этом она вне его
                 ..if last.distort.center.0 <= self.doc.width as f64 && last.distort.center.1 <= self.doc.height as f64 { last.distort } else { f.distort }
             };
-            self.filter = Some(FilterDialog { kind: f.kind, distort, preview: last.preview, path: f.path, original: f.original, sel: f.sel, dirty: true, ..last });
+            self.filter = Some(FilterDialog { uid: f.uid, kind: f.kind, distort, preview: last.preview, path: f.path, original: f.original, sel: f.sel, dirty: true, ..last });
         }
     }
 
@@ -8441,6 +8463,11 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let Some(f) = self.filter.as_mut() else { return };
+        if !resolve_preview(&self.doc, f.uid, &mut f.path) {
+            self.filter = None;
+            self.filter_shown = None;
+            return;
+        }
         f.dirty = false;
         self.filter_gen += 1;
         if !f.preview {
@@ -8488,7 +8515,12 @@ app.open_canvas_dialog(d == "resolution")
         };
         let gen = job.gen;
         self.filter_job = None;
-        let Some(f) = self.filter.as_ref() else { return };
+        let Some(f) = self.filter.as_mut() else { return };
+        if !resolve_preview(&self.doc, f.uid, &mut f.path) {
+            self.filter = None;
+            self.filter_shown = None;
+            return;
+        }
         if f.preview {
             let f_dirty = f.dirty;
             let path = f.path.clone();
@@ -8519,6 +8551,10 @@ app.open_canvas_dialog(d == "resolution")
         let Some(f) = self.filter.take() else { return };
         let mut f = f;
         let job = self.filter_job.take();
+        if !resolve_preview(&self.doc, f.uid, &mut f.path) {
+            self.filter_shown = None;
+            return;
+        }
         let current = !f.dirty && f.preview;
         if apply && current && job.is_none() && self.filter_shown == Some(self.filter_gen) {
             // на слое уже последний предпросмотр — второй раз не считать
@@ -8593,6 +8629,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let Some(layer) = self.doc.layer(&self.selected) else { return };
         self.gradient = Some(GradientEdit {
+            uid: layer.uid,
             path: self.selected.clone(),
             original: Arc::new(layer.pixels.clone_parallel()),
             g: self.make_gradient(p, p),
@@ -8616,9 +8653,15 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Обновить предпросмотр градиента (настройки и цвета могли поменяться).
     fn update_gradient(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.gradient.as_ref() else { return };
-        let g = self.make_gradient(e.g.from, e.g.to);
-        if g != e.g {
+        let Some(e) = self.gradient.as_mut() else { return };
+        if !resolve_preview(&self.doc, e.uid, &mut e.path) {
+            self.gradient_job = None;
+            self.gradient = None;
+            return;
+        }
+        let (from, to) = (e.g.from, e.g.to);
+        let g = self.make_gradient(from, to);
+        if self.gradient.as_ref().is_some_and(|e| g != e.g) {
             let e = self.gradient.as_mut().unwrap();
             e.g = g;
             e.dirty = true;
@@ -8677,8 +8720,9 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn finish_gradient(&mut self, apply: bool) {
-        let Some(e) = self.gradient.take() else { return };
+        let Some(mut e) = self.gradient.take() else { return };
         let job = self.gradient_job.take();
+        if !resolve_preview(&self.doc, e.uid, &mut e.path) { return; }
         let apply = apply && e.g.from != e.g.to;
         if !apply || e.dirty || e.shown.as_ref() != Some(&e.g) {
             let pixels = if apply {
@@ -17276,6 +17320,113 @@ mod input_tests {
         eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
         assert!(!app.pen_click_active);
         assert_eq!(ctx.options(|o| o.input_options.max_click_dist), 6.0);
+    }
+
+    fn pending_gradient_for_stack_change() -> PaintApp {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.gradient_press(Vec2::ZERO);
+        app.gradient.as_mut().unwrap().g.to = [32.0, 0.0];
+        app
+    }
+
+    #[test]
+    fn gradient_commit_tracks_layer_after_insertion_and_undo() {
+        let mut app = pending_gradient_for_stack_change();
+        let expected = app.gradient_result(app.gradient.as_ref().unwrap());
+        app.doc.insert_layer(&[0], Layer::new("neighbor"));
+        app.finish_gradient(true);
+        assert_eq!(app.doc.layers[0].pixels, paint_core::tile::ColorMap::new());
+        assert_eq!(app.doc.layers[1].pixels, expected);
+        app.undo();
+        assert_eq!(app.doc.layers[1].pixels, paint_core::tile::ColorMap::new());
+        app.redo();
+        assert_eq!(app.doc.layers[1].pixels, expected);
+    }
+
+    #[test]
+    fn gradient_job_and_cancel_follow_the_same_layer() {
+        let mut app = pending_gradient_for_stack_change();
+        let expected = app.gradient_result(app.gradient.as_ref().unwrap());
+        let e = app.gradient.as_mut().unwrap();
+        e.dirty = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(expected.clone()).unwrap();
+        app.gradient_job = Some(GradientJob { gesture: None, g: e.g, rx });
+        app.doc.insert_layer(&[0], Layer::new("neighbor"));
+        app.update_gradient(&egui::Context::default());
+        assert_eq!(app.doc.layers[1].pixels, expected);
+        app.doc.insert_layer(&[1], Layer::new("another"));
+        app.finish_gradient(false);
+        assert!(app.doc.layers.iter().all(|l| l.pixels.tiles.is_empty()));
+    }
+
+    #[test]
+    fn deleted_gradient_target_leaves_replacement_and_history_intact() {
+        let mut app = pending_gradient_for_stack_change();
+        app.doc.insert_layer(&[1], Layer::new("neighbor"));
+        app.doc.delete_layer(&[0]);
+        let mark = app.doc.history_mark();
+        app.finish_gradient(true);
+        assert_eq!(app.doc.history_mark(), mark);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn old_filter_worker_cannot_publish_to_the_next_dialog() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.open_filter(FilterKind::Blur);
+        let mut stale = paint_core::tile::ColorMap::new();
+        stale.set(1, 1, paint_core::pixel::from_rgba8([255, 0, 0, 255]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((stale, true)).unwrap();
+        app.filter_job = Some(FilterJob { gen: app.filter_gen, rx, refine: false });
+        app.invalidate_all();
+        app.doc = Document::new(32, 32);
+        app.open_filter(FilterKind::Blur);
+        app.filter.as_mut().unwrap().preview = true;
+        app.poll_filter(&egui::Context::default());
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn cancelled_filter_restores_only_its_moved_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 4, red);
+        app.open_filter(FilterKind::Blur);
+        app.doc.layers[0].pixels = Default::default();
+        app.doc.insert_layer(&[0], Layer::new("neighbor"));
+        app.finish_filter(false);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
+        app.open_filter(FilterKind::Blur);
+        app.finish_filter(true);
+        assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
+    }
+
+    #[test]
+    fn transform_follows_its_moved_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 4, red);
+        app.begin_transform();
+        let t = app.transform.as_mut().unwrap();
+        t.shift = [8.0, 0.0];
+        t.dirty = true;
+        app.doc.insert_layer(&[0], Layer::new("neighbor"));
+        app.finish_transform(true);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert_eq!(app.doc.layers[1].pixels.get(12, 4), red);
+        app.undo();
+        assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
     }
 
     #[test]
