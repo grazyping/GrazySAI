@@ -15393,7 +15393,7 @@ impl PaintApp {
         let (undo, redo) = self.doc.history_steps();
         let busy = self.live.is_some() || self.outline_dialog.is_some() || self.grow_dialog.is_some()
             || self.move_drag.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some()
-            || self.sel_stroke.is_some() || self.line_plot.is_some() || self.s3d.is_some() || self.layer_props.is_some();
+            || self.sel_stroke.is_some() || self.line_plot.is_some() || self.s3d.as_ref().is_some_and(|edit| edit.blocks_history()) || self.layer_props.is_some();
         let label = |i: &paint_core::StepInfo| {
             use paint_core::StepKind as K;
             let what = match i.kind {

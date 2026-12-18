@@ -67,6 +67,10 @@ pub struct Edit3d {
 }
 
 impl Edit3d {
+    pub(crate) fn blocks_history(&self) -> bool {
+        self.drag.is_some() || self.changed_at.is_some() || self.job.is_some()
+    }
+
     fn data(&self) -> Scene3dData {
         Scene3dData { assets: self.assets.clone(), state: self.scene.to_text() }
     }
@@ -75,6 +79,19 @@ impl Edit3d {
         self.gen += 1;
         self.changed_at = Some(Instant::now());
     }
+}
+
+#[test]
+fn idle_scene_selection_does_not_block_history() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.selected = vec![0];
+    app.doc.layers[0].scene3d = Some(Box::new(Scene3dData { assets: vec![], state: Scene::parse("").to_text() }));
+    app.s3d_sync();
+    let edit = app.s3d.as_mut().unwrap();
+    assert!(!edit.blocks_history());
+    edit.changed();
+    assert!(edit.blocks_history());
 }
 
 fn find_uid(layers: &[paint_core::Layer], uid: u64, path: &mut Vec<usize>) -> bool {
