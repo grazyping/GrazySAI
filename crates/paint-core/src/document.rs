@@ -1122,6 +1122,19 @@ impl Document {
         let (w, h) = (width as i32, height as i32);
         fn crop(layers: &mut [Layer], w: i32, h: i32) {
             for l in layers {
+                if let Some(m) = l.mask.as_mut() {
+                    let keys: Vec<Key> = m.hide.tiles.keys().copied().collect();
+                    for k in keys {
+                        let t = m.hide.tile_mut(k);
+                        for (i, v) in t.0.iter_mut().enumerate() {
+                            let (x, y) = (k.0 * TILE + i as i32 % TILE, k.1 * TILE + i as i32 / TILE);
+                            if x < 0 || y < 0 || x >= w || y >= h {
+                                *v = 0;
+                            }
+                        }
+                    }
+                    m.hide.tiles.retain(|_, t| t.0.iter().any(|&v| v != 0));
+                }
                 match l.children.as_mut() {
                     Some(ch) => crop(ch, w, h),
                     None => {
@@ -1136,19 +1149,6 @@ impl Document {
                             }
                         }
                         l.pixels.tiles.retain(|_, t| t.0.iter().any(|p| p[3] != 0));
-                        if let Some(m) = l.mask.as_mut() {
-                            let keys: Vec<Key> = m.hide.tiles.keys().copied().collect();
-                            for k in keys {
-                                let t = m.hide.tile_mut(k);
-                                for (i, v) in t.0.iter_mut().enumerate() {
-                                    let (x, y) = (k.0 * TILE + i as i32 % TILE, k.1 * TILE + i as i32 / TILE);
-                                    if x < 0 || y < 0 || x >= w || y >= h {
-                                        *v = 0;
-                                    }
-                                }
-                            }
-                            m.hide.tiles.retain(|_, t| t.0.iter().any(|&v| v != 0));
-                        }
                     }
                 }
             }
