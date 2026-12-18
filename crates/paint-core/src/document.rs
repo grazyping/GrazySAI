@@ -787,12 +787,24 @@ impl Document {
 
     /// Копия слоя над ним (с отменой).
     pub fn duplicate_layer(&mut self, path: &[usize]) -> Vec<Key> {
+        let Some((&index, parent)) = path.split_last() else { return Vec::new() };
         let Some(layer) = self.layer(path) else { return Vec::new() };
         let mut copy = layer.clone();
         copy.fresh_uid();
         copy.name = format!("{} (копия)", layer.name);
-        let mut at = path.to_vec();
-        *at.last_mut().unwrap() += 1;
+        // Animation keys reference names. A temporary duplicate name could
+        // also redirect another cel's keys during a subsequent rename.
+        if let Some(track) = self.layer(parent).filter(|l| l.anim.is_some()) {
+            let names: std::collections::HashSet<_> = track.children.iter().flatten().map(|c| c.name.as_str()).collect();
+            let base = copy.name.clone();
+            let mut suffix = 2;
+            while names.contains(copy.name.as_str()) {
+                copy.name = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+        }
+        let mut at = parent.to_vec();
+        at.push(index + 1);
         self.insert_layer(&at, copy)
     }
 
