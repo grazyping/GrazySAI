@@ -68,7 +68,7 @@ pub(crate) const FILTERS: [FilterKind; 33] = [
     FilterKind::Median,
 ];
 
-const LAYER_ACTIONS: [LayerAction; 7] = [LayerAction::Duplicate, LayerAction::Delete, LayerAction::Clear, LayerAction::Merge, LayerAction::Transfer, LayerAction::Up, LayerAction::Down];
+const LAYER_ACTIONS: [LayerAction; 8] = [LayerAction::Duplicate, LayerAction::Delete, LayerAction::Clear, LayerAction::ClearCopied, LayerAction::Merge, LayerAction::Transfer, LayerAction::Up, LayerAction::Down];
 
 /// Настройки фильтра числами — в одном порядке для записи и чтения.
 pub(crate) fn filter_params(f: &FilterDialog) -> Vec<f64> {
@@ -191,6 +191,7 @@ impl Step {
                 LayerAction::Duplicate => "Копировать слой",
                 LayerAction::Delete => "Удалить слой",
                 LayerAction::Clear => "Очистить слой",
+                LayerAction::ClearCopied => "Вырезать",
                 LayerAction::Merge => "Слить с нижним",
                 LayerAction::Transfer => "Перенести на нижний",
                 LayerAction::Up => "Поднять слой",
