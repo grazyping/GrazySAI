@@ -330,11 +330,7 @@ impl PaintApp {
     }
 
     /// Выполнить один шаг.
-    fn run_step(&mut self, step: &Step) {
-        self.run_step_with_clipboard(step, crate::clip::Clip::set_image);
-    }
-
-    fn run_step_with_clipboard(&mut self, step: &Step, write: impl FnOnce(&mut crate::clip::Clip, &crate::clip::Image) -> bool) {
+    fn run_step(&mut self, step: &Step, write: impl FnOnce(&mut crate::clip::Clip, &crate::clip::Image) -> bool) -> bool {
         match step {
             Step::Filter(k, v) => {
                 self.open_filter(*k);
@@ -346,7 +342,7 @@ impl PaintApp {
                 self.finish_filter(true);
             }
             // A recorded cut must copy the current pixels before erasing them.
-            Step::Layer(LayerAction::ClearCopied) => self.copy_to(true, false, write),
+            Step::Layer(LayerAction::ClearCopied) => return self.copy_to(true, false, write),
             Step::Layer(a) => self.layer_action(*a),
             Step::LayerTurn(cw, h) => self.layer_turn(*cw, *h),
             Step::Canvas(op) => {
@@ -385,24 +381,30 @@ impl PaintApp {
             }
             Step::Fill => self.fill_selection(),
         }
+        true
     }
 
     /// Повторить действие с шага `from`: одна запись истории на всё действие.
     pub(crate) fn play_action(&mut self, si: usize, ai: usize, from: usize) {
+        self.play_with_clipboard(si, ai, from, crate::clip::Clip::set_image);
+    }
+
+    fn play_with_clipboard(&mut self, si: usize, ai: usize, from: usize, mut write: impl FnMut(&mut crate::clip::Clip, &crate::clip::Image) -> bool) {
         let Some(act) = self.actions.sets.get(si).and_then(|s| s.actions.get(ai)).cloned() else { return };
         self.actions.playing = true;
         let mark = self.doc.history_mark();
-        for (on, st) in act.steps.iter().skip(from) {
-            if *on {
-                self.run_step(st);
-            }
-        }
+        let completed = act.steps.iter().skip(from).all(|(on, st)| !*on || self.run_step(st, &mut write));
         self.doc.squash_since(mark);
         self.actions.playing = false;
+        if !completed && self.doc.history_mark() == mark {
+            return;
+        }
         self.refresh_all();
         self.thumbs.clear();
         self.dirty = true;
-        self.status = trf("Выполнено действие «{0}»", &[&act.name]);
+        if completed {
+            self.status = trf("Выполнено действие «{0}»", &[&act.name]);
+        }
     }
 
     pub(crate) fn actions_window(&mut self, ctx: &egui::Context) {
@@ -598,13 +600,19 @@ mod tests {
         let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
         app.doc.layers[0].pixels.set(3, 3, red);
         let step = Step::Layer(LayerAction::ClearCopied);
-        app.run_step_with_clipboard(&step, |_, _| false);
+        let action = Action { name: "Cut".into(), steps: vec![(true, step.clone()), (true, Step::NewLayer(0))] };
+        app.actions.sets = vec![ActionSet { name: "test".into(), actions: vec![action] }];
+        app.play_with_clipboard(0, 0, 0, |_, _| false);
+        assert!(!app.actions.playing);
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.dirty);
         assert_eq!(app.doc.layers[0].pixels.get(3, 3), red);
         assert!(!app.doc.can_undo());
-        app.run_step_with_clipboard(&step, |_, image| {
+        app.play_with_clipboard(0, 0, 0, |_, image| {
             assert!(image.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
             true
         });
+        assert_eq!(app.doc.layers.len(), 2);
         assert_eq!(app.doc.layers[0].pixels.get(3, 3), [0; 4]);
         app.undo();
         assert_eq!(app.doc.layers[0].pixels.get(3, 3), red);
