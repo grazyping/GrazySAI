@@ -600,7 +600,7 @@ mod tests {
         let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
         app.doc.layers[0].pixels.set(3, 3, red);
         let step = Step::Layer(LayerAction::ClearCopied);
-        let action = Action { name: "Cut".into(), steps: vec![(true, step.clone()), (true, Step::NewLayer(0))] };
+        let action = Action { name: "Cut".into(), steps: vec![(true, step), (true, Step::NewLayer(0))] };
         app.actions.sets = vec![ActionSet { name: "test".into(), actions: vec![action] }];
         app.play_with_clipboard(0, 0, 0, |_, _| false);
         assert!(!app.actions.playing);
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(app.doc.layers[0].pixels.get(3, 3), red);
         assert!(!app.doc.can_undo());
         app.play_with_clipboard(0, 0, 0, |_, image| {
-            assert!(image.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+            assert!(image.rgba.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
             true
         });
         assert_eq!(app.doc.layers.len(), 2);
