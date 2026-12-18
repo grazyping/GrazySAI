@@ -1364,6 +1364,24 @@ fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4
      y0 - qy - i32::from(dy.rem_euclid(TILE) != 0), x1 - qx, y1 - qy]
 }
 
+struct MaskStroke {
+    path: Vec<usize>,
+    uid: u64,
+    stroke: Stroke,
+    original: paint_core::layer::LayerMask,
+    target: u16,
+}
+
+impl MaskStroke {
+    fn resolve(&mut self, doc: &Document) -> bool {
+        if doc.layer(&self.path).is_none_or(|l| l.uid != self.uid) {
+            let Some(path) = doc.picked_roots(&std::collections::HashSet::from([self.uid])).pop() else { return false };
+            self.path = path;
+        }
+        layer_has_mask(doc, &self.path)
+    }
+}
+
 struct MoveDrag {
     others: Vec<MoveDrag>,
     path: Vec<usize>,
@@ -1653,7 +1671,7 @@ struct PaintApp {
     /// Кисть рисует в маске выбранного слоя, а не в слое.
     mask_edit: bool,
     /// Мазок в маске: штрих (его покрытие), маска до мазка, к какому значению ведёт мазок.
-    mask_stroke: Option<(Stroke, paint_core::layer::LayerMask, u16)>,
+    mask_stroke: Option<MaskStroke>,
     /// Виды панели цвета: круг, ползунки RGB, ползунки HSV.
     color_views: [bool; 6],
     /// Черновик панели цвета (Scratch Pad в SAI).
@@ -6892,7 +6910,7 @@ app.open_canvas_dialog(d == "resolution")
                 return;
             }
             // кисть рисует в маске: тёмный цвет скрывает слой, светлый и ластик — показывают
-            let Some(orig) = self.doc.layer(&self.selected).and_then(|l| l.mask.clone()) else {
+            let Some((uid, orig)) = self.doc.layer(&self.selected).and_then(|l| Some((l.uid, l.mask.clone()?))) else {
                 self.mask_edit = false;
                 self.status = String::from(tr("У слоя нет маски"));
                 return;
@@ -6913,7 +6931,7 @@ app.open_canvas_dialog(d == "resolution")
             st.add_point(self.smoother.push(p));
             let keys = self.doc.mask_stroke_delta(&self.selected, &orig.hide, &mut st, target);
             self.invalidate(keys);
-            self.mask_stroke = Some((st, orig, target));
+            self.mask_stroke = Some(MaskStroke { path: self.selected.clone(), uid, stroke: st, original: orig, target });
             return;
         }
         if !eraser_end && self.sel_tool() {
@@ -7000,6 +7018,18 @@ app.open_canvas_dialog(d == "resolution")
             let keys = self.doc.live_cancel(live);
             self.invalidate(keys);
         }
+        if let Some(mut edit) = self.mask_stroke.take() {
+            if edit.resolve(&self.doc) {
+                if let Some(layer) = self.doc.layer_mut(&edit.path) {
+                    layer.mask = Some(edit.original);
+                }
+                self.invalidate(edit.stroke.mask.tiles.keys().copied());
+                self.thumbs.clear();
+            }
+        }
+        self.sel_stroke = None;
+        self.sel_subtract = false;
+        self.line_stroke = None;
         self.pending_points.clear();
         self.pending_start = None;
         self.hook = None;
@@ -7068,9 +7098,10 @@ app.open_canvas_dialog(d == "resolution")
             path.push(Vec2::new(q.x, q.y));
             return;
         }
-        if let Some((st, orig, target)) = self.mask_stroke.as_mut() {
-            st.add_point(self.smoother.push(p));
-            let keys = self.doc.mask_stroke_delta(&self.selected, &orig.hide, st, *target);
+        if let Some(edit) = self.mask_stroke.as_mut() {
+            if !edit.resolve(&self.doc) { return; }
+            edit.stroke.add_point(self.smoother.push(p));
+            let keys = self.doc.mask_stroke_delta(&edit.path, &edit.original.hide, &mut edit.stroke, edit.target);
             self.invalidate(keys);
             return;
         }
@@ -7287,11 +7318,12 @@ app.open_canvas_dialog(d == "resolution")
             self.commit_line(&pts);
             return;
         }
-        if let Some((mut st, orig, target)) = self.mask_stroke.take() {
+        if let Some(mut edit) = self.mask_stroke.take() {
+            if !edit.resolve(&self.doc) { return; }
+            let MaskStroke { path, stroke: mut st, original: orig, target, .. } = edit;
             for q in self.smoother.finish() {
                 st.add_point(q);
             }
-            let path = self.selected.clone();
             let keys = self.doc.mask_stroke_delta(&path, &orig.hide, &mut st, target);
             self.invalidate(keys);
             self.doc.mask_stroke_commit(&path, orig);
@@ -17821,6 +17853,46 @@ mod input_tests {
     }
 
     #[test]
+    fn finger_gesture_cancels_mask_selection_and_linework_strokes() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.mask_command(0);
+        let initial = app.doc.mask_snapshot(&[0]).unwrap();
+        let steps = app.doc.undo_steps();
+        let p = InputPoint { x: 12.0, y: 12.0, pressure: 1.0 };
+        app.touch_down = true;
+        app.begin_stroke(p, false);
+        app.cancel_touch_stroke();
+        assert!(app.mask_stroke.is_some());
+        app.doc.add_layer("Other");
+        app.selected = vec![1];
+        app.stroke_by_finger = true;
+        app.cancel_touch_stroke();
+        assert!(app.mask_stroke.is_none());
+        assert!(app.doc.layers[1].mask.is_none());
+        app.selected = vec![0];
+        assert_eq!(app.doc.mask_snapshot(&[0]).unwrap(), initial);
+        app.mask_edit = false;
+        let brush = app.brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::SelPen).unwrap();
+        app.sel_subtract = true;
+        app.begin_stroke(p, false);
+        app.stroke_by_finger = true;
+        app.cancel_touch_stroke();
+        assert!(app.sel_stroke.is_none() && !app.sel_subtract);
+        app.brush = brush;
+        app.doc.layers[0].vector = Some(paint_formats::linework::empty());
+        app.line_tool = LineTool::Pen;
+        app.begin_stroke(p, false);
+        assert!(app.line_stroke.is_some());
+        app.stroke_by_finger = true;
+        app.cancel_touch_stroke();
+        assert!(app.line_stroke.is_none());
+        assert_eq!(app.doc.undo_steps(), steps);
+    }
+
+    #[test]
     fn selpen_subtract_is_temporary_and_mask_move_leaves_paint_alone() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(64,64);
@@ -17875,7 +17947,7 @@ mod input_tests {
             app.begin_stroke(point(10.0), erase);
             for x in [100.0, 200.0, 700.0, 800.0, 450.0] {
                 app.continue_stroke(point(x));
-                let (st, orig, target) = app.mask_stroke.as_ref().unwrap();
+                let MaskStroke { stroke: st, original: orig, target, .. } = app.mask_stroke.as_ref().unwrap();
                 let mut expected = Document::new(1024, 128);
                 expected.set_mask(&[0], Some(orig.clone()));
                 expected.mask_stroke_preview(&[0], &orig.hide, &st.mask, *target);
