@@ -17609,6 +17609,24 @@ mod input_tests {
     }
 
     #[test]
+    fn duplicating_an_animation_cel_twice_keeps_unique_names() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        app.doc.duplicate_layer(&[0, 0]);
+        app.doc.duplicate_layer(&[0, 0]);
+        let children = app.doc.layers[0].children.as_ref().unwrap();
+        assert_ne!(children[1].name, children[2].name);
+        assert_ne!(children[1].uid, children[2].uid);
+        app.doc.undo().unwrap();
+        app.doc.redo().unwrap();
+        let children = app.doc.layers[0].children.as_ref().unwrap();
+        assert_ne!(children[1].name, children[2].name);
+    }
+
+    #[test]
     fn move_lock_blocks_drag_nudge_and_transform() {
         use paint_core::pixel::from_rgba8;
         let mut app = PaintApp::new(None, pen::new_feed());
