@@ -489,6 +489,16 @@ Android MotionEvent
    - 这是最干净的长期方案，但要维护 fork，升级 winit 时需重新合并。
 4. **GameActivity/GameTextInput**：如果后续要认真做文本输入，GameActivity 比 NativeActivity 更合适；但 winit 目前仍不消费 GameTextInput 的文本事件，需要一起改。
 
+#### 设备实测记录：固件级全局悬停屏蔽（2026-12-18）
+
+在 OnePlus Pad 2 Pro 上分别使用内置 OnePlus Pencil Pro 和外接 Wacom Intuos Pro M 实测：
+
+- 内置 OnePlus Pencil Pro 悬停画布时，手指点击左右面板和双指平移/缩放均无效。使用 `adb logcat` 查看应用的 `touch-dbg` 诊断，悬停期间**没有出现任何手指的 `TouchPhase::Start`**，应用只收到笔的悬停事件。
+- 外接 Wacom 笔悬停时，手指点击和双指手势均正常。
+- 将内置 OnePlus 笔移出悬停感应范围后，手指输入恢复正常。
+
+这与上文触控笔/掌拒评估中的硬件/固件级全屏悬停屏蔽一致：内置笔悬停期间，触控 IC 停止上报手指触点，事件根本没有到达 `winit` 或 `paint-app`，应用层无法绕过。因此在这台平板上使用内置笔悬停时，不能期望同时用手指点击或做双指手势；需要同时使用手指操作时应换用不会触发内置触控屏悬停屏蔽的外接笔（已用 Wacom 验证），或先把内置笔移出悬停范围。对于仍会下发部分手指事件的设备/场景，应用按 pointer 保存来源与压力，并处理 `ACTION_CANCEL` / `FLAG_CANCELED` 回滚仍是必要的。
+
 ### 6.3 文本输入、IME 与文本图层
 
 **现状：**

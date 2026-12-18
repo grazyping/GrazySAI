@@ -489,6 +489,16 @@ Android MotionEvent
    - This is the cleanest long-term solution, but requires maintaining a fork and re-merging when upgrading winit.
 4. **GameActivity/GameTextInput**: If you later want to seriously do text input, GameActivity is more suitable than NativeActivity; but winit currently still does not consume GameTextInput text events, so it needs changing too.
 
+#### Verified on device: firmware-level hover rejection (2026-12-18)
+
+Verified on OnePlus Pad 2 Pro with the built-in OnePlus Pencil Pro and with an external Wacom Intuos Pro M:
+
+- While the OnePlus Pencil Pro is hovering over the canvas, a finger tap on the side panels and a two-finger pan/zoom do not work. With the app's `touch-dbg` diagnostic in `adb logcat`, **no finger `TouchPhase::Start` appears during the hover**; only stylus hover events reach the app.
+- With the external Wacom pen hovering, finger taps and two-finger gestures work normally.
+- Moving the built-in OnePlus pen out of its hover range restores finger input.
+
+This matches the hardware/firmware-level full-screen hover rejection described in the stylus/palm-rejection assessment above: while the internal pen is hovering, the touch controller stops reporting finger touches, so the events never reach `winit` or `paint-app`. It cannot be bypassed in application code. Consequently, simultaneous finger gestures/clicks during hover are not expected with this internal pen on this tablet; use an external pen that does not trigger the internal panel's hover rejection (verified with Wacom), or lift the internal pen out of hover range first. The app's per-pointer touch source/force state and `ACTION_CANCEL` / `FLAG_CANCELED` rollback remain necessary for devices and cases where partial finger events are still delivered.
+
 ### 6.3 Text input, IME, and text layers
 
 **Current state:**
