@@ -70,6 +70,25 @@ fn anim_folders(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<Vec<usi
     }
 }
 
+#[test]
+fn playback_reaches_the_last_frame_after_render_backlog() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    let ctx = egui::Context::default();
+    app.doc.timeline.start = 0;
+    app.doc.timeline.end = 5;
+    app.doc.timeline.frame = 2;
+    app.doc.timeline.looped = false;
+    app.timeline.playing = Some((Instant::now() - std::time::Duration::from_secs(10), 2));
+    app.view_tiles = None;
+    app.queue.push_back((0, 0));
+    app.timeline_tick(&ctx);
+    assert_eq!(app.doc.timeline.frame, 2);
+    app.queue.clear();
+    app.timeline_tick(&ctx);
+    assert_eq!(app.doc.timeline.frame, 5);
+    assert!(app.timeline.playing.is_none());
+}
+
 const EXPORTS: [(&str, &str); 5] = [("GIF…", "gif"), ("APNG…", "png"), ("PNG-кадры…", "png"), ("Видео MP4 (ffmpeg)…", "mp4"), ("Спрайт-лист…", "png")];
 
 impl PaintApp {
@@ -252,23 +271,19 @@ impl PaintApp {
         let Some((t0, f0)) = self.timeline.playing else { return };
         let t = &self.doc.timeline;
         let (start, end, fps, looped) = (t.start, t.end.max(t.start), t.fps.max(1), t.looped);
-        let len = end - start + 1;
-        let passed = (t0.elapsed().as_secs_f64() * fps as f64) as u32;
-        let mut f = f0.saturating_sub(start) + passed;
-        if f >= len {
-            if looped {
-                f %= len;
-            } else {
-                self.timeline.playing = None;
-                f = len - 1;
-            }
-        }
-        let f = start + f;
+        let len = u64::from(end - start) + 1;
+        let passed = (t0.elapsed().as_secs_f64() * fps as f64) as u64;
+        let offset = u64::from(f0.saturating_sub(start)).saturating_add(passed);
+        let finished = !looped && offset >= len;
+        let f = start + (if looped { offset % len } else { offset.min(len - 1) }) as u32;
         // прошлый кадр ещё не показан целиком — подождать, а потом перескочить по времени:
         // каждый показанный кадр целый, без «волн» (на медленной машине кадры пропускаются)
         if f != self.doc.timeline.frame && self.visible_pending() {
             ctx.request_repaint();
             return;
+        }
+        if finished {
+            self.timeline.playing = None;
         }
         if f != self.doc.timeline.frame {
             self.doc.timeline.frame = f;
