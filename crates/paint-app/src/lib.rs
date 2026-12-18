@@ -6754,7 +6754,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn quick_nodes(&self) -> bool {
-        self.tool == Tool::Brush && !self.sel_tool() && self.line_tool == LineTool::Pen
+        self.tool == Tool::Brush && !self.mask_edit && !self.sel_tool() && self.line_tool == LineTool::Pen
             && self.filter.is_none() && self.doc.layer(&self.selected).is_some_and(|l|
                 l.visible && !l.lock_all && !l.lock_paint && l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"))
     }
@@ -6775,7 +6775,10 @@ app.open_canvas_dialog(d == "resolution")
         {
             self.stroke_by_finger = false;
         }
-        let shap = self.doc.layer(&self.selected).is_some_and(|l| {
+        // A mask or selection brush must not dispatch to the underlying
+        // vector tool, even when the selected layer contains linework.
+        let vector_input = !self.mask_edit && !self.sel_tool();
+        let shap = vector_input && self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")
         });
         if shap && self.filter.is_none() && self.shape_tool == ShapeTool::Curve {
@@ -6791,7 +6794,7 @@ app.open_canvas_dialog(d == "resolution")
             self.shape_drag = Some((Vec2::new(p.x, p.y), Vec2::new(p.x, p.y)));
             return;
         }
-        let liwk = self.doc.layer(&self.selected).is_some_and(|l| {
+        let liwk = vector_input && self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk")
         });
         let tool = if remove.is_some() { LineTool::Edit } else if eraser_end { LineTool::Eraser } else { self.line_tool };
@@ -6884,6 +6887,10 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         if self.mask_edit && !self.sel_tool() {
+            if self.doc.layer(&self.selected).is_some_and(|l| l.lock_all || l.lock_paint) {
+                self.status = tr("Запрет рисования").to_string();
+                return;
+            }
             // кисть рисует в маске: тёмный цвет скрывает слой, светлый и ластик — показывают
             let Some(orig) = self.doc.layer(&self.selected).and_then(|l| l.mask.clone()) else {
                 self.mask_edit = false;
@@ -17833,6 +17840,26 @@ mod input_tests {
         assert_eq!(app.doc.layers[0].pixels, pixels);
         app.doc.undo().unwrap();
         assert_ne!(app.doc.selection.mask.get(10,10),0);
+    }
+
+    #[test]
+    fn linework_mask_strokes_never_create_vector_segments() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.doc.layers[0].vector = Some(paint_formats::linework::empty());
+        app.line_tool = LineTool::Pen;
+        app.mask_command(0);
+        let original = app.doc.layers[0].vector.as_ref().unwrap().raw.clone();
+        let p = InputPoint { x: 12.0, y: 12.0, pressure: 1.0 };
+        app.begin_stroke(p, false);
+        assert!(app.mask_stroke.is_some() && app.line_stroke.is_none());
+        assert!(!app.quick_nodes());
+        app.end_stroke();
+        assert_eq!(app.doc.layers[0].vector.as_ref().unwrap().raw, original);
+        app.doc.layers[0].lock_all = true;
+        app.begin_stroke(p, false);
+        assert!(app.mask_stroke.is_none());
     }
 
     #[test]
