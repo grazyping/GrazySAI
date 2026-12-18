@@ -828,7 +828,7 @@ impl Document {
                 tiles.push((key, None));
                 continue;
             }
-            let mask = self.selection.tile(key);
+            let mask = self.selection.mask.tiles.get(&key);
             if !whole && mask.is_none_or(|m| m.0.iter().all(|&v| v == 0)) {
                 continue;
             }
