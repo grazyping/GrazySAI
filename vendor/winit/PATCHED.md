@@ -57,6 +57,11 @@ MotionEvent с непойнтерным источником (`SOURCE_JOYSTICK` 
 превращается в Touch. У Wacom кольца/кнопки приходят как `SOURCE_JOYSTICK`
 с синтетическим pointer `(0,0)`; раньше это дёргало кисть в верх экрана.
 
+`FLAG_CANCELED` на `ACTION_POINTER_UP` (Android 13+ palm rejection для одного
+pointer в multi-touch) передаётся как `TouchPhase::Cancelled` только для
+этого pointer, а не как `Ended`. Приложение откатывает именно его штрих и
+не трогает активный штрих пера/другого пальца.
+
 `MainEvent::Pause` вызывает зарегистрированный `set_pause_callback`, а также
 эмитит `WindowEvent::Focused(false)`, чтобы приложение успело сохранить копию
 до остановки цикла событий.

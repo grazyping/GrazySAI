@@ -703,11 +703,21 @@ impl<T: 'static> EventLoop<T> {
                     return input_status;
                 }
 
+                // Android 13+ palm rejection can cancel just one pointer in a
+                // multi-touch stream via FLAG_CANCELED on ACTION_POINTER_UP.
+                let canceled_pointer_up = motion_event.flags().0 & 0x20 != 0
+                    && matches!(motion_event.action(), MotionAction::Up | MotionAction::PointerUp);
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
                         Some(event::TouchPhase::Started)
                     },
-                    MotionAction::Up | MotionAction::PointerUp => Some(event::TouchPhase::Ended),
+                    MotionAction::Up | MotionAction::PointerUp => {
+                        Some(if canceled_pointer_up {
+                            event::TouchPhase::Cancelled
+                        } else {
+                            event::TouchPhase::Ended
+                        })
+                    },
                     MotionAction::Move => Some(event::TouchPhase::Moved),
                     MotionAction::Cancel => Some(event::TouchPhase::Cancelled),
                     _ => {
@@ -718,6 +728,11 @@ impl<T: 'static> EventLoop<T> {
                     let pointers: Box<dyn Iterator<Item = android_activity::input::Pointer<'_>>> =
                         match phase {
                             event::TouchPhase::Started | event::TouchPhase::Ended => {
+                                Box::new(std::iter::once(
+                                    motion_event.pointer_at_index(motion_event.pointer_index()),
+                                ))
+                            },
+                            event::TouchPhase::Cancelled if canceled_pointer_up => {
                                 Box::new(std::iter::once(
                                     motion_event.pointer_at_index(motion_event.pointer_index()),
                                 ))
