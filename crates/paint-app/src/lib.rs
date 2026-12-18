@@ -5652,6 +5652,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Закончить начатое на холсте (штрих, трансформация, окна с предпросмотром) перед сменой вкладки.
     fn settle(&mut self) {
+        self.timeline.playing = None;
         if self.transform.is_some() {
             self.finish_transform(true);
         }
@@ -17798,6 +17799,29 @@ mod input_tests {
         assert_eq!(app.selected, [0, 2]);
         app.selected = vec![0, 1];
         assert_eq!(app.new_layer_path(), [0, 2]);
+    }
+
+    #[test]
+    fn playback_stops_when_the_active_document_changes() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.dirty = true;
+        app.doc.timeline.frame = 3;
+        app.new_canvas(32, 32);
+        app.timeline.playing = Some((std::time::Instant::now(), 9));
+        app.switch_tab(1);
+        assert!(app.timeline.playing.is_some());
+        app.switch_tab(0);
+        app.queue.clear();
+        app.timeline_tick(&egui::Context::default());
+        assert_eq!(app.doc.timeline.frame, 3);
+        assert!(app.timeline.playing.is_none());
+
+        app.timeline.playing = Some((std::time::Instant::now(), 3));
+        app.close_tab(0);
+        assert!(app.timeline.playing.is_none());
+        app.timeline.playing = Some((std::time::Instant::now(), 0));
+        app.new_canvas(32, 32);
+        assert!(app.timeline.playing.is_none());
     }
 
     #[test]
