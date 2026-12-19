@@ -141,6 +141,82 @@ impl FingerMode {
     }
 }
 
+/// Filter egui-winit touch emulation events for Android.
+///
+/// The owner is the original `(TouchDeviceId, TouchId)` pair, captured before
+/// pen touches are retagged to the synthetic egui device. Android pointer IDs
+/// are only unique within one device, so keying by `TouchId` alone lets a
+/// secondary contact cancel/release the primary stroke.
+#[cfg(any(target_os = "android", test))]
+fn filter_android_touch_events(
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+    primary_touch: &mut Option<(u64, u64)>,
+    pen_device: u64,
+    is_pen_touch: impl Fn(u64, u64, Option<f32>) -> bool,
+) -> (Vec<egui::Event>, bool) {
+    let mut filtered = Vec::with_capacity(events.len() + 1);
+    let mut drop_moves = false;
+    let mut skip_pen_end_gone = false;
+    let mut cancel_finger_stroke = false;
+    for mut event in events {
+        let mut inject_release = None;
+        match &mut event {
+            egui::Event::Touch { device_id, id, force, phase, pos } => {
+                let key = (device_id.0, id.0);
+                let is_pen = is_pen_touch(key.0, key.1, *force);
+                if is_pen {
+                    device_id.0 = pen_device;
+                }
+                match *phase {
+                    egui::TouchPhase::Start => {
+                        if primary_touch.is_none() {
+                            *primary_touch = Some(key);
+                        }
+                        drop_moves = false;
+                    }
+                    egui::TouchPhase::End => {
+                        if *primary_touch == Some(key) {
+                            *primary_touch = None;
+                            drop_moves = true;
+                            // Keep the pointer position for a pen lift: the
+                            // next hover move restores the brush cursor in
+                            // place, without flashing the system arrow.
+                            skip_pen_end_gone = is_pen;
+                        }
+                    }
+                    egui::TouchPhase::Cancel => {
+                        if *primary_touch == Some(key) {
+                            *primary_touch = None;
+                            drop_moves = true;
+                            inject_release = Some(*pos);
+                            cancel_finger_stroke = true;
+                        }
+                    }
+                    egui::TouchPhase::Move => {}
+                }
+            }
+            egui::Event::PointerButton { pressed: true, .. } => drop_moves = false,
+            egui::Event::PointerMoved(_) if drop_moves => continue,
+            egui::Event::PointerGone if skip_pen_end_gone => {
+                skip_pen_end_gone = false;
+                continue;
+            }
+            _ => {}
+        }
+        filtered.push(event);
+        if let Some(pos) = inject_release {
+            filtered.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            });
+        }
+    }
+    (filtered, cancel_finger_stroke)
+}
+
 /// Ширина окна, вписывающаяся в экран: десктопные `default_width(460..900)` на телефоне
 /// (360–430px) торчат за края. Обрезаем до 94% ширины экрана.
 pub(crate) fn fit_win_w(ctx: &egui::Context, desired: f32) -> f32 {
@@ -1832,9 +1908,9 @@ struct PaintApp {
     /// Мгновение последнего использования ПЕРА (Android) — окно palm rejection (план @61).
     #[cfg(target_os = "android")]
     last_pen_use: Option<std::time::Instant>,
-    /// Touch id, который egui-winit сейчас эмулирует как mouse pointer.
+    /// Original `(TouchDeviceId, TouchId)`, который egui-winit эмулирует как mouse pointer.
     #[cfg(target_os = "android")]
-    android_pointer_touch_id: Option<u64>,
+    android_pointer_touch_key: Option<(u64, u64)>,
     /// Блокировка ориентации (Dev3): заморозить текущую ориентацию экрана. Android — кнопка
     /// дока; десктоп не используется. Не персистится — при запуске всегда свободная ориентация.
     #[cfg(target_os = "android")]
@@ -2248,7 +2324,7 @@ impl PaintApp {
             #[cfg(target_os = "android")]
             last_pen_use: None,
             #[cfg(target_os = "android")]
-            android_pointer_touch_id: None,
+            android_pointer_touch_key: None,
             last_pressure: 1.0,
             last_source: tr("мышь"),
             view: Rect::NOTHING,
@@ -16132,65 +16208,13 @@ impl eframe::App for PaintApp {
         // pointer_touch_id, release cancels, and drop post-release moves.
         #[cfg(target_os = "android")]
         {
-            let modifiers = raw.modifiers;
-            let mut filtered = Vec::with_capacity(raw.events.len() + 1);
-            let mut drop_moves = false;
-            let mut skip_pen_end_gone = false;
-            let mut cancel_finger_stroke = false;
-            for mut event in std::mem::take(&mut raw.events) {
-                let mut inject_release = None;
-                match &mut event {
-                    egui::Event::Touch { device_id, id, force, phase, pos } => {
-                        let is_pen = android::is_pen_touch(device_id.0, id.0, *force);
-                        if is_pen {
-                            device_id.0 = android::PEN_TOUCH_DEVICE_ID;
-                        }
-                        match *phase {
-                            egui::TouchPhase::Start => {
-                                if self.android_pointer_touch_id.is_none() {
-                                    self.android_pointer_touch_id = Some(id.0);
-                                }
-                                drop_moves = false;
-                            }
-                            egui::TouchPhase::End => {
-                                if self.android_pointer_touch_id == Some(id.0) {
-                                    self.android_pointer_touch_id = None;
-                                    drop_moves = true;
-                                    // Keep the pointer position for a pen lift: the
-                                    // next hover move restores the brush cursor in
-                                    // place, without flashing the system arrow.
-                                    skip_pen_end_gone = is_pen;
-                                }
-                            }
-                            egui::TouchPhase::Cancel => {
-                                if self.android_pointer_touch_id == Some(id.0) {
-                                    self.android_pointer_touch_id = None;
-                                    drop_moves = true;
-                                    inject_release = Some(*pos);
-                                    cancel_finger_stroke = true;
-                                }
-                            }
-                            egui::TouchPhase::Move => {}
-                        }
-                    }
-                    egui::Event::PointerButton { pressed: true, .. } => drop_moves = false,
-                    egui::Event::PointerMoved(_) if drop_moves => continue,
-                    egui::Event::PointerGone if skip_pen_end_gone => {
-                        skip_pen_end_gone = false;
-                        continue;
-                    }
-                    _ => {}
-                }
-                filtered.push(event);
-                if let Some(pos) = inject_release {
-                    filtered.push(egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers,
-                    });
-                }
-            }
+            let (filtered, cancel_finger_stroke) = filter_android_touch_events(
+                std::mem::take(&mut raw.events),
+                raw.modifiers,
+                &mut self.android_pointer_touch_key,
+                android::PEN_TOUCH_DEVICE_ID,
+                android::is_pen_touch,
+            );
             raw.events = filtered;
             if cancel_finger_stroke {
                 self.cancel_touch_stroke();
@@ -19664,5 +19688,125 @@ fn outside_scrub_keeps_same_edge_across_level_boundaries() {
     for zoom in [0.02,0.12,0.25,0.5,0.99,1.0,2.0,32.0,0.1] {
         let offset = point - ViewXf::new(rect, zoom, Vec2::ZERO, 0.0, false).to_canvas(screen);
         assert!(ViewXf::new(rect, zoom, offset, 0.0, false).to_screen(point).distance(screen) < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod android_touch_filter_tests {
+    use super::*;
+
+    const PEN_DEVICE: u64 = 1;
+    const FINGER_DEVICE: u64 = 2;
+    const SYNTHETIC_PEN_DEVICE: u64 = 0x5A17_0E4C_0000_0001;
+
+    fn touch(device: u64, id: u64, phase: egui::TouchPhase) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(device),
+            id: egui::TouchId(id),
+            phase,
+            pos: egui::pos2(10.0, 20.0),
+            force: Some(1.0),
+        }
+    }
+
+    fn filter(primary: &mut Option<(u64, u64)>, events: Vec<egui::Event>) -> (Vec<egui::Event>, bool) {
+        filter_android_touch_events(
+            events,
+            egui::Modifiers::NONE,
+            primary,
+            SYNTHETIC_PEN_DEVICE,
+            |device, _, _| device == PEN_DEVICE,
+        )
+    }
+
+    #[test]
+    fn secondary_cancel_with_same_pointer_id_keeps_primary_pen() {
+        let mut primary = None;
+        let (out, cancel_stroke) = filter(
+            &mut primary,
+            vec![
+                touch(PEN_DEVICE, 0, egui::TouchPhase::Start),
+                touch(FINGER_DEVICE, 0, egui::TouchPhase::Start),
+                touch(FINGER_DEVICE, 0, egui::TouchPhase::Cancel),
+            ],
+        );
+        assert_eq!(primary, Some((PEN_DEVICE, 0)));
+        assert!(!cancel_stroke);
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+        )));
+        assert!(!out.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+    }
+
+    #[test]
+    fn secondary_end_with_same_pointer_id_keeps_primary_pen() {
+        let mut primary = None;
+        let (out, cancel_stroke) = filter(
+            &mut primary,
+            vec![
+                touch(PEN_DEVICE, 0, egui::TouchPhase::Start),
+                touch(FINGER_DEVICE, 0, egui::TouchPhase::Start),
+                touch(FINGER_DEVICE, 0, egui::TouchPhase::End),
+                egui::Event::PointerMoved(egui::pos2(30.0, 40.0)),
+            ],
+        );
+        assert_eq!(primary, Some((PEN_DEVICE, 0)));
+        assert!(!cancel_stroke);
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+        )));
+        assert!(out.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))));
+    }
+
+    #[test]
+    fn cancelling_primary_pen_still_releases_it_exactly_once() {
+        let mut primary = None;
+        let (out, cancel_stroke) = filter(
+            &mut primary,
+            vec![
+                touch(PEN_DEVICE, 0, egui::TouchPhase::Start),
+                touch(PEN_DEVICE, 0, egui::TouchPhase::Cancel),
+            ],
+        );
+        assert_eq!(primary, None);
+        assert!(cancel_stroke);
+        assert_eq!(
+            out.iter().filter(|e| matches!(
+                e,
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+            )).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn primary_pen_end_keeps_its_single_release_and_drops_gone() {
+        let mut primary = None;
+        let (out, cancel_stroke) = filter(
+            &mut primary,
+            vec![
+                touch(PEN_DEVICE, 0, egui::TouchPhase::Start),
+                touch(PEN_DEVICE, 0, egui::TouchPhase::End),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(10.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert_eq!(primary, None);
+        assert!(!cancel_stroke);
+        assert_eq!(
+            out.iter().filter(|e| matches!(
+                e,
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+            )).count(),
+            1
+        );
+        assert!(!out.iter().any(|e| matches!(e, egui::Event::PointerGone)));
     }
 }

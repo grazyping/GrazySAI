@@ -20,7 +20,8 @@ if (!$versionMatch.Success) { throw 'version not found in Cargo.toml' }
 $version = $versionMatch.Groups[1].Value
 foreach ($patch in @(
     'winit = { path = "vendor/winit" }',
-    'android-activity = { path = "vendor/android-activity" }'
+    'android-activity = { path = "vendor/android-activity" }',
+    'egui-winit = { path = "vendor/egui-winit" }'
 )) {
     $name = ($patch -split ' = ')[0]
     if ($text -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\s*=")) {
