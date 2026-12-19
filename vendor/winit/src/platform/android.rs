@@ -199,6 +199,39 @@ pub fn last_input_tool() -> i32 {
     crate::platform_impl::android::last_input_tool()
 }
 
+#[cfg(android_platform)]
+pub use crate::platform_impl::android::PointerInfo;
+
+/// Most recent snapshot of the pointer with this Android pointer id.
+#[cfg(android_platform)]
+pub fn pointer_info(pointer_id: i32) -> Option<PointerInfo> {
+    crate::platform_impl::android::pointer_info(pointer_id)
+}
+
+/// Snapshot for a specific Android `(device_id, pointer_id)` pair.
+#[cfg(android_platform)]
+pub fn pointer_info_for_device(device_id: i32, pointer_id: i32) -> Option<PointerInfo> {
+    crate::platform_impl::android::pointer_info_for_device(device_id, pointer_id)
+}
+
+/// Snapshots of all pointers currently known to the backend.
+#[cfg(android_platform)]
+pub fn pointer_infos() -> Vec<PointerInfo> {
+    crate::platform_impl::android::pointer_infos()
+}
+
+/// Snapshot of the pointer that produced the latest MotionEvent (including hover).
+#[cfg(android_platform)]
+pub fn last_pointer_info() -> Option<PointerInfo> {
+    crate::platform_impl::android::last_pointer_info()
+}
+
+/// Latest screen-space position of a hovering stylus/eraser, if any.
+#[cfg(android_platform)]
+pub fn stylus_hover_position() -> Option<(f64, f64)> {
+    crate::platform_impl::android::stylus_hover_position()
+}
+
 pub fn last_stylus_tilt() -> f32 {
     crate::platform_impl::android::last_stylus_tilt()
 }

@@ -23,9 +23,44 @@ winit::platform::android::last_stylus_eraser()
 Значения — сырые Android-константы `SOURCE_*` и
 `AMOTION_EVENT_TOOL_TYPE_*`.
 
+Дополнительно состояние каждого указателя сохраняется отдельно (ключ
+`device_id + pointer_id`), а не только последнего события:
+
+```rust
+winit::platform::android::pointer_infos()
+winit::platform::android::pointer_info(pointer_id)
+winit::platform::android::pointer_info_for_device(device_id, pointer_id)
+winit::platform::android::last_pointer_info()
+```
+
+`PointerInfo` содержит `source`, `tool`, экранные `x`/`y`, давление,
+наклон, ориентацию, кнопки и признак ластика. Это позволяет приложению
+различать одновременные перо и палец и брать источник/позицию нужного
+pointer id, а не последнего MotionEvent.
+
+Стилус/ластик в режиме наведения (`HoverEnter`/`HoverMove`) теперь
+передаётся как `WindowEvent::CursorMoved` для предпросмотра кисти, а
+`HoverExit` — как `CursorLeft`. События наведения не создают `Touch` и не
+попадают в подсчёт пальцевых касаний.
+
+Пока есть активное касание (зарегистрированное по `TouchPhase::Started` и
+снятое по `Ended`/`Cancelled`), события наведения стилуса игнорируются: они
+не перезаписывают состояние пальца и не двигают единственный указатель egui.
+Некоторые OEM-драйверы сообщают наведение как обычный `Move` без контакта;
+такой `Move` для неактивного stylus/eraser pointer тоже уходит в hover-канал.
+
 Мышь с `SOURCE_MOUSE`/`SOURCE_MOUSE_RELATIVE` или `ToolType::Mouse` теперь
 идёт через `WindowEvent::CursorMoved`/`MouseInput`/`MouseWheel`, а не через
 `Touch`.
+
+MotionEvent с непойнтерным источником (`SOURCE_JOYSTICK` и т.п.) не
+превращается в Touch. У Wacom кольца/кнопки приходят как `SOURCE_JOYSTICK`
+с синтетическим pointer `(0,0)`; раньше это дёргало кисть в верх экрана.
+
+`FLAG_CANCELED` на `ACTION_POINTER_UP` (Android 13+ palm rejection для одного
+pointer в multi-touch) передаётся как `TouchPhase::Cancelled` только для
+этого pointer, а не как `Ended`. Приложение откатывает именно его штрих и
+не трогает активный штрих пера/другого пальца.
 
 `MainEvent::Pause` вызывает зарегистрированный `set_pause_callback`, а также
 эмитит `WindowEvent::Focused(false)`, чтобы приложение успело сохранить копию

@@ -9,6 +9,8 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.MotionEvent;
+import android.view.PointerIcon;
 
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -22,6 +24,7 @@ import com.google.androidgamesdk.GameActivity;
 /** GameActivity с системным SAF-пикером и возвратом результата в Rust. */
 public class SafActivity extends GameActivity {
     private static final Map<Integer, String> SAVE_NAMES = new ConcurrentHashMap<>();
+    private static volatile boolean hidePointerIcon = false;
 
     static {
         System.loadLibrary("grazysai");
@@ -29,6 +32,37 @@ public class SafActivity extends GameActivity {
 
     private static native void nativeSafResult(int request, String uri, String name, String location, int flags);
     private static native void nativeSafCancel(int request);
+
+    /**
+     * Hide the system mouse/stylus pointer while the app draws its own brush cursor
+     * over the canvas. The flag is read by PointerIconSurfaceView on every pointer
+     * icon resolution, so moving back to the panels restores the default arrow.
+     */
+    public static void setPointerVisible(Activity activity, boolean visible) {
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(() -> hidePointerIcon = !visible);
+    }
+
+    @Override
+    protected GameActivity.InputEnabledSurfaceView createSurfaceView() {
+        return new PointerIconSurfaceView(this);
+    }
+
+    private final class PointerIconSurfaceView extends GameActivity.InputEnabledSurfaceView {
+        PointerIconSurfaceView(SafActivity activity) {
+            super(activity);
+        }
+
+        @Override
+        public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+            if (hidePointerIcon) {
+                return PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL);
+            }
+            return super.onResolvePointerIcon(event, pointerIndex);
+        }
+    }
 
     public static void openUrl(Activity activity, String url) {
         if (activity == null || url == null || url.isEmpty()) {

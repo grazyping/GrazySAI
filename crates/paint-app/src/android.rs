@@ -135,12 +135,26 @@ pub fn reset_insets_cache() {
     INSET_TRIES.with(|c| c.set(0));
 }
 
-/// Тип устройства по хешу `TouchDeviceId` из egui-winit.
-pub fn touch_source(hashed: u64) -> TouchSource {
-    let from_event = input_kind_from_event(
-        winit::platform::android::last_input_source(),
-        winit::platform::android::last_input_tool(),
-    );
+/// Синтетический `TouchDeviceId` для Touch-событий пера/ластика.
+///
+/// egui хранит `TouchState` отдельно для каждого `TouchDeviceId` и считает
+/// многоточие только по состояниям с двумя и более касаниями. Перо получает
+/// отдельный идентификатор, поэтому его касание не попадает в жесты пальцев.
+pub const PEN_TOUCH_DEVICE_ID: u64 = 0x5A17_0E4C_0000_0001;
+
+/// Тип устройства по хешу `TouchDeviceId` и id конкретного pointer из egui-winit.
+pub fn touch_source(hashed: u64, pointer_id: u64) -> TouchSource {
+    if hashed == PEN_TOUCH_DEVICE_ID {
+        return TouchSource::Pen;
+    }
+    let from_event = winit::platform::android::pointer_infos()
+        .into_iter()
+        .find(|p| p.pointer_id as u64 == pointer_id && eframe::egui::epaint::util::hash(p.device_id) == hashed)
+        .map(|p| input_kind_from_event(p.source, p.tool))
+        .unwrap_or_else(|| input_kind_from_event(
+            winit::platform::android::last_input_source(),
+            winit::platform::android::last_input_tool(),
+        ));
     let from_device = TOUCH_DEVICES.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -159,12 +173,33 @@ pub fn touch_source(hashed: u64) -> TouchSource {
     }
 }
 
+/// Является ли Touch-событие касанием пера/ластика (а не пальца).
+pub fn is_pen_touch(hashed: u64, pointer_id: u64, force: Option<f32>) -> bool {
+    match touch_source(hashed, pointer_id) {
+        TouchSource::Pen => true,
+        // У гибридного тачпанеля силу меньше порога считаем пером — как в
+        // основном цикле обработки Touch.
+        TouchSource::Hybrid => force.unwrap_or(1.0) < 0.95,
+        _ => false,
+    }
+}
+
 /// Источник последнего MotionEvent без Touch-события (мышь/тачпад/перо).
 pub fn current_source() -> TouchSource {
-    input_kind_from_event(
-        winit::platform::android::last_input_source(),
-        winit::platform::android::last_input_tool(),
-    )
+    let (source, tool) = winit::platform::android::last_pointer_info()
+        .map(|p| (p.source, p.tool))
+        .unwrap_or_else(|| {
+            (
+                winit::platform::android::last_input_source(),
+                winit::platform::android::last_input_tool(),
+            )
+        });
+    input_kind_from_event(source, tool)
+}
+
+/// Last screen-space position of a hovering stylus/eraser (Android pixels).
+pub fn stylus_hover_position() -> Option<(f64, f64)> {
+    winit::platform::android::stylus_hover_position()
 }
 
 /// Локаль из контекста Activity: `Resources.getConfiguration().getLocales().get(0)`.
@@ -350,6 +385,29 @@ pub fn lock_orientation(locked: bool) {
             jni_str!("lockOrientation"),
             jni_sig!("(Landroid/app/Activity;Z)V"),
             &[JValue::Object(&activity), JValue::Bool(locked)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Show or hide the Android system pointer (external tablet/mouse).
+///
+/// The Java surface view resolves it to a null pointer icon while the app has
+/// its own brush cursor over the canvas; other areas keep the default arrow.
+pub fn set_cursor_visible(visible: bool) {
+    let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: as in `lock_orientation`; called on the activity UI thread.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: `activity_as_ptr` is a JNI global reference to the Activity, valid while
+        // `app` lives; called on the activity UI thread. `from_raw` only wraps the existing ref.
+        let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+        let class = saf_class(env, &activity)?;
+        env.call_static_method(
+            &class,
+            jni_str!("setPointerVisible"),
+            jni_sig!("(Landroid/app/Activity;Z)V"),
+            &[JValue::Object(&activity), JValue::Bool(visible)],
         )?;
         Ok(())
     });
