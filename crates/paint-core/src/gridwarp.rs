@@ -249,7 +249,7 @@ pub fn warp_pixels(
         active_src.extend(sel.mask.tiles.keys().copied());
     }
     let mut tris = Vec::new();
-    let mut keys = std::collections::HashSet::new();
+    let mut bins = std::collections::BTreeMap::<_, Vec<usize>>::new();
     for j in 0..nv {
         for i in 0..nu {
             let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
@@ -259,12 +259,19 @@ pub fn warp_pixels(
                 let sy0 = tri.iter().map(|p| p[1]).fold(f64::MAX, f64::min).floor() as i32;
                 let sy1 = tri.iter().map(|p| p[1]).fold(f64::MIN, f64::max).ceil() as i32;
                 let halo = 4;
-                let near = active_src.iter().any(|&(tx, ty)| {
-                    tx >= (sx0.div_euclid(64) - halo)
-                        && tx <= (sx1.div_euclid(64) + halo)
-                        && ty >= (sy0.div_euclid(64) - halo)
-                        && ty <= (sy1.div_euclid(64) + halo)
-                });
+                let near = if active_src.len() > 100 {
+                    (sy0.div_euclid(64) - halo..=sy1.div_euclid(64) + halo).any(|ty| {
+                        (sx0.div_euclid(64) - halo..=sx1.div_euclid(64) + halo)
+                            .any(|tx| active_src.contains(&(tx, ty)))
+                    })
+                } else {
+                    active_src.iter().any(|&(tx, ty)| {
+                        tx >= (sx0.div_euclid(64) - halo)
+                            && tx <= (sx1.div_euclid(64) + halo)
+                            && ty >= (sy0.div_euclid(64) - halo)
+                            && ty <= (sy1.div_euclid(64) + halo)
+                    })
+                };
                 if !near {
                     continue;
                 }
@@ -274,29 +281,14 @@ pub fn warp_pixels(
                 let ya = (tri.iter().map(|p| p[3]).fold(f64::MAX, f64::min) - 0.5).ceil() as i32;
                 let yb = (tri.iter().map(|p| p[3]).fold(f64::MIN, f64::max) - 0.5).floor() as i32;
                 if xa <= xb && ya <= yb {
-                    for ty in ya.div_euclid(64)..=yb.div_euclid(64) {
-                        for tx in xa.div_euclid(64)..=xb.div_euclid(64) {
-                            keys.insert((tx, ty));
+                    for ty in (ya - 1).div_euclid(64)..=yb.div_euclid(64) {
+                        for tx in (xa - 1).div_euclid(64)..=xb.div_euclid(64) {
+                            bins.entry((ty, tx)).or_default().push(tris.len() - 1);
                         }
                     }
                 }
             }
         }
-    }
-    let mut maps = std::collections::HashMap::new();
-    for &(tx, ty) in &keys {
-        let mut first = vec![None; 4096];
-        let mut second = vec![None; 4096];
-        for tri in &tris {
-            raster(tri, tx * 64, ty * 64, 64, 64, |idx, v| {
-                if g.blend && first[idx].is_some() {
-                    second[idx] = Some(v)
-                } else {
-                    first[idx] = Some(v)
-                }
-            });
-        }
-        maps.insert((tx, ty), (first, second));
     }
     let (dx0, dy0, dx1, dy1) = (
         bx0.floor() as i32 - 1,
@@ -310,21 +302,53 @@ pub fn warp_pixels(
         x1.ceil() as i32,
         y1.ceil() as i32,
     );
-    let lookup = |which: usize, x: f64, y: f64| -> Option<(f64, f64)> {
-        let (px, py) = (x.floor() as i32, y.floor() as i32);
-        let (a, b) = maps.get(&(px.div_euclid(64), py.div_euclid(64)))?;
-        let i = py.rem_euclid(64) as usize * 64 + px.rem_euclid(64) as usize;
-        if which == 0 { a[i] } else { b[i] }
-    };
-    let a = |x, y| lookup(0, x, y);
-    let b = |x, y| lookup(1, x, y);
-    let layers: Vec<&crate::selection::BackMap<'_>> = if g.blend { vec![&a, &b] } else { vec![&a] };
     let mut result = crate::selection::TiledWarp::new(src, sel, sb, mode);
-    result.render(
-        &keys.into_iter().collect::<Vec<_>>(),
-        (dx0, dy0, dx1, dy1),
-        &layers,
-    );
+    // Правая и нижняя границы нужны фильтру для вычисления масштаба.
+    let side = crate::tile::TILE as usize + 1;
+    let keys: Vec<_> = bins.keys().map(|&(ty, tx)| (tx, ty)).collect();
+    for batch in keys.chunks(64) {
+        let mut maps = std::collections::HashMap::new();
+        for &(tx, ty) in batch {
+            let mut first = vec![None; side * side];
+            let mut second = if g.blend {
+                vec![None; side * side]
+            } else {
+                Vec::new()
+            };
+            for &index in &bins[&(ty, tx)] {
+                raster(&tris[index], tx * 64, ty * 64, side, side, |idx, v| {
+                    if g.blend && first[idx].is_some() {
+                        second[idx] = Some(v);
+                    } else {
+                        first[idx] = Some(v);
+                    }
+                });
+            }
+            maps.insert((tx, ty), (first, second));
+        }
+        let lookup = |second: bool, x: f64, y: f64| {
+            let (px, py) = (x.floor() as i32, y.floor() as i32);
+            let (tx, ty) = crate::tile::key_of(px, py);
+            for key in [(tx, ty), (tx - 1, ty), (tx, ty - 1)] {
+                let (u, v) = ((px - key.0 * 64) as usize, (py - key.1 * 64) as usize);
+                if u < side && v < side {
+                    if let Some((a, b)) = maps.get(&key) {
+                        return if second {
+                            b[v * side + u]
+                        } else {
+                            a[v * side + u]
+                        };
+                    }
+                }
+            }
+            None
+        };
+        let a = |x, y| lookup(false, x, y);
+        let b = |x, y| lookup(true, x, y);
+        let layers: Vec<&crate::selection::BackMap<'_>> =
+            if g.blend { vec![&a, &b] } else { vec![&a] };
+        result.render(batch, (dx0, dy0, dx1, dy1), &layers);
+    }
     result.finish()
 }
 
@@ -347,8 +371,8 @@ fn raster(
     let xmax = (a[2].max(b[2]).max(c[2]) - 0.5).floor() as i32;
     let ymin = (a[3].min(b[3]).min(c[3]) - 0.5).ceil() as i32;
     let ymax = (a[3].max(b[3]).max(c[3]) - 0.5).floor() as i32;
-    for y in ymin..=ymax {
-        for x in xmin..=xmax {
+    for y in ymin.max(oy)..=ymax.min(oy + h as i32 - 1) {
+        for x in xmin.max(ox)..=xmax.min(ox + w as i32 - 1) {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
             let l1 = ((px - a[2]) * (c[3] - a[3]) - (c[2] - a[2]) * (py - a[3])) / det;
             let l2 = ((b[2] - a[2]) * (py - a[3]) - (px - a[2]) * (b[3] - a[3])) / det;
@@ -361,11 +385,17 @@ fn raster(
             if i >= w || j >= h {
                 continue;
             }
+            // Погрешность барицентрических весов у центра пикселя
+            // иначе смещает отсчёт на один шаг таблицы интерполяции.
+            let snap = |v: f64| {
+                let mid = v.floor() + 0.5;
+                if (v - mid).abs() < 1e-9 { mid } else { v }
+            };
             put(
                 j * w + i,
                 (
-                    l0 * a[0] + l1 * b[0] + l2 * c[0],
-                    l0 * a[1] + l1 * b[1] + l2 * c[1],
+                    snap(l0 * a[0] + l1 * b[0] + l2 * c[0]),
+                    snap(l0 * a[1] + l1 * b[1] + l2 * c[1]),
                 ),
             );
         }
@@ -405,6 +435,36 @@ mod tests {
         assert!((x - 140.0).abs() < 1e-9 && (y - 130.0).abs() < 1e-9);
         let (x, _) = g.apply(300.0, 150.0);
         assert!((x - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn translated_grid_crosses_batches() {
+        let mut src = ColorMap::new();
+        let pixel = [1200, 600, 0, 32768];
+        for y in 0..10 {
+            for x in 0..10 {
+                src.tiles.insert((x, y), crate::tile::Tile::filled(pixel));
+            }
+        }
+        let mut g = GridWarp::new([0., 0., 640., 640.], 2, 2, GridKind::Mesh);
+        for p in &mut g.points {
+            p[0] -= 9.;
+            p[1] += 5.;
+        }
+        for blend in [false, true] {
+            g.blend = blend;
+            let (out, _) = warp_pixels(
+                &src,
+                &Selection::default(),
+                &g,
+                crate::resample::Mode::Bilinear,
+            );
+            for y in [5, 63, 64, 383, 384, 644] {
+                for x in [-9, -1, 0, 63, 64, 630] {
+                    assert_eq!(out.get(x, y), pixel);
+                }
+            }
+        }
     }
 
     #[test]
