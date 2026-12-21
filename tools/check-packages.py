@@ -75,6 +75,8 @@ packages = [p for p in directory.iterdir() if p.name.endswith((".zip", ".apk", "
 if not packages:
     raise SystemExit(f"{directory}: no ZIP, TAR.GZ, PKG, AppImage, Flatpak or APK packages to check")
 for file in packages:
+    if file.name.endswith("-Documentation.zip"):
+        raise SystemExit(f"{file}: standalone documentation archive in release")
     if file.suffix in {".zip", ".apk"}:
         with zipfile.ZipFile(file) as archive:
             if archive.testzip():

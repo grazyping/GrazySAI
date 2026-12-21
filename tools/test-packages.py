@@ -36,6 +36,13 @@ class PackageTests(unittest.TestCase):
         run([sys.executable, TOOLS / "mkzip.py", archive, self.docs], check=True)
         self.assertNotEqual(run(command, capture_output=True).returncode, 0)
 
+    def test_release_rejects_standalone_documentation(self):
+        archive = self.root / "GrazySAI-1.5.2-Documentation.zip"
+        run([sys.executable, TOOLS / "mkzip.py", archive, self.docs], check=True)
+        result = run([sys.executable, TOOLS / "check-packages.py", self.docs, self.root], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"standalone documentation", result.stderr)
+
     def test_bundled_krita_plugin(self):
         import shutil
         import tarfile

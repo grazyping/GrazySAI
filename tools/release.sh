@@ -18,7 +18,6 @@ stage=$(mktemp -d "$out/.stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/files"
 python3 tools/package-docs.py "$stage/Documentation"
-python3 tools/mkzip.py "$stage/files/GrazySAI-$version-Documentation.zip" "$stage/Documentation"
 export CARGO_TARGET_DIR="$root/target"
 packages=(-p paint-app -p paint-studio -p paint-convert)
 cargo build --locked --release "${packages[@]}"
