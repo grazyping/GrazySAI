@@ -239,3 +239,53 @@ fn puppet_round_trip() {
         let _ = paint_formats::sai2_3d::puppet_from_block(&b[..n]);
     }
 }
+
+#[test]
+fn vector_masks_survive_empty_layer_rectangles() {
+    use paint_core::layer::{LayerMask, VectorData};
+    use paint_formats::sai2_text::{TextLayer, TextRun, to_bytes};
+
+    let mut doc = Document::new(65, 33);
+    doc.layers.clear();
+    let run = TextRun { font: "Arial".into(), size: 12.0, color: [0; 3], style: 0, text: "А".into() };
+    let text = to_bytes(&TextLayer::new(0.0, 0.0, run));
+    for (kind, raw) in [(*b"text", text), (*b"pers", vec![1; 8]), (*b"grid", vec![2; 8])] {
+        let mut layer = Layer::new("Маска");
+        layer.vector = Some(VectorData { kind, raw });
+        let mut hide = paint_core::tile::MaskMap::default();
+        hide.set(0, 0, 123);
+        hide.set(64, 32, 16384);
+        layer.mask = Some(LayerMask { hide, flags: [1, 1, 1, 0] });
+        doc.layers.push(layer);
+    }
+    let path = std::env::temp_dir().join(format!("paint-vector-mask-{}.sai2", std::process::id()));
+    paint_formats::sai2_write::save(&doc, &path).unwrap();
+    let back = paint_formats::sai2_doc::load(&path).unwrap();
+    let mut legacy = std::fs::read(&path).unwrap();
+    let offsets: Vec<_> = legacy.windows(8).enumerate()
+        .filter_map(|(i, bytes)| (bytes == b"lmsk\x18\0\0\0").then_some(i + 12))
+        .collect();
+    assert_eq!(offsets.len(), 3);
+    for offset in offsets {
+        let rect = &mut legacy[offset..offset + 16];
+        assert_eq!(rect, &[0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]);
+        rect.fill(0);
+    }
+    std::fs::write(&path, legacy).unwrap();
+    let recovered = paint_formats::sai2_doc::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    for back in [back, recovered] {
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert_eq!(back.document.layers.len(), 3);
+        for (before, after) in doc.layers.iter().zip(&back.document.layers) {
+            let original = before.vector.as_ref().unwrap();
+            let restored = after.vector.as_ref().unwrap();
+            assert_eq!(original.kind, restored.kind);
+            assert!(restored.raw.starts_with(&original.raw));
+            let mask = after.mask.as_ref().unwrap();
+            assert_eq!(mask.flags, [1, 1, 1, 0]);
+            assert_eq!(mask.hide.get(0, 0), 123);
+            assert_eq!(mask.hide.get(64, 32), 16384);
+        }
+    }
+}

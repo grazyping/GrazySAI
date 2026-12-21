@@ -425,6 +425,16 @@ fn selection_limits_painting_clearing_and_is_undoable() {
     doc.commit_stroke(0, &s, [0, 0, 0]);
     assert_eq!(pixel(&doc, 30, 20), [0, 0, 0, 255]);
     assert_eq!(pixel(&doc, 70, 20), [255, 255, 255, 255]);
+    // Пустая часть той же плитки не должна сбрасывать повтор.
+    doc.select(&rect(2.0, 1.0, 8.0, 5.0), Combine::Replace);
+    doc.deselect();
+    doc.undo();
+    let before_clear = doc.history_mark();
+    assert!(doc.clear_layer(&[0]).is_empty());
+    assert!(doc.clear_copied_pixels(&[0]).is_empty());
+    assert_eq!(doc.history_mark(), before_clear);
+    assert!(doc.can_redo());
+    doc.undo();
     // очистка — только выделенное
     doc.select(&rect(20.0, 0.0, 40.0, 40.0), Combine::Replace);
     doc.clear_layer(&[0]);
@@ -768,6 +778,31 @@ fn mask_create_paint_apply_undo() {
 }
 
 /// Маска едет со слоем: сдвиг, отражение, трансформация; отмена возвращает и маску.
+#[test]
+fn mask_eraser_reaches_target_at_full_coverage() {
+    use paint_core::{pixel::ONE, tile::MaskMap, Document};
+    let mut doc = Document::new(4, 1);
+    doc.new_mask(&[0]);
+    let mut orig = doc.layers[0].mask.clone().unwrap();
+    let mut cover = MaskMap::new();
+    for (x, amount) in [ONE, ONE / 2, ONE / 4, 0].into_iter().enumerate() {
+        orig.hide.set(x as i32, 0, 0x4000);
+        cover.set(x as i32, 0, amount as u16);
+    }
+    doc.layers[0].mask = Some(orig.clone());
+    let values = |doc: &Document| [0, 1, 2, 3].map(|x| doc.layers[0].mask.as_ref().unwrap().hide.get(x, 0));
+    doc.mask_stroke_preview(&[0], &orig.hide, &cover, 0x1000);
+    assert_eq!(values(&doc), [0x1000, 0x2800, 0x3400, 0x4000]);
+    doc.mask_stroke_preview(&[0], &orig.hide, &cover, 0);
+    doc.mask_stroke_commit(&[0], orig);
+    let erased = [0, 0x2000, 0x3000, 0x4000];
+    assert_eq!(values(&doc), erased);
+    doc.undo().unwrap();
+    assert_eq!(values(&doc), [0x4000; 4]);
+    doc.redo().unwrap();
+    assert_eq!(values(&doc), erased);
+}
+
 #[test]
 fn mask_moves_and_transforms_with_layer() {
     use paint_core::tile::MaskMap;
@@ -1178,6 +1213,46 @@ fn outline_matches_sai_shapes() {
     let top: Vec<i32> = (0..260).filter(|&x| painted(&doc, x, 48)).collect();
     assert_eq!((top[0], *top.last().unwrap()), (72, 184));
     assert!(painted(&doc, 90, 100) && !painted(&doc, 91, 100) && painted(&doc, 66, 100));
+}
+
+#[test]
+fn rotate_layer_preserves_center_and_round_trips_odd_bounds() {
+    for (x, y, w, h) in [(10, 20, 1, 1), (8, 9, 5, 3), (-8, -6, 5, 2), (3, 4, 2, 5)] {
+        for cw in [true, false] {
+            let mut doc = Document::new(64, 64);
+            let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+            let blue = paint_core::pixel::from_rgba8([0, 0, 255, 255]);
+            doc.layers[0].pixels.set(x + w - 1, y + h - 1, blue);
+            doc.layers[0].pixels.set(x, y, red);
+            let d = w / 2 - h / 2;
+            doc.rotate_layer(&[0], cw);
+            let (a, b) = (x + d, y - d);
+            assert_eq!(paint_core::selection::content_bounds(&doc.layers[0].pixels), Some((a, b, a + h, b + w)));
+            let (rx, ry) = if cw { (a + h - 1, b) } else { (a, b + w - 1) };
+            assert_eq!(doc.layers[0].pixels.get(rx, ry), red);
+            doc.rotate_layer(&[0], !cw);
+            assert_eq!(doc.layers[0].pixels.get(x, y), red);
+            if w * h > 1 {
+                assert_eq!(doc.layers[0].pixels.get(x + w - 1, y + h - 1), blue);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotate_layer_uses_selection_center_and_undo_restores_mask() {
+    let mut doc = Document::new(64, 64);
+    let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+    doc.layers[0].pixels.set(10, 20, red);
+    doc.layers[0].pixels.set(1, 2, red);
+    doc.selection.mask = paint_core::selection::rect(10., 20., 15., 23.);
+    doc.rotate_layer(&[0], true);
+    assert_eq!(doc.selection.bounds(), Some((11, 19, 14, 24)));
+    assert_eq!(doc.layers[0].pixels.get(13, 19), red);
+    assert_eq!(doc.layers[0].pixels.get(1, 2), red);
+    doc.undo();
+    assert_eq!(doc.selection.bounds(), Some((10, 20, 15, 23)));
+    assert_eq!(doc.layers[0].pixels.get(10, 20), red);
 }
 
 #[test]
@@ -2054,4 +2129,475 @@ fn action_in_full_history_consumes_only_one_slot() {
     assert!(!doc.can_undo());
     doc.insert_layer(&[1], layer::Layer::new("after"));
     assert!(!doc.can_redo());
+}
+
+#[test]
+fn nested_history_groups_preserve_actions_before_the_outer_mark() {
+    let mut doc = Document::new(64, 64);
+    doc.insert_layer(&[1], layer::Layer::new("before"));
+    let outer = doc.history_mark();
+    doc.insert_layer(&[2], layer::Layer::new("outer"));
+    let inner = doc.history_mark();
+    doc.insert_layer(&[3], layer::Layer::new("inner1"));
+    doc.insert_layer(&[4], layer::Layer::new("inner2"));
+    doc.squash_since(inner);
+    doc.undo().unwrap();
+    doc.redo().unwrap();
+    doc.squash_since(outer);
+    doc.squash_since(outer);
+    assert_eq!(doc.undo_depth(), 2);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!(doc.layers[1].name, "before");
+    doc.redo().unwrap();
+    assert_eq!(doc.layers.len(), 5);
+    assert_eq!(doc.layers[4].name, "inner2");
+}
+
+#[test]
+fn grouping_after_undo_does_not_consume_an_older_action() {
+    let mut doc = Document::new(64, 64);
+    doc.insert_layer(&[1], layer::Layer::new("before"));
+    let mark = doc.history_mark();
+    doc.insert_layer(&[2], layer::Layer::new("discarded"));
+    doc.undo().unwrap();
+    doc.insert_layer(&[2], layer::Layer::new("replacement"));
+    doc.squash_since(mark);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!(doc.layers[1].name, "before");
+}
+
+#[test]
+fn inner_history_group_does_not_trim_outer_action() {
+    use paint_core::document::HISTORY_STEPS;
+    let mut doc = Document::new(16, 16);
+    for _ in 0..HISTORY_STEPS {
+        doc.insert_layer(&[1], layer::Layer::new("before"));
+    }
+    doc.begin_history_group();
+    let outer = doc.history_mark();
+    doc.insert_layer(&[1], layer::Layer::new("outer"));
+    doc.begin_history_group();
+    let inner = doc.history_mark();
+    doc.insert_layer(&[1], layer::Layer::new("inner"));
+    doc.insert_layer(&[1], layer::Layer::new("inner"));
+    doc.squash_since(inner);
+    doc.end_history_group();
+    doc.insert_layer(&[1], layer::Layer::new("outer"));
+    doc.squash_since(outer);
+    doc.end_history_group();
+    assert_eq!(doc.undo_steps(), HISTORY_STEPS);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), HISTORY_STEPS + 1);
+    assert_eq!(doc.layers[1].name, "before");
+}
+
+#[test]
+fn canvas_appearance_undo_preserves_previous_edits_and_redo() {
+    let mut doc = Document::new(16, 16);
+    doc.set_background(0x40, [10, 20, 30]);
+    doc.effect_color = *b"test";
+    assert!(!doc.can_undo());
+    doc.insert_layer(&[1], layer::Layer::new("previous"));
+    assert!(doc.edit_background(0x21, [1, 2, 3]));
+    assert_eq!(doc.background, Some([1, 2, 3]));
+    assert!(doc.edit_effect_color(2));
+    doc.undo().unwrap();
+    assert_eq!(doc.effect_color, *b"test");
+    assert!(!doc.edit_effect_color(0));
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!((doc.bg_code, doc.bg_color, doc.background), (0x40, [10, 20, 30], None));
+    assert!(!doc.edit_background(0x40, [10, 20, 30]));
+    doc.redo().unwrap();
+    doc.redo().unwrap();
+    assert_eq!(doc.background, Some([1, 2, 3]));
+    assert_eq!(doc.effect_color, *b"deep");
+}
+
+#[test]
+fn distant_strokes_on_large_canvas_use_local_morphology() {
+    let full = paint_core::pixel::ONE as u16;
+    let mut doc = Document::new(100_000, 100_000);
+    for p in [511, 99_990] {
+        doc.layers[0].pixels.set(p, p, [full; 4]);
+        doc.selection.mask.set(p, p, full);
+    }
+    doc.selection.grow_by(4, true);
+    assert_eq!(doc.selection.amount(515, 511), u32::from(full));
+    assert_eq!(doc.selection.amount(99_986, 99_990), u32::from(full));
+    assert!(doc.selection.mask.tiles.len() <= 8);
+    doc.outline(&[0], 3, 0, true, [255, 0, 0]);
+    assert!(doc.layers[0].pixels.tiles.len() <= 8);
+    for p in [511, 99_990] {
+        assert_eq!(doc.layers[0].pixels.get(p + 3, p), [full, 0, 0, full]);
+        assert_eq!(doc.layers[0].pixels.get(p + 4, p), [0; 4]);
+    }
+    doc.undo().unwrap();
+    assert_eq!(doc.layers[0].pixels.tiles.len(), 2);
+}
+
+#[test]
+fn outline_across_block_seam_matches_small_canvas() {
+    for edges in [false, true] {
+        let make = |offset: i32| {
+            let mut doc = Document::new(1200, 100);
+            for x in [2, 1100] {
+                doc.layers[0].pixels.set(x, 0, [16384; 4]);
+            }
+            for y in 0..21 {
+                for x in -8..10 {
+                    doc.layers[0].pixels.set(x + offset, y, [8192; 4]);
+                }
+            }
+            doc.outline(&[0], 4, 5, edges, [200, 0, 0]);
+            doc.layers[0].pixels.read_rect(offset - 20, 0, 40, 35)
+        };
+        assert_eq!(make(512), make(260));
+    }
+}
+
+#[test]
+fn implicit_fill_matches_explicit_canvas_mask() {
+    use paint_core::selection::Selection;
+    let all = Selection::all(129, 67);
+    for preserve in [false, true] {
+        for selected in [false, true] {
+            let make = || {
+                let mut doc = Document::new(129, 67);
+                doc.layers[0].preserve_opacity = preserve;
+                for (x, y) in [(-1, 6), (64, 0), (128, 66), (129, 66), (10, 67)] {
+                    doc.layers[0].pixels.set(x, y, [8192; 4]);
+                }
+                if selected {
+                    doc.selection.mask = paint_core::selection::rect(-1.0, 0.5, 132.0, 69.0);
+                }
+                doc
+            };
+            let mut actual = make();
+            let mut reference = make();
+            reference.fill(&[0], &all, [17, 65, 252]);
+            actual.fill_selection(&[0], [17, 65, 252]);
+            assert_eq!(actual.layers[0].pixels, reference.layers[0].pixels);
+            assert_eq!(actual.layers[0].pixels.get(129, 66), [8192; 4]);
+            actual.undo().unwrap();
+            assert_eq!(actual.layers[0].pixels, make().layers[0].pixels);
+        }
+    }
+}
+
+#[test]
+fn locked_outline_and_identical_fill_preserve_redo() {
+    let mut doc = Document::new(128, 128);
+    doc.layers[0].pixels.set(63, 63, [32768, 0, 0, 32768]);
+    doc.layers[0].preserve_opacity = true;
+    doc.insert_layer(&[1], layer::Layer::new("redo"));
+    doc.undo().unwrap();
+    assert!(doc.outline(&[0], 3, 0, true, [0, 0, 255]).is_empty());
+    assert!(doc.fill_selection(&[0], [255, 0, 0]).is_empty());
+    assert_eq!(doc.layers[0].pixels.tiles.len(), 1);
+    assert!(doc.can_redo());
+    doc.layers[0].preserve_opacity = false;
+    doc.fill_selection(&[0], [255, 0, 0]);
+    assert!(doc.fill_selection(&[0], [255, 0, 0]).is_empty());
+    assert_eq!(doc.undo_depth(), 1);
+}
+
+#[test]
+fn wand_does_not_cross_canvas_spanning_barriers() {
+    use paint_core::selection::magic_wand;
+    for vertical in [true, false] {
+        let mut pixels = paint_core::tile::ColorMap::new();
+        let xy = |a, b| if vertical { (a, b) } else { (b, a) };
+        for i in 0..260 {
+            let (x, y) = xy(135, i);
+            pixels.set(x, y, [32768; 4]);
+        }
+        for seed in [0, 130, 140, 259] {
+            let (x, y) = xy(seed, 42);
+            let mask = magic_wand(&pixels, 260, 260, x, y, 0);
+            for q in 0..260 {
+                let (x, y) = xy(q, 100);
+                assert_eq!(mask.get(x, y) != 0, q != 135 && (q < 135) == (seed < 135), "seed={seed} q={q} vertical={vertical}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gap_closing_wand_respects_both_sides_of_a_long_wall() {
+    use paint_core::selection::{checked_wand, WandOptions};
+    let mut pixels = paint_core::tile::ColorMap::new();
+    for y in 0..6000 { pixels.set(500, y, [32768; 4]); }
+    let mut clip = paint_core::tile::MaskMap::new();
+    for x in [0, 99999] { clip.set(x, 30, 32768); }
+    for gap in [0, 2] {
+        for seed in [0, 99999] {
+            let opts = WandOptions { gap, ..Default::default() };
+            let mask = checked_wand(&pixels, 100_000, 6000, seed, 30, opts, Some(&clip)).unwrap();
+            assert_eq!(mask.get(seed, 30), 32768);
+            assert_eq!(mask.get(99999 - seed, 30), 0);
+        }
+    }
+}
+
+#[test]
+fn sparse_composite_includes_shadow_and_excludes_hidden_sources() {
+    use paint_core::style::{Paint, Styles};
+    let mut doc = Document::new(100_000, 100_000);
+    let mut source = layer::Layer::new("source");
+    source.selection_source = true;
+    source.pixels.set(63, 63, [32768, 0, 0, 32768]);
+    source.styles = Some(Box::new(Styles {
+        shadow: Some((4, 4, 0, Paint { color: [0, 255, 0], opacity: 100 })),
+        stroke: None, glow: None, overlay: None,
+    }));
+    doc.layers[0].pixels.set(99_999, 99_999, [0, 0, 32768, 32768]);
+    doc.layers.push(layer::Layer::folder("group", vec![source]));
+    let picked = doc.pick_source(&[0]);
+    assert_eq!(picked.get(63, 63), [32768, 0, 0, 32768]);
+    assert_eq!(picked.get(67, 67), [0, 32768, 0, 32768]);
+    assert_eq!(picked.get(99_999, 99_999), [0; 4]);
+    let merged = doc.merged_pixels();
+    assert_eq!(merged.get(67, 67), picked.get(67, 67));
+    assert_eq!(merged.get(99_999, 99_999), [0, 0, 32768, 32768]);
+    doc.layers[1].visible = false;
+    assert!(doc.pick_source(&[0]).tiles.is_empty());
+    assert_eq!(doc.merged_pixels().tiles.len(), 1);
+}
+
+#[test]
+fn wand_on_huge_canvas_crosses_tile_edges_but_skips_isolated_paint() {
+    let mut pixels = paint_core::tile::ColorMap::new();
+    for x in 60..69 {
+        pixels.set(x, 63, [32768; 4]);
+        pixels.set(67, x, [32768; 4]);
+    }
+    pixels.set(70, 70, [32768; 4]);
+    pixels.set(99_999, 99_999, [32768; 4]);
+    let area = paint_core::selection::magic_wand(&pixels, 100_000, 100_000, 60, 63, 0);
+    assert_eq!(area.get(67, 68), 32768);
+    assert_eq!(area.get(70, 70), 0);
+    assert_eq!(area.get(99_999, 99_999), 0);
+    assert_eq!(area.tiles.len(), 3);
+}
+
+#[test]
+fn sparse_merge_and_flatten_keep_shadow_selection_and_history() {
+    use paint_core::style::{Paint, Styles};
+    for visible_only in [true, false] {
+        let mut doc = Document::new(100_000, 100_000);
+        let mut source = layer::Layer::new("source");
+        source.pixels.set(63, 63, [32768, 0, 0, 32768]);
+        source.styles = Some(Box::new(Styles {
+            shadow: Some((4, 4, 0, Paint { color: [0, 255, 0], opacity: 100 })),
+            stroke: None, glow: None, overlay: None,
+        }));
+        doc.layers[0].pixels.set(99_999, 99_999, [0, 0, 32768, 32768]);
+        doc.layers.push(layer::Layer::folder("group", vec![source]));
+        let mut hidden = layer::Layer::new("hidden");
+        hidden.visible = false;
+        hidden.pixels.set(500, 500, [32768; 4]);
+        doc.layers.push(hidden);
+        doc.selection.mask = paint_core::selection::rect(1., 1., 5., 5.);
+        let keys = if visible_only {
+            doc.merge_visible("merged").unwrap().1
+        } else {
+            doc.flatten_layers()
+        };
+        assert!(keys.len() <= 5 && keys.contains(&(1, 1)));
+        assert_eq!(doc.layers.len(), if visible_only { 2 } else { 1 });
+        let px = &doc.layers[0].pixels;
+        assert_eq!(px.get(67, 67), [0, 32768, 0, 32768]);
+        assert_eq!(px.get(500, 500), [0; 4]);
+        assert_eq!(px.get(99_999, 99_999), [0, 0, 32768, 32768]);
+        assert!(!doc.selection.is_empty());
+        assert!(doc.undo().unwrap().len() <= 5);
+        assert_eq!(doc.layers.len(), 3);
+        assert!(doc.layers[1].children.is_some());
+        assert!(doc.redo().unwrap().len() <= 5);
+        assert_eq!(doc.layers[0].pixels.get(67, 67), [0, 32768, 0, 32768]);
+    }
+}
+
+#[test]
+fn batched_linework_matches_individual_samples_and_continues() {
+    for (size, hardness, linework) in [(8., 1., true), (32., 0.5, true), (40., 1., true), (24., 1., false)] {
+        let params = BrushParams {
+            size, hardness, linework, size_by_pressure: true, ..Default::default()
+        };
+        let mut reference = Stroke::new(params);
+        let mut batched = Stroke::new(params);
+        let points = (0..6200).map(|i| InputPoint {
+            x: i as f32 * 0.25 - 70.,
+            y: 64. + (i as f32 * 0.003).sin() * 20.,
+            pressure: match i % 2000 {
+                0..=799 => 1.,
+                800..=1599 => 0.45,
+                t => (t - 1600) as f32 / 400.,
+            },
+        });
+        for p in points.clone() {
+            reference.add_point(p);
+        }
+        batched.add_path(points);
+        assert_eq!(reference.dab_count, batched.dab_count);
+        assert!(!reference.mask.tiles.is_empty());
+        assert!(reference.mask == batched.mask);
+        assert_eq!(reference.take_touched(), batched.take_touched());
+        let end = InputPoint { x: 1488., y: 70., pressure: 0.7 };
+        reference.add_point(end);
+        batched.add_point(end);
+        assert!(reference.mask == batched.mask);
+        assert_eq!(reference.take_touched(), batched.take_touched());
+    }
+}
+
+#[test]
+fn sparse_eraser_only_updates_occupied_tiles() {
+    let mut doc = Document::new(16384, 16384);
+    let key = (4, 0);
+    doc.layers[0].pixels.set(270, 32, from_rgba8([255, 80, 0, 255]));
+    let original = doc.layers[0].pixels.clone();
+    let params = BrushParams { size: 16., erase: true, ..Default::default() };
+    let mut live = LiveStroke::new(vec![0], Stroke::new(params), [0; 3]);
+    line(&mut live.stroke, (10., 32.), (200., 32.), 1.);
+    let touched = doc.live_update(&mut live);
+    assert!(doc.layers[0].pixels == original);
+    assert!(touched.is_empty());
+    live.stroke.add_point(InputPoint { x: 420., y: 32., pressure: 1. });
+    let coverage = live.stroke.mask.get(270, 32) as u32;
+    assert!(coverage > 0);
+    assert_eq!(doc.live_update(&mut live), [key]);
+    assert_eq!(doc.layers[0].pixels.tiles.len(), 1);
+    assert_eq!(doc.layers[0].pixels.get(270, 32)[3] as u32, ONE - coverage);
+    doc.live_finish(live);
+    assert_eq!(doc.undo_steps(), 1);
+    doc.undo().unwrap();
+    assert!(doc.layers[0].pixels == original);
+    let mut blank = LiveStroke::new(vec![0], Stroke::new(params), [0; 3]);
+    line(&mut blank.stroke, (10., 96.), (420., 96.), 1.);
+    assert!(doc.live_finish(blank).is_empty());
+    assert_eq!(doc.undo_steps(), 0);
+    doc.redo().unwrap();
+    assert_eq!(doc.layers[0].pixels.get(270, 32)[3] as u32, ONE - coverage);
+}
+
+#[test]
+#[ignore = "manual sparse eraser memory and preview benchmark"]
+fn sparse_eraser_probe() {
+    use paint_core::stabilizer::{Level, Stabilizer};
+    for side in [2048, 8192, 16384] {
+        let mut doc = Document::new(side, side);
+        for level in [Level::Plain(0), Level::Plain(100), Level::S(7)] {
+            let mut smoother = Stabilizer::with_level(level);
+            let params = BrushParams { size: 128., erase: true, ..Default::default() };
+            let mut live = LiveStroke::new(vec![0], Stroke::new(params), [0; 3]);
+            for i in 0..=32 {
+                let x = 80. + (side as f32 - 160.) * i as f32 / 32.;
+                live.stroke.add_point(smoother.push(InputPoint { x, y: 128., pressure: 1. }));
+            }
+            for p in smoother.finish() {
+                live.stroke.add_point(p);
+            }
+            let start = std::time::Instant::now();
+            let keys = doc.live_update(&mut live);
+            eprintln!("{side} {level:?} update {:?} tiles {} invalidated {}", start.elapsed(), doc.layers[0].pixels.tiles.len(), keys.len());
+            assert!(keys.is_empty() && doc.layers[0].pixels.tiles.is_empty());
+            doc.live_finish(live);
+            assert!(doc.layers[0].pixels.tiles.is_empty());
+            assert!(!doc.can_undo());
+        }
+    }
+}
+
+#[test]
+fn sparse_layer_turn_preserves_mask_selection_and_history() {
+    use paint_core::layer::LayerMask;
+    let n = 100_000;
+    let last = n - 1;
+    for selected in [false, true] {
+        for (rotation, direction, x, y) in [
+            (true, true, last, 0), (true, false, 0, last),
+            (false, true, last, 0), (false, false, 0, last),
+        ] {
+            let mut doc = Document::new(n as u32, n as u32);
+            let p = [2345, 123, 0, 32001];
+            doc.layers[0].pixels.set(0, 0, p);
+            doc.layers[0].pixels.set(last, last, [0, 0, 0, 999]);
+            let mut hide = paint_core::tile::MaskMap::new();
+            hide.set(0, 0, 12345);
+            doc.layers[0].mask = Some(LayerMask { hide, flags: [1, 1, 1, 0] });
+            if selected {
+                doc.selection.mask.set(0, 0, 32768);
+                doc.selection.mask.set(last, last, 16384);
+            }
+            if rotation {
+                doc.rotate_layer(&[0], direction);
+            } else {
+                doc.flip_layer(&[0], direction);
+            }
+            let check = |doc: &Document, x, y| {
+                assert_eq!(doc.layers[0].pixels.get(x, y), p);
+                assert_eq!(doc.layers[0].mask.as_ref().unwrap().hide.get(x, y), 12345);
+                assert_eq!(doc.selection.mask.get(x, y), if selected { 32768 } else { 0 });
+            };
+            check(&doc, x, y);
+            assert_eq!(doc.layers[0].pixels.get(0, 0), [0; 4]);
+            assert_eq!(doc.undo_steps(), 1);
+            doc.undo().unwrap();
+            check(&doc, 0, 0);
+            doc.redo().unwrap();
+            check(&doc, x, y);
+        }
+    }
+}
+
+#[test]
+fn sparse_layer_turn_keeps_feathered_pixels_on_axis() {
+    for rotate in [true, false] {
+        let mut doc = Document::new(5, 5);
+        let p = [12000, 10000, 1111, 32768];
+        doc.layers[0].pixels.set(2, 2, p);
+        let mut hide = paint_core::tile::MaskMap::new();
+        hide.set(2, 2, 16384);
+        doc.layers[0].mask = Some(paint_core::layer::LayerMask { hide, flags: [1; 4] });
+        doc.selection.mask.set(2, 2, 16384);
+        doc.selection.mask.set(1, 1, 32768);
+        doc.selection.mask.set(3, 3, 32768);
+        if rotate { doc.rotate_layer(&[0], true); } else { doc.flip_layer(&[0], true); }
+        assert_eq!(doc.layers[0].pixels.get(2, 2), p);
+        assert_eq!(doc.layers[0].mask.as_ref().unwrap().hide.get(2, 2), 16384);
+    }
+}
+
+#[test]
+fn pass_through_folder_mask_scales_only_the_group_contribution() {
+    let mut doc = Document::new(129, 1);
+    let mut base = Layer::new("Backdrop");
+    let mut ink = Layer::new("Multiply");
+    ink.mode = BlendMode::Multiply;
+    for x in [63, 64, 128] {
+        base.pixels.set(x, 0, from_rgba8([200, 100, 50, 255]));
+        ink.pixels.set(x, 0, from_rgba8([0, 255, 255, 255]));
+    }
+    let mut group = Layer::folder("Through", vec![ink]);
+    group.pass_through = true;
+    group.opacity = 0.5;
+    let mut hide = tile::MaskMap::new();
+    hide.set(63, 0, 0x4000);
+    hide.set(64, 0, 0x2000);
+    group.mask = Some(layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+    doc.layers = vec![base, group];
+    let flat = doc.flatten();
+    for (x, red) in [(63usize, 200), (64, 150), (128, 100)] {
+        let tile = doc.render_tile(((x / 64) as i32, 0));
+        let start = (x % 64) * 4;
+        assert_eq!(&tile[start..start + 4], &[red, 100, 50, 255]);
+        assert_eq!(&flat[x * 4..x * 4 + 4], &[red, 100, 50, 255]);
+    }
+    doc.layers.remove(0);
+    let clear = doc.flatten_clear();
+    assert_eq!([clear[63 * 4 + 3], clear[64 * 4 + 3], clear[128 * 4 + 3]], [0, 64, 128]);
 }

@@ -4,6 +4,9 @@
 use std::cell::Cell;
 
 mod assets;
+mod figures;
+mod canvas_edit;
+use canvas_edit::CanvasEdit;
 #[cfg(target_os = "android")]
 mod android;
 mod menu_icons;
@@ -27,6 +30,7 @@ mod recording;
 mod stages;
 mod recovery;
 mod scene3d;
+mod model_convert;
 mod actions;
 mod gpu_3d;
 mod gpu_composite;
@@ -141,6 +145,73 @@ impl FingerMode {
     }
 }
 
+fn safe_ui_rect(ctx: &egui::Context) -> Rect {
+    ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("safe_ui_rect")))
+        .unwrap_or_else(|| ctx.screen_rect()).shrink(5.0)
+}
+
+// Имена файлов, слоёв и команд могут быть длиннее экрана. Заголовок egui
+// задаёт минимальную ширину окна, поэтому ограничиваем его до построения окна.
+fn mobile_title(ctx: &egui::Context, text: &str) -> String {
+    if !cfg!(target_os = "android") && layout_class(ctx) != LayoutClass::Phone {
+        return text.to_owned();
+    }
+    let room = (safe_ui_rect(ctx).width() - 110.0).max(32.0);
+    let font = egui::TextStyle::Heading.resolve(&ctx.style());
+    ctx.fonts(|fonts| {
+        let mut title = String::new();
+        let mut width = fonts.glyph_width(&font, '…');
+        for ch in text.chars() {
+            width += fonts.glyph_width(&font, ch);
+            if width > room || ch == '\n' {
+                title.push('…');
+                break;
+            }
+            title.push(ch);
+        }
+        title
+    })
+}
+
+// Keep destructive actions and Cancel outside the scrolling filename or path.
+fn confirmation_details(ui: &mut egui::Ui, text: String) {
+    let height = (safe_ui_rect(ui.ctx()).height() * 0.32).min(220.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
+
+trait FittedWindow {
+    fn show_fitted<R>(self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui) -> R)
+        -> Option<egui::InnerResponse<Option<R>>>;
+}
+
+impl FittedWindow for egui::Window<'_> {
+    fn show_fitted<R>(self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui) -> R)
+        -> Option<egui::InnerResponse<Option<R>>> {
+        if !cfg!(target_os = "android") && layout_class(ctx) != LayoutClass::Phone {
+            return self.show(ctx, body);
+        }
+        // Оставляем место под заголовок, рамку и системную навигацию.
+        // Прокрутка снаружи страхует фиксированные сетки и длинные переводы.
+        let safe = safe_ui_rect(ctx);
+        let limit = (safe.size() - Vec2::new(18.0, 58.0)).max(Vec2::splat(48.0));
+        let result = self.constrain_to(safe).max_size(limit).show(ctx, |ui| {
+            ui.set_max_size(limit);
+            egui::ScrollArea::both().id_salt("dialog_viewport")
+                .max_width(limit.x).max_height(limit.y)
+                .min_scrolled_width(32.0).min_scrolled_height(32.0)
+                .show(ui, body).inner
+        });
+        // После поворота egui может ещё один проход использовать старый размер.
+        if result.as_ref().is_some_and(|win| !safe.expand(1.0).contains_rect(win.response.rect)) {
+            ctx.request_discard("mobile window resize");
+        }
+        result
+    }
+}
+
+
 /// Filter egui-winit touch emulation events for Android.
 ///
 /// The owner is the original `(TouchDeviceId, TouchId)` pair, captured before
@@ -159,7 +230,8 @@ fn filter_android_touch_events(
     let mut drop_moves = false;
     let mut skip_pen_end_gone = false;
     let mut cancel_finger_stroke = false;
-    for mut event in events {
+    let mut events = events.into_iter().peekable();
+    while let Some(mut event) = events.next() {
         let mut inject_release = None;
         match &mut event {
             egui::Event::Touch { device_id, id, force, phase, pos } => {
@@ -183,6 +255,15 @@ fn filter_android_touch_events(
                             // next hover move restores the brush cursor in
                             // place, without flashing the system arrow.
                             skip_pen_end_gone = is_pen;
+                            // Without a cached position winit only emits Gone.
+                            match events.peek_mut() {
+                                Some(egui::Event::PointerGone) => inject_release = Some(*pos),
+                                // The cached mouse position may lag the final touch.
+                                Some(egui::Event::PointerButton {
+                                    button: egui::PointerButton::Primary, pressed: false, pos: p, ..
+                                }) => *p = *pos,
+                                _ => {}
+                            }
                         }
                     }
                     egui::TouchPhase::Cancel => {
@@ -378,6 +459,7 @@ fn save_target(input: &str) -> PathBuf {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
+    Figures,
     /// Кисть из сетки инструментов слоя (`PaintApp::brush`).
     Brush,
     Hand,
@@ -416,8 +498,35 @@ struct TextEditing {
     orig: Option<(Option<paint_core::layer::VectorData>, paint_core::tile::ColorMap)>,
     /// Остальное из файла (флаги, матрица) — сохраняется как было.
     base: Option<paint_formats::sai2_text::TextLayer>,
+    original_text: Option<paint_formats::sai2_text::TextLayer>,
     /// Текст или настройки менялись.
     changed: bool,
+}
+
+impl TextEditing {
+    // At a boundary insert in the preceding run, delete from the next one.
+    fn edit_character(&mut self, at: usize, insert: Option<&str>) {
+        if let Some(base) = &mut self.base {
+            let mut offset = at;
+            for run in &mut base.runs {
+                let len = run.text.len();
+                if offset < len || (offset == len && insert.is_some()) {
+                    if let Some(t) = insert {
+                        run.text.insert_str(offset, t);
+                    } else {
+                        run.text.remove(offset);
+                    }
+                    break;
+                }
+                offset -= len;
+            }
+        }
+        if let Some(t) = insert {
+            self.text.insert_str(at, t);
+        } else {
+            self.text.remove(at);
+        }
+    }
 }
 
 /// Перевод координат между экраном и холстом с учётом масштаба, поворота и зеркала вида.
@@ -496,6 +605,7 @@ enum ShapeTool {
 /// Идёт правка кривых слоя контура: рабочая копия кривых, исходные кривые и пиксели (для
 /// отмены одной записью), захваченный узел.
 struct LineEdit {
+    uid: u64,
     path: Vec<usize>,
     shapes: Vec<paint_formats::sai2_vector::Shape>,
     orig_pixels: Option<paint_core::tile::ColorMap>,
@@ -967,7 +1077,7 @@ impl ScratchPad {
 /// Холст во вкладке, пока он не активен (у активного эти поля — в `PaintApp`).
 struct Tab {
     last_end: Option<InputPoint>,
-    line_plot: Option<(Vec<usize>, Vec<[f64; 2]>)>,
+    line_plot: Option<(u64, Vec<[f64; 2]>)>,
     cp_sel: Option<CpSelection>,
     mask_edit: bool,
     canvas: recovery::Canvas,
@@ -1083,8 +1193,11 @@ impl Default for WindowOpts {
 
 /// Окно «Обводка…» слоя (как в SAI 2017): ширина 1–25, внутри / по центру / снаружи.
 struct OutlineDialog {
+    uid: u64,
     path: Vec<usize>,
-    original: paint_core::tile::ColorMap,
+    shown: Option<paint_core::tile::ColorMap>,
+    color: Color32,
+    mark: u64,
     width: u32,
     /// 0 — внутри, 1 — по центру, 2 — снаружи.
     position: u8,
@@ -1109,7 +1222,8 @@ struct GrowDialog {
     grow: bool,
     n: u32,
     preview: bool,
-    original: paint_core::selection::Selection,
+    shown: Option<paint_core::selection::Selection>,
+    mark: u64,
     dirty: bool,
 }
 
@@ -1183,7 +1297,7 @@ struct LibWindow {
     separate: bool,
     on_top: bool,
     rename: Option<String>,
-    tag: String,
+    tag: Option<String>,
     delete_set: Option<String>,
     /// Когда окно открылось: первые полторы секунды оно поднимается наверх (главное окно при
     /// запуске появляется позже и иначе закрывает его).
@@ -1192,7 +1306,7 @@ struct LibWindow {
 
 impl Default for LibWindow {
     fn default() -> Self {
-        Self { open: false, filter: library::Filter::All, search: String::new(), card: 150.0, list: false, sel: None, separate: true, on_top: false, rename: None, tag: String::new(), delete_set: None, shown: None }
+        Self { open: false, filter: library::Filter::All, search: String::new(), card: 150.0, list: false, sel: None, separate: true, on_top: false, rename: None, tag: None, delete_set: None, shown: None }
     }
 }
 
@@ -1497,6 +1611,7 @@ impl MaskStroke {
 }
 
 struct MoveDrag {
+    uid: u64,
     others: Vec<MoveDrag>,
     path: Vec<usize>,
     start: Vec2,
@@ -1718,6 +1833,42 @@ const SUB: i32 = DT / TILE;
 /// вида выбрасываются.
 const DISPLAY_BUDGET: usize = 1536;
 
+type BrushSnapshot = Vec<(paint_brush::Brush, String)>;
+
+enum ConfirmWrite {
+    Canvas(u64, files::Ask),
+    Brushes(BrushSnapshot),
+}
+
+struct FileRequest {
+    owner: u64,
+    pending: files::Pending,
+    layer: Option<u64>,
+    brushes: BrushSnapshot,
+}
+
+#[derive(Default)]
+struct StudioBrushFiles {
+    stamp: Option<std::time::SystemTime>,
+    files: HashMap<PathBuf, (std::time::SystemTime, u64)>,
+}
+
+impl StudioBrushFiles {
+    fn snapshot(dir: &std::path::Path) -> std::io::Result<Self> {
+        let stamp = std::fs::metadata(dir.join(".changed")).and_then(|m| m.modified()).ok();
+        let mut files = HashMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if !path.extension().is_some_and(|x| x == "gsbrush") { continue; }
+            let Ok(meta) = path.symlink_metadata() else { continue };
+            if meta.is_file() {
+                files.insert(path, (meta.modified()?, meta.len()));
+            }
+        }
+        Ok(Self { stamp, files })
+    }
+}
+
 struct PaintApp {
     doc: Document,
     file: Option<PathBuf>,
@@ -1729,13 +1880,13 @@ struct PaintApp {
     grain_names: Option<GrainNames>,
     /// Кисти из мастерской (`brushes/dev/`): когда смотрели и время отметки `.changed`.
     dev_checked: Instant,
-    dev_stamp: Option<std::time::SystemTime>,
+    dev_brushes: StudioBrushFiles,
     /// Плагины: установленные, ошибки загрузки, отметка `plugins/dev/.changed`.
     plugins: Vec<plugins::Installed>,
     plugin_errors: Vec<String>,
     plugins_stamp: Option<std::time::SystemTime>,
     /// Окно параметров команды: плагин, команда, значения.
-    plugin_ask: Option<PluginAsk>,
+    plugin_ask: Option<(u64, PluginAsk)>,
     /// Окно установки: проверенный пакет и путь к нему.
     plugin_install: Option<(paint_plugin::Plugin, PathBuf)>,
     show_plugins: bool,
@@ -1753,6 +1904,7 @@ struct PaintApp {
     rec_export: Option<recording::ExportDialog>,
     rec_job: Option<recording::Job>,
     /// Правка выбранного слоя 3D и видно ли окно «3D».
+    convert_3d: model_convert::Converter,
     s3d: Option<scene3d::Edit3d>,
     show_3d: bool,
     /// Окно «Стиль и коррекция слоя».
@@ -1772,9 +1924,16 @@ struct PaintApp {
     /// Стыкуемые панели рисуются, а дерево вкладок вынуто: сохранение настроек — отложить.
     panels_busy: std::cell::Cell<bool>,
     save_later: std::cell::Cell<bool>,
+    settings_error: std::cell::RefCell<Option<String>>,
+    settings_warning: std::cell::Cell<bool>,
+    chosen_language: Option<&'static str>,
     /// Телефон: холст-первым — один раз на запуск закрываем боковые панели (флаг не
     /// персистится, действует на каждый запуск; заново открыть можно меню «Вид»).
     phone_canvas_first: bool,
+    mobile_more: bool,
+    mobile_menu_open: bool,
+    mobile_menu_press: bool,
+    mobile_brush: Option<usize>,
     /// Окно «Марионетка» и булавки на холсте.
     puppet: puppet_ui::PuppetUi,
     s3d_mode: scene3d::MouseMode,
@@ -1815,6 +1974,7 @@ struct PaintApp {
     /// Наборы образцов (SAI 2020+): имя и цвета; текущий набор — в `swatches`.
     swatch_sets: Vec<(String, Vec<Option<Color32>>)>,
     swatch_set: usize,
+    phone_swatches_pending: bool,
     /// Окно «Менеджер ресурсов».
     assets: Option<AssetsWindow>,
     /// Группы ресурсов: «вид/имя» → группа.
@@ -1941,7 +2101,7 @@ struct PaintApp {
     /// В открытом файле были слои контура или фигур (их кривые при сохранении станут растром).
     had_vectors: bool,
     show_save_as: Option<u64>,
-    confirm_write: Option<(u64, files::Ask, PathBuf)>,
+    confirm_write: Option<(ConfirmWrite, PathBuf)>,
     /// Выход: окно вопроса, сохранение по очереди (какой холст ждём), выход разрешён.
     exit_ask: bool,
     exit_saving: bool,
@@ -1982,7 +2142,7 @@ struct PaintApp {
     text_edit: Option<TextEditing>,
     font_filter: String,
     /// Системное окно «Открыть» / «Сохранить», ждущее ответа.
-    file_dialog: Option<(u64, files::Pending)>,
+    file_dialog: Option<FileRequest>,
     /// Для окон, которые открываются не из кадра (клавиши, «Сохранить»).
     ctx: Option<egui::Context>,
     save_path: String,
@@ -2046,7 +2206,7 @@ struct PaintApp {
     /// Где лежало последнее скопированное у нас (x, y, ширина, высота) — вставка на то же место.
     clip_own: Option<(i32, i32, u32, u32)>,
     /// Окно «Свойства слоя»: слой и новое имя.
-    layer_props: Option<(Vec<usize>, String)>,
+    layer_props: Option<(u64, Vec<usize>, String)>,
     /// Окно «Свойства» инструмента сетки: номер, имя, вторая строка.
     tool_props: Option<(usize, String, String, Option<keys::Binding>)>,
     /// Окно «Свойства» инструмента ждёт клавишу.
@@ -2080,9 +2240,11 @@ struct PaintApp {
     sel_stroke: Option<(Stroke, Vec<Vec2>)>,
     /// Мазок пера на слое контура: точки с нажимом (станут кривой при отрыве пера).
     line_stroke: Option<Vec<paint_core::vectorize::StrokePoint>>,
+    vector_drag_uid: Option<u64>,
     line_tool: LineTool,
     line_edit: Option<LineEdit>,
     /// Вид фигуры и фигура, которую сейчас тянут (углы рамки на холсте).
+    figures: figures::Figures,
     shape_kind: paint_formats::linework::ShapeKind,
     shape_drag: Option<(Vec2, Vec2)>,
     shape_tool: ShapeTool,
@@ -2090,7 +2252,7 @@ struct PaintApp {
     shape_node: Option<((usize, usize, usize), Vec<paint_formats::sai2_vector::Shape>)>,
     shape_moved: bool,
     /// Точки «Линии» и «Кривой» по щелчкам и слой, на котором их ставят.
-    line_plot: Option<(Vec<usize>, Vec<[f64; 2]>)>,
+    line_plot: Option<(u64, Vec<[f64; 2]>)>,
     /// Какой кисти уже применён её `line_tool`.
     line_tool_brush: usize,
     /// Диалог «Изменить разрешение» / «Изменить размер»: новые размеры, сохранять пропорции,
@@ -2159,10 +2321,9 @@ struct PaintApp {
     /// Где открыта палитра (правый щелчок на десктопе или long-press на мобильном) и в каком кадре.
     popup_at: Option<Pos2>,
     popup_frame: u64,
-    /// Детектор long-press (план @58): начало неподвижного удержания, позиция, открыто ли уже меню.
+    /// Детектор long-press (план @58): начало неподвижного удержания и позиция.
     lp_start: Option<std::time::Instant>,
     lp_pos: Pos2,
-    lp_fired: bool,
     /// Симметрия: 0 — нет, 1 — ось по вертикали (лево ↔ право), 2 — по горизонтали, 3 — обе.
     symmetry: u8,
     /// Симметрия по кругу (`symmetry == 4`): частей 1–20, с отражением, угол первой оси (°),
@@ -2207,7 +2368,9 @@ impl PaintApp {
             paper_names: None,
             grain_names: None,
             dev_checked: Instant::now(),
-            dev_stamp: None,
+            dev_brushes: settings::dir()
+                .and_then(|d| StudioBrushFiles::snapshot(&d.join("brushes/dev")).ok())
+                .unwrap_or_default(),
             plugins: Vec::new(),
             plugin_errors: Vec::new(),
             plugins_stamp: None,
@@ -2223,6 +2386,7 @@ impl PaintApp {
             rec: None,
             rec_export: None,
             rec_job: None,
+            convert_3d: Default::default(),
             s3d: None,
             show_3d: false,
             show_style: false,
@@ -2235,7 +2399,14 @@ impl PaintApp {
             dock_windows: Vec::new(),
             panels_busy: Default::default(),
             save_later: Default::default(),
+            settings_error: Default::default(),
+            settings_warning: Default::default(),
+            chosen_language: None,
             phone_canvas_first: false,
+            mobile_more: false,
+            mobile_menu_open: false,
+            mobile_menu_press: false,
+            mobile_brush: None,
             puppet: Default::default(),
             s3d_mode: scene3d::MouseMode::Camera,
             layer_drag: None,
@@ -2258,6 +2429,7 @@ impl PaintApp {
             swatches: vec![None; SWATCHES],
             swatch_sets: vec![(String::from(tr("Образцы")), vec![None; SWATCHES])],
             swatch_set: 0,
+            phone_swatches_pending: true,
             assets: None,
             asset_groups: Default::default(),
             recent_colors: Vec::new(),
@@ -2432,8 +2604,10 @@ impl PaintApp {
             sel_tint: Default::default(),
             sel_stroke: None,
             line_stroke: None,
+            vector_drag_uid: None,
             line_tool: LineTool::Pen,
             line_edit: None,
+            figures: Default::default(),
             shape_kind: paint_formats::linework::ShapeKind::Rectangle,
             shape_drag: None,
             shape_tool: ShapeTool::Template,
@@ -2485,7 +2659,6 @@ impl PaintApp {
             popup_frame: 0,
             lp_start: None,
             lp_pos: Pos2::ZERO,
-            lp_fired: false,
             symmetry: 0,
             sym_n: 6,
             sym_mirror: true,
@@ -2648,11 +2821,15 @@ app.open_canvas_dialog(d == "resolution")
         #[cfg(not(test))]
         paint_core::paper::set_user_dir(settings::dir());
         self.reload_plugins();
-        let s = settings::Settings::load();
+        self.apply_settings(settings::Settings::load());
+    }
+
+    fn apply_settings(&mut self, s: settings::Settings) {
         // свой список инструментов сетки (без него — сетка по умолчанию)
-        if let Some(n) = s.f32("tools.count").map(|v| v as usize).filter(|&n| n > 0 && n < 1000) {
+        if let Some(n) = s.str("tools.count").and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
+            // Stop at the first missing entry. Never allocate from a file count alone.
             let tools: Vec<BrushTool> = (0..n)
-                .filter_map(|i| {
+                .map_while(|i| {
                     let mut t = ToolKind::from_key(s.str(&format!("tool.{i}.kind"))?)?.new_tool();
                     t.custom = s.str(&format!("tool.{i}.name")).filter(|v| !v.is_empty()).map(str::to_string);
                     t.extra = s.str(&format!("tool.{i}.extra")).unwrap_or("").to_string();
@@ -2668,14 +2845,27 @@ app.open_canvas_dialog(d == "resolution")
                 self.tool_groups = vec![String::from(tr("Основные"))];
             }
         }
-        if let Some(n) = s.f32("tool_groups.count").map(|v| v as usize).filter(|&n| (1..=64).contains(&n)) {
-            self.tool_groups = (0..n).map(|g| s.str(&format!("tool_groups.{g}")).unwrap_or("").to_string()).collect();
+        // Sparse lists may have gaps and stale keys past their saved length.
+        let stored_indices = |prefix: &str, count: usize| {
+            s.prefixed(prefix).into_iter().filter_map(|(key, _)| {
+                let index = key.split_once('.').map_or(key.as_str(), |(i, _)| i);
+                index.parse::<usize>().ok().filter(|&i| i < count)
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let groups = s.str("tool_groups.count").and_then(|v| v.parse().ok())
+            .map(|n| stored_indices("tool_groups.", n)).unwrap_or_default();
+        let indices: Vec<_> = groups.into_iter().collect();
+        if !indices.is_empty() {
+            self.tool_groups = indices.iter().map(|g| s.str(&format!("tool_groups.{g}")).unwrap_or("").to_string()).collect();
         }
-        let ng = self.tool_groups.len();
+        let last = self.tool_groups.len() - 1;
+        let group_index = |index| {
+            if indices.is_empty() { index } else { indices.partition_point(|&i| i < index) }.min(last)
+        };
         for b in self.brushes.iter_mut() {
-            b.group = b.group.min(ng - 1);
+            b.group = group_index(b.group);
         }
-        self.tool_group = s.f32("tool_group").map_or(0, |v| v as usize).min(ng - 1);
+        self.tool_group = group_index(s.str("tool_group").and_then(|v| v.parse().ok()).unwrap_or(0));
         for (i, b) in self.brushes.iter_mut().enumerate() {
             read_tool(b, &s, &format!("brush.{i}."));
             if s.bool(&format!("brush.{i}.has_reserved")) == Some(true) {
@@ -2802,7 +2992,13 @@ app.open_canvas_dialog(d == "resolution")
         paint_core::history_disk::set_ram_budget(self.opts.history_mb as usize * (1 << 20));
         s.read_bool("layers_right", &mut self.win.layers_right);
         s.read_bool("dock_ui", &mut self.win.dock);
-        self.dock = s.str("dock_layout").and_then(dock::parse).unwrap_or_else(|| dock::default_layout(self.win.tools_right, self.win.layers_right));
+        if let Some(saved) = s.str("dock_layout").and_then(dock::parse) {
+            self.dock = saved.dock;
+            self.dock_windows = saved.windows;
+        } else {
+            self.dock = dock::default_layout(self.win.tools_right, self.win.layers_right);
+            self.dock_windows.clear();
+        }
         self.dock_saved = self.dock_text();
         s.read_bool("size_from_min", &mut self.size_from_min);
         s.read_bool("dot_cursor", &mut self.win.dot_cursor);
@@ -2821,8 +3017,8 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.f32("swatch_size") {
             self.win.swatch_size = (v as u8).min(2);
         }
-        if let Some(n) = s.f32("canvas_preset.count").map(|v| v as usize).filter(|&n| n <= 200) {
-            self.canvas_presets = (0..n)
+        if let Some(n) = s.str("canvas_preset.count").and_then(|v| v.parse().ok()) {
+            self.canvas_presets = stored_indices("canvas_preset.", n).into_iter()
                 .filter_map(|i| {
                     let v = s.str(&format!("canvas_preset.{i}"))?;
                     let mut it = v.rsplitn(3, '|');
@@ -2889,38 +3085,52 @@ app.open_canvas_dialog(d == "resolution")
         for (i, c) in self.swatches.iter_mut().enumerate() {
             *c = s.str(&format!("swatch.{i}")).and_then(hex);
         }
-        if let Some(n) = s.f32("swatch_set.count").map(|v| v as usize).filter(|&n| (1..=100).contains(&n)) {
-            self.swatch_sets = (0..n)
-                .map(|k| {
-                    let name = s.str(&format!("swatch_set.{k}.name")).unwrap_or("").to_string();
-                    let mut cols: Vec<Option<Color32>> = s.str(&format!("swatch_set.{k}.colors")).unwrap_or("").split(',').map(hex).collect();
-                    cols.resize(SWATCHES, None);
-                    (name, cols)
-                })
-                .collect();
-            self.swatch_set = s.f32("swatch_set.cur").map_or(0, |v| v as usize).min(n - 1);
+        self.phone_swatches_pending = self.swatches.iter().all(Option::is_none);
+        if let Some(n) = s.str("swatch_set.count").and_then(|v| v.parse().ok()) {
+            let stored = stored_indices("swatch_set.", n);
+            if !stored.is_empty() {
+                self.phone_swatches_pending = false;
+                let selected = s.str("swatch_set.cur").and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.swatch_set = stored.range(..selected).count().min(stored.len() - 1);
+                let active = *stored.iter().nth(self.swatch_set).unwrap();
+                // Old swatch.N keys mirror the last selection, which may no longer exist.
+                let has_colors = s.str(&format!("swatch_set.{active}.colors")).is_some();
+                self.swatch_sets = stored.into_iter()
+                    .map(|k| {
+                        let name = s.str(&format!("swatch_set.{k}.name")).unwrap_or("").to_string();
+                        let mut cols: Vec<Option<Color32>> = s.str(&format!("swatch_set.{k}.colors")).unwrap_or("").split(',').map(hex).collect();
+                        cols.resize(SWATCHES, None);
+                        (name, cols)
+                    })
+                    .collect();
+                if has_colors {
+                    self.swatches.clone_from(&self.swatch_sets[self.swatch_set].1);
+                }
+            }
         }
         self.swatch_sets[self.swatch_set].1 = self.swatches.clone();
-        for (k, v) in s.prefixed("asset_group.") {
-            self.asset_groups.insert(k, v);
-        }
+        self.asset_groups = s.prefixed("asset_group.").into_iter().collect();
         if let Some(p) = s.str("paper_dir") {
             self.paper_dir = p.to_string();
             self.set_paper_dir();
         }
     }
 
-    /// За один проход записать все изменённые холсты, в том числе фоновые.
-    fn autosave(&mut self) {
-        if let Some(job) = &self.recovery_job {
-            if !job.is_finished() {
-                return;
-            }
-            let errors = self.recovery_job.take().unwrap().join().unwrap_or_else(|_| vec!["autosave".into()]);
+    fn wait_for_recovery(&mut self) {
+        if let Some(job) = self.recovery_job.take() {
+            let errors = job.join().unwrap_or_else(|_| vec!["autosave".into()]);
             if !errors.is_empty() {
                 self.status = errors.join("\n");
             }
         }
+    }
+
+    /// За один проход записать все изменённые холсты, в том числе фоновые.
+    fn autosave(&mut self) {
+        if self.recovery_job.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        self.wait_for_recovery();
         if !self.any_dirty() {
             return;
         }
@@ -2928,42 +3138,75 @@ app.open_canvas_dialog(d == "resolution")
         static AUTOSAVE_ENV_SECS: OnceLock<Option<u64>> = OnceLock::new();
         let env_secs = *AUTOSAVE_ENV_SECS.get_or_init(|| std::env::var("PAINT_AUTOSAVE_SECS").ok().and_then(|v| v.parse().ok()));
         let every = env_secs.unwrap_or(self.opts.recovery_min.max(1) as u64 * 60);
-        let interval = Duration::from_secs(every);
+        self.schedule_recovery(Duration::from_secs(every), settings::dir);
+    }
+
+    fn schedule_recovery(&mut self, interval: Duration, directory: impl FnOnce() -> Option<PathBuf>) {
         if let Some(wait) = interval.checked_sub(self.recovery_at.elapsed()) {
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint_after(wait);
             }
+            // A busy canvas missed the previous batch. Give it its own
+            // catch-up write without shifting the next regular deadline.
+            if !(self.canvas.deferred && self.active_dirty() && !self.recovery_busy()
+                || self.tabs.iter().flatten().any(|t| t.dirty && t.canvas.deferred)) {
+                return;
+            }
+            if let Some(dir) = directory() {
+                self.capture_recovery(&dir, wait, true);
+            }
             return;
         }
-        if let Some(dir) = settings::dir() {
+        if let Some(dir) = directory() {
             self.autosave_to(&dir, interval);
         }
     }
 
+    fn recovery_busy(&self) -> bool {
+        self.stroke_in_progress() || self.transform.is_some() || self.filter.is_some()
+            || self.move_drag.is_some() || self.gradient.is_some() || self.scene_pending()
+    }
+
     fn autosave_to(&mut self, dir: &std::path::Path, interval: Duration) {
-        let scene_busy = self.scene_pending();
+        self.capture_recovery(dir, interval, false);
+    }
+
+    fn capture_recovery(&mut self, dir: &std::path::Path, interval: Duration, deferred_only: bool) {
         let active_dirty = self.active_dirty();
+        let busy = self.recovery_busy();
         let mut copies = Vec::new();
-        let mut capture = |state: &mut recovery::Canvas, original: Option<&std::path::Path>, doc: &Document| {
+        let empty_text = self.text_edit.as_ref().filter(|e| e.text.is_empty())
+            .and_then(|e| self.text_target(e).map(|path| (path, e)));
+        let mut capture = |state: &mut recovery::Canvas, original: Option<&std::path::Path>, doc: &Document, active: bool| {
+            if deferred_only && !state.deferred {
+                return;
+            }
+            state.deferred = false;
             match recovery::snapshot(dir, state, original, doc) {
-                Ok(copy) => copies.push(copy),
+                Ok((slot, mut snapshot)) => {
+                    if let Some((path, edit)) = empty_text.as_ref().filter(|_| active) {
+                        if edit.created {
+                            snapshot.remove_layer_quiet(path);
+                        } else if let Some((v, px)) = edit.orig.clone() {
+                            snapshot.set_vector_quiet(path, v, px);
+                        }
+                    }
+                    copies.push((slot, snapshot));
+                }
                 Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&dir.display(), &e]),
             }
         };
-        let busy = self.live.is_some() || self.transform.is_some() || self.filter.is_some()
-            || self.move_drag.is_some() || self.gradient.is_some() || self.mask_stroke.is_some()
-            || self.line_stroke.is_some() || self.sel_stroke.is_some();
-        let busy = busy || scene_busy;
-        if active_dirty && !busy {
-            capture(&mut self.canvas, self.file.as_deref(), &self.doc);
+        if active_dirty && busy {
+            self.canvas.deferred = true;
+        } else if active_dirty {
+            capture(&mut self.canvas, self.file.as_deref(), &self.doc, true);
         }
         for t in self.tabs.iter_mut().flatten().filter(|t| t.dirty) {
-            capture(&mut t.canvas, t.file.as_deref(), &t.doc);
+            capture(&mut t.canvas, t.file.as_deref(), &t.doc, false);
         }
-        if copies.is_empty() && busy {
-            return;
+        if !deferred_only {
+            self.recovery_at = Instant::now();
         }
-        self.recovery_at = Instant::now();
         let ctx = self.ctx.clone();
         if let Some(ctx) = &ctx {
             ctx.request_repaint_after(interval);
@@ -2987,39 +3230,21 @@ app.open_canvas_dialog(d == "resolution")
     /// Сохранить копию при уходе приложения в фон (потеря фокуса на Android).
     /// В отличие от `on_exit` слоты не удаляются: если процесс убьют, копия останется.
     fn save_on_pause(&mut self) {
+        self.save_on_pause_in(settings::dir);
+    }
+
+    fn save_on_pause_in(&mut self, directory: impl FnOnce() -> Option<PathBuf>) {
         self.finish_pending_scene();
         let dirty = self.any_dirty();
         if !dirty {
             return;
         }
-        // Не оставляем недописанный штрих/правку: снимок должен быть цельным.
-        if self.live.is_some() {
-            self.end_stroke();
-        }
-        if self.text_edit.is_some() {
-            self.finish_text(true);
-        }
-        if self.filter.is_some() {
-            self.finish_filter(true);
-        }
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
-        if self.gradient.is_some() {
-            self.finish_gradient(true);
-        }
-        if self.move_drag.is_some() {
-            self.end_move();
-        }
-        if let Some(job) = self.recovery_job.take() {
-            let _ = job.join();
-        }
-        if let Some(dir) = settings::dir() {
+        self.finish_drawing_for_write();
+        self.wait_for_recovery();
+        if let Some(dir) = directory() {
             self.autosave_to(&dir, Duration::from_secs(1));
             // Пауза — последний шанс: запись должна завершиться до возврата в Android.
-            if let Some(job) = self.recovery_job.take() {
-                let _ = job.join();
-            }
+            self.wait_for_recovery();
         }
     }
 
@@ -3063,6 +3288,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.notes = loaded.warnings;
                 self.file = (!slot.original.is_empty()).then(|| PathBuf::from(&slot.original));
                 self.canvas.slot = Some(slot);
+                self.canvas.restored = true;
                 self.had_vectors = false;
                 self.dirty = true;
                 self.selected = first_raster(&self.doc.layers).unwrap_or_default();
@@ -3090,7 +3316,15 @@ app.open_canvas_dialog(d == "resolution")
             self.save_later.set(true);
             return;
         }
-        let mut s = settings::Settings::load();
+        let error = settings::update(|s| self.collect_settings(s)).err();
+        if let Some(message) = &error {
+            eprintln!("{message}");
+        }
+        self.settings_warning.set(error.is_some());
+        self.settings_error.replace(error);
+    }
+
+    fn collect_settings(&self, mut s: settings::Settings) -> settings::Settings {
         s.set("tools.count", self.brushes.len());
         for (i, b) in self.brushes.iter().enumerate() {
             s.set(&format!("tool.{i}.kind"), b.kind.key());
@@ -3188,6 +3422,10 @@ app.open_canvas_dialog(d == "resolution")
         s.set("gradient_transparent", self.grad_opts.to_transparent);
         s.set("gradient_reverse", self.grad_opts.reverse);
         s.set("gradient_s_curve", self.grad_opts.s_curve);
+        if let Some(code) = self.chosen_language {
+            s.set("lang", code);
+        }
+        s.set("key_hints", keys::hints() as u8);
         s.set("check_updates", self.check_updates as u8);
         s.set("dark_theme", self.dark_theme as u8);
         self.custom.save(&mut s);
@@ -3249,10 +3487,14 @@ app.open_canvas_dialog(d == "resolution")
             s.set(&format!("swatch_set.{k}.name"), name);
             s.set(&format!("swatch_set.{k}.colors"), cols.iter().map(|c| c.map_or(String::new(), hex)).collect::<Vec<_>>().join(","));
         }
+        // Settings are merged with the previous file. Remove obsolete links first.
+        for (k, _) in s.prefixed("asset_group.") {
+            s.remove(&format!("asset_group.{k}"));
+        }
         for (k, g) in &self.asset_groups {
             s.set(&format!("asset_group.{k}"), g);
         }
-        s.save();
+        s
     }
 
     /// Форма и текстура инструмента `tool` для нового штриха (файлы ищутся в папке SAI).
@@ -3264,20 +3506,30 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn copy_to(&mut self, cut: bool, bounds: bool, write: impl FnOnce(&mut clip::Clip, &clip::Image) -> bool) -> bool {
+        // A cut must sample exactly the pixels that ClearCopied will erase.
+        let Some(uid) = self.selected_uid() else { return false };
+        if !self.finish_pending_scene() { return false; }
+        self.finish_drawing_for_write();
+        if self.selected_uid() != Some(uid) { return false; }
         let Some(layer) = self.doc.layer(&self.selected) else { return false };
-        if layer.children.is_some() || (cut && !layer.paintable()) {
+        if layer.children.is_some() || (cut && (self.doc.parent_locked(&self.selected) || !layer.paintable())) {
             self.status = String::from(tr("Копируется рисунок обычного слоя"));
             return false;
         }
         let sel = &self.doc.selection;
         let whole = sel.is_empty();
-        let area = if whole { paint_core::selection::content_bounds(&layer.pixels) } else { sel.bounds() };
+        let area = if whole { paint_core::selection::content_bounds(&layer.pixels) } else { sel.canvas_bounds(self.doc.width, self.doc.height) };
         let Some((x0, y0, x1, y1)) = area.map(|(a, b, c, d)| (a.max(0), b.max(0), c.min(self.doc.width as i32), d.min(self.doc.height as i32))).filter(|b| b.0 < b.2 && b.1 < b.3) else {
             self.status = String::from(tr("Нечего копировать"));
             return false;
         };
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut rgba = Vec::new();
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        if usize::try_from(bytes).ok().is_none_or(|len| rgba.try_reserve_exact(len).is_err()) {
+            self.status = tr("Не удалось скопировать изображение в буфер обмена").to_string();
+            return false;
+        }
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = layer.pixels.get(x, y);
@@ -3315,9 +3567,8 @@ app.open_canvas_dialog(d == "resolution")
                 && self.clip.matches_write(&img) => (x, y),
             _ => ((self.doc.width as i32 - img.width as i32) / 2, (self.doc.height as i32 - img.height as i32) / 2),
         };
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
         let n = count_layers(&self.doc.layers) + 1;
         let mut layer = Layer::new(&trf("Слой{0}", &[&n]));
         for (i, px) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
@@ -3358,6 +3609,29 @@ app.open_canvas_dialog(d == "resolution")
         self.invalidate_all();
     }
 
+    // Grid edits shift every stored index, including the tool restored on key release.
+    fn remap_brush_indices(&mut self, remap: impl Fn(usize) -> Option<usize>) {
+        self.brush = remap(self.brush).unwrap_or_else(|| self.brush.min(self.brushes.len() - 1));
+        self.prev_tool.1 = remap(self.prev_tool.1).unwrap_or(self.brush);
+        self.mobile_brush = self.mobile_brush.and_then(&remap);
+        for index in [&mut self.tab_brush, &mut self.line_tool_brush] {
+            if *index != usize::MAX {
+                *index = remap(*index).unwrap_or(usize::MAX);
+            }
+        }
+        if let Some((_, _, SpringUndo::Tool(_, index))) = &mut self.spring {
+            *index = remap(*index).unwrap_or(self.brush);
+        }
+        if let Some((index, ..)) = &mut self.tool_props {
+            if let Some(new) = remap(*index) {
+                *index = new;
+            } else {
+                self.tool_props = None;
+                self.tool_key_capture = false;
+            }
+        }
+    }
+
     /// Правый щелчок по сетке инструментов: добавить, копия, удалить, свойства.
     fn grid_action(&mut self, i: usize, act: GridAction) {
         match act {
@@ -3375,16 +3649,16 @@ app.open_canvas_dialog(d == "resolution")
                 let src = &self.brushes[i];
                 let copy = BrushTool { brush: src.brush.clone(), key: None, reserved: src.reserved.clone(), before_restore: None, group: src.group, lib_id: None };
                 self.brushes.insert(i + 1, copy);
-                if self.brush > i {
-                    self.brush += 1;
-                }
+                self.remap_brush_indices(|j| Some(if j > i { j + 1 } else { j }));
             }
             GridAction::Delete => {
                 if self.brushes.len() > 1 {
                     self.brushes.remove(i);
-                    if self.brush > i || self.brush >= self.brushes.len() {
-                        self.brush = self.brush.saturating_sub(1);
-                    }
+                    self.remap_brush_indices(|j| match j.cmp(&i) {
+                        std::cmp::Ordering::Less => Some(j),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(j - 1),
+                    });
                 }
             }
             GridAction::Save => self.ask_save_brush(Some(i)),
@@ -3415,6 +3689,23 @@ app.open_canvas_dialog(d == "resolution")
                 self.tool_key_capture = matches!(act, GridAction::Shortcut);
                 let t = &self.brushes[i];
                 self.tool_props = Some((i, t.title(), t.extra.clone(), t.key));
+            }
+        }
+    }
+
+    fn remove_tool_group(&mut self, g: usize) {
+        if g >= self.tool_groups.len() || self.tool_groups.len() == 1 { return; }
+        self.tool_groups.remove(g);
+        let remap = |i: usize| if i == g { 0 } else if i > g { i - 1 } else { i };
+        for b in &mut self.brushes {
+            b.group = remap(b.group);
+        }
+        self.tool_group = remap(self.tool_group);
+        if let Some((target, _)) = &mut self.group_rename {
+            if *target == g {
+                self.group_rename = None;
+            } else {
+                *target = remap(*target);
             }
         }
     }
@@ -3463,7 +3754,8 @@ app.open_canvas_dialog(d == "resolution")
         match act {
             Some((g, 0)) => self.tool_group = g,
             Some((_, 1)) => {
-                self.tool_groups.push(trf("Группа {0}", &[&(self.tool_groups.len() + 1)]));
+                let name = customize::next_numbered_name("Группа {0}", self.tool_groups.iter().map(String::as_str));
+                self.tool_groups.push(name);
                 self.tool_group = self.tool_groups.len() - 1;
             }
             Some((g, 2)) => self.group_rename = Some((g, self.tool_groups[g].clone())),
@@ -3480,17 +3772,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 self.tool_group = group;
             }
-            Some((g, 3)) if self.tool_groups.len() > 1 => {
-                self.tool_groups.remove(g);
-                for b in self.brushes.iter_mut() {
-                    if b.group == g {
-                        b.group = 0;
-                    } else if b.group > g {
-                        b.group -= 1;
-                    }
-                }
-                self.tool_group = self.tool_group.min(self.tool_groups.len() - 1);
-            }
+            Some((g, 3)) => self.remove_tool_group(g),
             _ => {}
         }
         if let Some((g, mut name)) = self.group_rename.take() {
@@ -3552,6 +3834,7 @@ app.open_canvas_dialog(d == "resolution")
     /// — жёлтыми ромбами), выделенные узлы — крупными кружками. Видны с «Правкой» и «Нажимом»
     /// или когда на слое выделены узлы.
     fn draw_line_nodes(&mut self, painter: &egui::Painter, xf: ViewXf) {
+        if self.tool == Tool::Figures { return; }
         let shap = self.doc.layer(&self.selected).and_then(|l| l.vector.as_ref()).is_some_and(|v| &v.kind == b"shap");
         let editing = self.line_edit.is_some() || (self.quick_nodes() && painter.ctx().input(|i| i.modifiers.command || i.modifiers.alt)) || if shap { self.shape_tool == ShapeTool::Edit } else { matches!(self.line_tool, LineTool::Edit | LineTool::Pressure) };
         if !editing && self.cp_sel.as_ref().is_none_or(|c| c.path != self.selected || c.nodes.is_empty()) {
@@ -3724,7 +4007,7 @@ app.open_canvas_dialog(d == "resolution")
             .and_then(|t| text_hit(&t, x, y).map(|caret| (t, caret)));
         if let Some((t, caret)) = existing {
             let layer = self.doc.layer(&self.selected).unwrap();
-            if layer.lock_all || layer.lock_paint || !layer.visible {
+            if self.doc.parent_locked(&self.selected) || layer.lock_all || layer.lock_paint || !layer.visible {
                 return;
             }
             let uid = layer.uid;
@@ -3739,7 +4022,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             self.text_vertical = t.flags[0] & sai2_text::FLAG_VERTICAL != 0;
             let text = t.text();
-            self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path: self.selected.clone(), x: t.x, y: t.y, caret, text, created: false, orig: Some(orig), base: Some(t), changed: false });
+            self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path: self.selected.clone(), x: t.x, y: t.y, caret, text, created: false, orig: Some(orig), original_text: Some(t.clone()), base: Some(t), changed: false });
             return;
         }
         // новый слой «Текст» над текущим — сразу, как в SAI
@@ -3748,7 +4031,7 @@ app.open_canvas_dialog(d == "resolution")
         self.selected = path.clone();
         self.after_structure_quiet(keys);
         let Some(uid) = self.doc.layer(&path).map(|l| l.uid) else { return };
-        self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path, x, y, text: String::new(), caret: 0, created: true, orig: None, base: None, changed: false });
+        self.text_edit = Some(TextEditing { uid, preview_color: self.color(), path, x, y, text: String::new(), caret: 0, created: true, orig: None, original_text: None, base: None, changed: false });
         self.text_refresh();
     }
 
@@ -3771,13 +4054,20 @@ app.open_canvas_dialog(d == "resolution")
         let run = TextRun { font: self.text_font.clone(), size: self.text_size, color: [c.r(), c.g(), c.b()], style, text: e.text.clone() };
         let mut layer = e.base.clone().unwrap_or_else(|| TextLayer::new(e.x, e.y, run.clone()));
         let vflag = if self.text_vertical { sai2_text::FLAG_VERTICAL } else { 0 };
-        // без изменений — слой как был (в том числе по отрезкам)
-        let same = !e.changed
-            && e.base.as_ref().is_some_and(|b| b.text() == e.text && b.flags[0] & sai2_text::FLAG_VERTICAL == vflag && b.runs.first().is_some_and(|r| r.font == run.font && r.size == run.size && r.style == style && r.color == run.color));
-        if !same {
+        if let Some(first) = e.base.as_ref().and_then(|b| b.runs.first()).filter(|_| layer.text() == e.text) {
+            // Only propagate panel properties changed from their initial values.
+            let toggled = (first.style ^ style) & (sai2_text::STYLE_BOLD | sai2_text::STYLE_ITALIC);
+            for part in &mut layer.runs {
+                if run.font != first.font { part.font.clone_from(&run.font); }
+                if run.size != first.size { part.size = run.size; }
+                if run.color != first.color { part.color = run.color; }
+                part.style = (part.style & !toggled) | (style & toggled);
+            }
+            layer.runs.retain(|r| !r.text.is_empty());
+        } else {
             layer.runs = vec![run];
-            layer.flags[0] = (layer.flags[0] & !sai2_text::FLAG_VERTICAL) | vflag;
         }
+        layer.flags[0] = (layer.flags[0] & !sai2_text::FLAG_VERTICAL) | vflag;
         layer
     }
 
@@ -3797,10 +4087,24 @@ app.open_canvas_dialog(d == "resolution")
             self.text_edit = None;
             return;
         };
-        if self.doc.layer(&path).is_none_or(|l| l.lock_all || l.lock_paint) {
+        if self.doc.parent_locked(&path) || self.doc.layer(&path).is_none_or(|l| l.lock_all || l.lock_paint) {
+            // End the session before blocked input can leak into a later preview.
+            self.finish_text(true);
             return;
         }
         let layer = self.text_now(e);
+        if e.original_text.as_ref() == Some(&layer) {
+            if let Some((v, px)) = e.orig.clone() {
+                let color = self.color();
+                let e = self.text_edit.as_mut().unwrap();
+                e.changed = false;
+                e.preview_color = color;
+                let keys = self.doc.set_vector_quiet(&path, v, px);
+                self.invalidate(keys);
+                self.thumbs.clear();
+                return;
+            }
+        }
         let mut pixels = paint_core::tile::ColorMap::new();
         sai2_text::render(&layer, &mut pixels);
         let vector = paint_core::layer::VectorData { kind: *b"text", raw: sai2_text::to_bytes(&layer) };
@@ -3835,9 +4139,17 @@ app.open_canvas_dialog(d == "resolution")
         }
         let current = self.doc.layer(&e.path).unwrap();
         // If the layer was locked mid-edit, keep the last visible preview.
-        let layer = if commit && (current.lock_all || current.lock_paint) {
-            let Some(preview) = current.vector.as_ref().and_then(|v| sai2_text::parse(&v.raw)) else { return };
-            preview
+        let layer = if commit && (self.doc.parent_locked(&e.path) || current.lock_all || current.lock_paint) {
+            if let Some((original, _)) = &e.orig {
+                e.changed = current.vector.as_ref().map(|v| &v.raw) != original.as_ref().map(|v| &v.raw);
+            }
+            current.vector.as_ref().and_then(|v| sai2_text::parse(&v.raw))
+                .unwrap_or_else(|| {
+                    e.changed = false;
+                    let mut empty = self.text_now(&e);
+                    empty.runs.clear();
+                    empty
+                })
         } else {
             self.text_now(&e)
         };
@@ -3892,19 +4204,24 @@ app.open_canvas_dialog(d == "resolution")
         let byte = |t: &str, c: usize| t.char_indices().nth(c).map_or(t.len(), |(b, _)| b);
         for ev in events {
             match ev {
-                egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
-                    if !t.is_empty() {
-                        let at = byte(&e.text, e.caret);
-                        e.text.insert_str(at, &t);
-                        e.caret += t.chars().count();
-                        changed = true;
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) | egui::Event::Text(t) | egui::Event::Paste(t) => {
+                    let mut chars = t.chars().peekable();
+                    let mut t = String::with_capacity(t.len());
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '\r' => {
+                                chars.next_if_eq(&'\n');
+                                t.push('\n');
+                            }
+                            '\n' | '\u{2028}' | '\u{2029}' => t.push('\n'),
+                            '\t' => t.push(' '),
+                            c if !c.is_control() => t.push(c),
+                            _ => {}
+                        }
                     }
-                }
-                egui::Event::Text(t) | egui::Event::Paste(t) => {
-                    let t: String = t.chars().filter(|c| !c.is_control() || *c == '\n').collect();
                     if !t.is_empty() {
                         let at = byte(&e.text, e.caret);
-                        e.text.insert_str(at, &t);
+                        e.edit_character(at, Some(&t));
                         e.caret += t.chars().count();
                         changed = true;
                     }
@@ -3924,22 +4241,25 @@ app.open_canvas_dialog(d == "resolution")
                     }
                     let start_of = |r: usize| lines[..r].iter().map(|l| l.chars().count() + 1).sum::<usize>();
                     match key {
-                        egui::Key::Escape => done = true,
+                        egui::Key::Escape => {
+                            done = true;
+                            break;
+                        }
                         egui::Key::Enter => {
                             let at = byte(&e.text, e.caret);
-                            e.text.insert(at, '\n');
+                            e.edit_character(at, Some("\n"));
                             e.caret += 1;
                             changed = true;
                         }
                         egui::Key::Backspace if e.caret > 0 => {
                             let at = byte(&e.text, e.caret - 1);
-                            e.text.remove(at);
+                            e.edit_character(at, None);
                             e.caret -= 1;
                             changed = true;
                         }
                         egui::Key::Delete if e.caret < n => {
                             let at = byte(&e.text, e.caret);
-                            e.text.remove(at);
+                            e.edit_character(at, None);
                             changed = true;
                         }
                         egui::Key::ArrowLeft => e.caret = e.caret.saturating_sub(1),
@@ -4059,7 +4379,7 @@ app.open_canvas_dialog(d == "resolution")
             .collapsible(false)
             .resizable(false)
             .default_width(fit_win_w(ctx, 380.0))
-            .show(ctx, |ui| {
+            .show_fitted(ctx, |ui| {
                 ui.label(trf("Установлена версия {0}.", &[&update::current()]));
                 let release = match &state {
                     State::Available(r) | State::Downloading(r) | State::Installed(r) => Some(r.clone()),
@@ -4101,9 +4421,10 @@ app.open_canvas_dialog(d == "resolution")
                         State::Installed(_) => {
                             ui.label(tr("Готово: новая версия откроется при следующем запуске."));
                             ui.horizontal(|ui| {
+                                let pending = self.actions.pending_errors().next();
                                 let restart = ui
-                                    .add_enabled(!self.dirty, egui::Button::new(tr("Перезапустить сейчас")))
-                                    .on_disabled_hover_text(tr("Сначала сохраните холст"));
+                                    .add_enabled(!self.any_dirty() && pending.is_none(), egui::Button::new(tr("Перезапустить сейчас")))
+                                    .on_disabled_hover_text(pending.map(String::as_str).unwrap_or(tr("Сначала сохраните холст")));
                                 if restart.clicked() && update::restart() {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
@@ -4189,11 +4510,21 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn init_phone_swatches(&mut self) {
+        // Only seed a fresh profile. An empty saved or edited set is intentional.
+        if std::mem::take(&mut self.phone_swatches_pending) && self.swatches.iter().all(Option::is_none) {
+            for (i, slot) in self.swatches.iter_mut().enumerate() {
+                *slot = DEFAULT_PALETTE.get(i).copied();
+            }
+        }
+    }
+
     /// Сделать текущим набор образцов `k` (цвета прежнего набора запоминаются).
     fn switch_swatch_set(&mut self, k: usize) {
         if k >= self.swatch_sets.len() {
             return;
         }
+        self.phone_swatches_pending = false;
         self.swatch_sets[self.swatch_set].1 = self.swatches.clone();
         self.swatch_set = k;
         self.swatches = self.swatch_sets[k].1.clone();
@@ -4207,7 +4538,7 @@ app.open_canvas_dialog(d == "resolution")
         let Some(mut w) = self.assets.take() else { return };
         let mut open = true;
         let mut status: Option<String> = None;
-        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(fit_win_w(ctx, 560.0)).show(ctx, |ui| {
+        egui::Window::new(tr("Менеджер ресурсов")).open(&mut open).resizable(true).default_width(fit_win_w(ctx, 560.0)).show_fitted(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(170.0);
@@ -4241,6 +4572,27 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn remove_swatch_set(&mut self, k: usize) {
+        if k >= self.swatch_sets.len() || self.swatch_sets.len() == 1 { return; }
+        self.swatch_sets.remove(k);
+        // Live edits are in swatches until we switch sets. Only reload when
+        // deleting the active palette itself, otherwise keep those edits.
+        if k == self.swatch_set {
+            self.swatch_set = k.min(self.swatch_sets.len() - 1);
+            self.swatches = self.swatch_sets[self.swatch_set].1.clone();
+            self.swatches.resize(SWATCHES, None);
+        } else if k < self.swatch_set {
+            self.swatch_set -= 1;
+        }
+    }
+
+    fn add_swatch_set(&mut self) -> usize {
+        let name = customize::next_numbered_name("Набор {0}", self.swatch_sets.iter().map(|s| s.0.as_str()));
+        self.phone_swatches_pending = false;
+        self.swatch_sets.push((name, vec![None; SWATCHES]));
+        self.swatch_sets.len() - 1
+    }
+
     /// Наборы образцов в менеджере ресурсов.
     fn swatch_sets_ui(&mut self, ui: &mut egui::Ui, w: &mut AssetsWindow) {
         let mut pick = None;
@@ -4257,8 +4609,7 @@ app.open_canvas_dialog(d == "resolution")
         });
         ui.horizontal(|ui| {
             if ui.button(tr("Новый набор")).clicked() {
-                self.swatch_sets.push((trf("Набор {0}", &[&(self.swatch_sets.len() + 1)]), vec![None; SWATCHES]));
-                pick = Some(self.swatch_sets.len() - 1);
+                pick = Some(self.add_swatch_set());
             }
             let sel = w.sel.as_deref().and_then(|v| v.parse::<usize>().ok()).filter(|&k| k < self.swatch_sets.len());
             if let Some(k) = sel {
@@ -4266,16 +4617,7 @@ app.open_canvas_dialog(d == "resolution")
                     pick = Some(k);
                 }
                 if ui.add_enabled(self.swatch_sets.len() > 1, egui::Button::new(tr("Удалить"))).clicked() {
-                    if k == self.swatch_set {
-                        self.swatch_set = 0;
-                    } else if k < self.swatch_set {
-                        self.swatch_set -= 1;
-                    }
-                    let cur = if k == self.swatch_set && k == 0 { 1 } else { self.swatch_set };
-                    self.swatch_sets.remove(k);
-                    self.swatch_set = cur.min(self.swatch_sets.len() - 1);
-                    self.swatches = self.swatch_sets[self.swatch_set].1.clone();
-                    self.swatches.resize(SWATCHES, None);
+                    self.remove_swatch_set(k);
                     w.sel = None;
                     self.save_settings();
                 }
@@ -4286,6 +4628,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.label(tr("Название:"));
                 ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(200.0));
                 if ui.button(tr("Переименовать")).clicked() && !w.name.trim().is_empty() {
+                    self.phone_swatches_pending = false;
                     self.swatch_sets[k].0 = w.name.trim().to_string();
                     self.save_settings();
                 }
@@ -4294,7 +4637,46 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(k) = pick {
             self.switch_swatch_set(k);
             w.sel = Some(k.to_string());
+            w.name = self.swatch_sets[k].0.clone();
         }
+    }
+
+    fn asset_renamed(&mut self, kind: assets::Kind, from: &str, to: &str) {
+        if let Some(group) = self.asset_groups.remove(&format!("{}/{from}", kind.dir())) {
+            self.asset_groups.insert(format!("{}/{to}", kind.dir()), group);
+        }
+        self.grain_names = None;
+        if matches!(kind, assets::Kind::Paper | assets::Kind::Scratch) {
+            self.paper_names = None;
+            return;
+        }
+        let update = |brush: &mut paint_brush::Brush| {
+            let link = match kind {
+                assets::Kind::Tip => brush.grain.tip.as_mut(),
+                assets::Kind::Form => brush.grain.form.as_mut(),
+                assets::Kind::Texture => match &mut brush.grain.tex {
+                    TexChoice::File(name) => Some(name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = link.filter(|name| name.as_str() == from) {
+                to.clone_into(name);
+            }
+        };
+        for tool in &mut self.brushes {
+            update(&mut tool.brush);
+            if let Some(b) = &mut tool.reserved { update(b); }
+            if let Some(b) = &mut tool.before_restore { update(b); }
+        }
+        // Pending exports store names and load the resource files only after confirmation.
+        if let Some(request) = &mut self.file_dialog {
+            for (brush, _) in &mut request.brushes { update(brush); }
+        }
+        if let Some((ConfirmWrite::Brushes(brushes), _)) = &mut self.confirm_write {
+            for (brush, _) in brushes { update(brush); }
+        }
+        self.brush_preview = None;
     }
 
     /// Ресурсы-файлы вида `k` в менеджере ресурсов; возвращает сообщение для строки состояния.
@@ -4329,11 +4711,8 @@ app.open_canvas_dialog(d == "resolution")
                 if ui.button(tr("Переименовать")).clicked() {
                     match assets::rename(k, &sel, &w.name) {
                         Ok(n) => {
-                            if let Some(g) = self.asset_groups.remove(&format!("{}/{sel}", k.dir())) {
-                                self.asset_groups.insert(format!("{}/{n}", k.dir()), g);
-                            }
+                            self.asset_renamed(k, &sel, &n);
                             w.sel = Some(n);
-                            self.grain_names = None;
                             self.save_settings();
                         }
                         Err(e) => msg = Some(e),
@@ -4364,15 +4743,18 @@ app.open_canvas_dialog(d == "resolution")
                 } else {
                     ui.colored_label(Color32::from_rgb(190, 50, 30), trf("Удалить «{0}» с диска?", &[&sel]));
                     if ui.button(tr("Да")).clicked() {
-                        msg = Some(match assets::delete(k, &sel) {
-                            Ok(()) => trf("«{0}» удалён", &[&sel]),
-                            Err(e) => e,
-                        });
-                        self.asset_groups.remove(&format!("{}/{sel}", k.dir()));
-                        w.sel = None;
+                        match assets::delete(k, &sel) {
+                            Ok(()) => {
+                                msg = Some(trf("«{0}» удалён", &[&sel]));
+                                self.asset_groups.remove(&format!("{}/{sel}", k.dir()));
+                                w.sel = None;
+                                self.grain_names = None;
+                                self.paper_names = None;
+                                self.save_settings();
+                            }
+                            Err(e) => msg = Some(e),
+                        }
                         w.confirm_delete = false;
-                        self.grain_names = None;
-                        self.save_settings();
                     }
                     if ui.button(tr("Нет")).clicked() {
                         w.confirm_delete = false;
@@ -4425,6 +4807,7 @@ app.open_canvas_dialog(d == "resolution")
                     Some((lw, lh, rgba)) => match assets::create(k, &w.name, lw, lh, &rgba, w.image.filter(|&t| t != assets::ImageType::Argb || k == assets::Kind::Tip).unwrap_or(assets::ImageType::BlackOnWhite)) {
                         Ok(n) => {
                             self.grain_names = None;
+                            self.paper_names = None;
                             w.sel = Some(n.clone());
                             trf("Ресурс создан: «{0}»", &[&n])
                         }
@@ -4531,7 +4914,7 @@ app.open_canvas_dialog(d == "resolution")
         let p = self.brush_default_path(i);
         let ask = i.map_or(files::Ask::SaveBrushSet, files::Ask::SaveBrush);
         if !self.native_dialog(ask, &p) {
-            self.save_brush_file(p, i);
+            self.request_brush_write(p, self.brush_snapshot(i), false);
         }
     }
 
@@ -4569,7 +4952,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut open = true;
         let mut changed = false;
         let mut pick_image = false;
-        egui::Window::new(tr("Водяной знак")).open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new(tr("Водяной знак")).open(&mut open).resizable(false).show_fitted(ctx, |ui| {
             ui.spacing_mut().slider_width = 180.0;
             ui.checkbox(&mut self.watermark_on, tr("Добавлять при экспорте картинки и в запись процесса"));
             let wm = &mut self.watermark;
@@ -4654,6 +5037,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Перечитать установленные плагины.
     fn reload_plugins(&mut self) {
         let (list, errors) = plugins::load_all();
+        // Reload can assign the same menu indices to another command.
+        self.plugin_ask = None;
         self.plugins = list;
         self.plugin_errors = errors;
     }
@@ -4721,42 +5106,65 @@ app.open_canvas_dialog(d == "resolution")
             if c.params.is_empty() {
                 self.run_plugin(pi, ci, &values);
             } else {
-                self.plugin_ask = Some((pi, ci, values));
+                self.plugin_ask = self.selected_uid().map(|uid| (uid, (pi, ci, values)));
             }
         }
     }
 
-    /// Выполнить команду плагина над текущим слоем; всё, что плагин сделал, отменяется по слоям.
+    /// Выполнить команду плагина над текущим слоем; правки отменяются одним шагом.
     fn run_plugin(&mut self, pi: usize, ci: usize, values: &[(String, f64)]) {
         if self.doc.layer(&self.selected).is_none_or(|l| l.children.is_some() || l.vector.is_some()) {
             self.status = tr("Плагин работает с обычным слоем — выберите его").to_string();
             return;
         }
-        let (plugin, command) = (self.plugins[pi].plugin.clone(), self.plugins[pi].plugin.commands[ci].clone());
+        let Some(installed) = self.plugins.get(pi) else { return };
+        let Some(command) = installed.plugin.commands.get(ci) else { return };
+        let plugin = &installed.plugin;
+        let plugin_name = plugin.name.clone();
         let c = self.color();
-        let sel = self.doc.selection.clone();
-        let mut canvas = plugins::DocCanvas { doc: &mut self.doc, path: self.selected.clone(), color: [c.r(), c.g(), c.b()], touched: Vec::new(), created: 0 };
-        let result = paint_plugin::run(&plugin, &command, values, &mut canvas, paint_plugin::Limits::default());
-        let (touched, path, color) = (std::mem::take(&mut canvas.touched), canvas.path.clone(), canvas.color);
-        for (p, orig) in touched {
-            self.doc.move_commit(&p, orig, None, sel.clone());
-        }
-        self.selected = path;
-        if color != [c.r(), c.g(), c.b()] {
-            self.set_color(Color32::from_rgb(color[0], color[1], color[2]));
-        }
-        self.invalidate_all();
-        self.thumbs.clear();
-        self.dirty = true;
+        let mut canvas = plugins::DocCanvas {
+            doc: &self.doc, path: &self.selected, color: [c.r(), c.g(), c.b()], edited: None, write_denied: false, created: Vec::new(),
+        };
+        let result = paint_plugin::run(plugin, command, values, &mut canvas, paint_plugin::Limits::default())
+            .and_then(|report| if canvas.write_denied { Err(tr("Запрет рисования").to_string()) } else { Ok(report) });
         let name = command.menu.rsplit('/').next().unwrap_or(&command.menu).to_string();
         match result {
             Ok(r) => {
+                let plugins::DocCanvas { edited, created, color, .. } = canvas;
+                let mark = self.doc.history_mark();
+                self.doc.begin_history_group();
+                if let Some(pixels) = edited {
+                    if let Some(layer) = self.doc.layer_mut(&self.selected) {
+                        let orig = std::mem::replace(&mut layer.pixels, pixels);
+                        self.doc.move_commit(&self.selected, orig, None, self.doc.selection.clone());
+                    }
+                }
+                if !created.is_empty() {
+                    let mut path = self.new_layer_path();
+                    for layer in created {
+                        self.doc.insert_layer(&path, layer);
+                        self.selected.clone_from(&path);
+                        *path.last_mut().unwrap() += 1;
+                    }
+                    self.mask_edit = false;
+                    self.picked_layers.clear();
+                }
+                self.doc.squash_since(mark);
+                self.doc.end_history_group();
+                if color != [c.r(), c.g(), c.b()] {
+                    self.set_color(Color32::from_rgb(color[0], color[1], color[2]));
+                }
+                if self.doc.history_mark() != mark {
+                    self.invalidate_all();
+                    self.thumbs.clear();
+                    self.dirty = true;
+                }
                 self.status = trf("«{0}»: готово за {1} с", &[&name, &format!("{:.2}", r.elapsed.as_secs_f32())]);
-                self.plugin_log.extend(r.log.into_iter().map(|l| format!("{}: {l}", plugin.name)));
+                self.plugin_log.extend(r.log.into_iter().map(|l| format!("{}: {l}", plugin_name)));
             }
             Err(e) => {
-                self.status = trf("Ошибка плагина «{0}»: {1}", &[&plugin.name, &e.lines().next().unwrap_or("")]);
-                self.plugin_log.push(format!("{}: {e}", plugin.name));
+                self.status = trf("Ошибка плагина «{0}»: {1}", &[&plugin_name, &e.lines().next().unwrap_or("")]);
+                self.plugin_log.push(format!("{}: {e}", plugin_name));
                 self.show_plugins = true;
             }
         }
@@ -4770,13 +5178,16 @@ app.open_canvas_dialog(d == "resolution")
     fn plugin_windows(&mut self, ctx: &egui::Context) {
         let mut go: Option<PluginAsk> = None;
         let mut close_ask = false;
-        if let Some((pi, ci, values)) = self.plugin_ask.as_mut() {
+        if self.plugin_ask.as_ref().is_some_and(|(uid, _)| self.selected_uid() != Some(*uid)) {
+            self.plugin_ask = None;
+        }
+        if let Some((_, (pi, ci, values))) = self.plugin_ask.as_mut() {
             let c = self.plugins.get(*pi).and_then(|p| p.plugin.commands.get(*ci)).cloned();
             match c {
                 None => close_ask = true,
                 Some(c) => {
                     let title = c.menu.rsplit('/').next().unwrap_or(&c.menu).to_string();
-                    egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
+                    egui::Window::new(mobile_title(ctx, &title)).id(egui::Id::new(&title)).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                         ui.spacing_mut().slider_width = 180.0;
                         for (p, (_, v)) in c.params.iter().zip(values.iter_mut()) {
                             match &p.kind {
@@ -4827,7 +5238,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut install = None;
         let mut close_install = false;
         if let Some((p, path)) = &self.plugin_install {
-            egui::Window::new(tr("Установить плагин")).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Установить плагин")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.heading(&p.name);
                 ui.label(format!("{} {} · {}", p.id, p.version, p.author));
                 if !p.description.is_empty() {
@@ -4865,7 +5276,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.show_plugins {
             let mut open = true;
             let mut remove = None;
-            egui::Window::new(tr("Плагины")).open(&mut open).default_width(fit_win_w(ctx, 420.0)).show(ctx, |ui| {
+            egui::Window::new(tr("Плагины")).open(&mut open).default_width(fit_win_w(ctx, 420.0)).show_fitted(ctx, |ui| {
                 if self.plugins.is_empty() {
                     ui.label(tr("Плагинов нет. Установить — «Файл → Открыть» файл .gsplugin или перетащить его в окно."));
                 }
@@ -4928,30 +5339,29 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         let Some(dir) = settings::dir().map(|d| d.join("brushes").join("dev")) else { return };
+        self.receive_studio_brushes(ctx, &dir);
+    }
+
+    fn receive_studio_brushes(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
         let stamp = std::fs::metadata(dir.join(".changed")).and_then(|m| m.modified()).ok();
-        if stamp.is_none() || stamp == self.dev_stamp {
+        if stamp.is_none() || stamp == self.dev_brushes.stamp {
             return;
         }
-        let first = self.dev_stamp.is_none();
-        self.dev_stamp = stamp;
-        // при запуске прошлые кисти мастерской не подхватываются — только новые экспорты
-        if first && self.started.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "gsbrush"))
-            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        // An export is a notification to compare files, not a time window:
+        // replaying a neighboring archive would discard edits made in the grid.
+        let Ok(mut next) = StudioBrushFiles::snapshot(dir) else { return };
+        next.stamp = stamp;
+        let mut files: Vec<_> = next.files.iter()
+            .filter(|(path, version)| self.dev_brushes.files.get(*path) != Some(*version))
+            .map(|(path, (modified, _))| (*modified, path.clone()))
             .collect();
+        self.dev_brushes = next;
         files.sort();
-        // только то, что изменилось за последние секунды перед отметкой
-        let since = stamp.and_then(|t| t.checked_sub(Duration::from_secs(5)));
         let mut names = Vec::new();
-        for (_, p) in files.into_iter().filter(|(t, _)| since.is_none_or(|s| *t >= s)) {
+        for (_, p) in files {
             let Ok(f) = paint_formats::pack::read(&p) else { continue };
-            for mut brush in paint_brush::from_files(&f, tr("Кисть")) {
+            let Ok(list) = paint_brush::from_files(&f, tr("Кисть")) else { continue };
+            for mut brush in list {
                 brush.extra = "Studio".into();
                 let name = brush.custom.clone().unwrap_or_default();
                 match self.brushes.iter().position(|b| b.extra == "Studio" && b.custom == brush.custom) {
@@ -4968,7 +5378,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         if !names.is_empty() {
-            self.tool = Tool::Brush;
+            self.select_grid_brush(self.brush);
             self.grain_names = None;
             self.status = trf("Из мастерской: {0}", &[&names.join(", ")]);
             ctx.request_repaint();
@@ -4976,17 +5386,35 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Сохранить кисть `i` или все инструменты сетки (`None`) в файл.
-    fn save_brush_file(&mut self, path: PathBuf, i: Option<usize>) {
-        let list: Vec<(&paint_brush::Brush, String)> = match i {
-            Some(i) => vec![(&self.brushes[i].brush, self.brushes[i].full_name())],
-            None => self.brushes.iter().map(|b| (&b.brush, b.full_name())).collect(),
+    fn brush_snapshot(&self, index: Option<usize>) -> BrushSnapshot {
+        let brushes = match index {
+            Some(i) => self.brushes.get(i..=i).unwrap_or_default(),
+            None => &self.brushes[..],
         };
+        brushes.iter().map(|b| (b.brush.clone(), b.full_name())).collect()
+    }
+
+    fn request_brush_write(&mut self, path: PathBuf, brushes: BrushSnapshot, exact_dialog_path: bool) {
+        if self.confirm_write.is_some() { return; }
+        if !exact_dialog_path && (path.exists() || path.is_symlink()) {
+            self.confirm_write = Some((ConfirmWrite::Brushes(brushes), path));
+        } else {
+            self.save_brush_file(path, brushes);
+        }
+    }
+
+    fn save_brush_file(&mut self, path: PathBuf, brushes: BrushSnapshot) {
+        if brushes.is_empty() {
+            self.status = tr("Отмена").to_string();
+            return;
+        }
+        let list: Vec<_> = brushes.iter().map(|(brush, name)| (brush, name.clone())).collect();
         self.status = match paint_brush::save(&path, &list) {
             Ok(()) => match files::saf_flush(&path) {
                 Ok(()) => trf("Сохранено: {0}", &[&files::display_path(&path)]),
-                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
+                Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &i18n::brush_error(e)]),
             },
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &i18n::brush_error(e)]),
         };
     }
 
@@ -4995,19 +5423,24 @@ app.open_canvas_dialog(d == "resolution")
         let files = match paint_formats::pack::read(path) {
             Ok(f) => f,
             Err(e) => {
-                self.status = trf("Кисть не открылась: {0}", &[&e]);
+                self.status = trf("Кисть не открылась: {0}", &[&i18n::brush_error(e)]);
                 return;
             }
         };
-        let list = paint_brush::from_files(&files, tr("Кисть"));
+        let list = match paint_brush::from_files(&files, tr("Кисть")) {
+            Ok(list) => list,
+            Err(e) => {
+                self.status = trf("Кисть не открылась: {0}", &[&i18n::brush_error(e)]);
+                return;
+            }
+        };
         if list.is_empty() {
             self.status = tr("В файле нет кистей GrazySAI").to_string();
             return;
         }
         let added = list.len();
         self.brushes.extend(list.into_iter().map(|brush| BrushTool { brush, key: None, reserved: None, before_restore: None, group: 0, lib_id: None }));
-        self.brush = self.brushes.len() - 1;
-        self.tool = Tool::Brush;
+        self.select_grid_brush(self.brushes.len() - 1);
         self.grain_names = None;
         self.status = trf("Кистей добавлено в сетку: {0}", &[&added]);
     }
@@ -5025,15 +5458,25 @@ app.open_canvas_dialog(d == "resolution")
     /// Чужие кисти (CSP, Krita) — инструментами сетки; `from` — подпись во второй строке ячейки.
     fn add_imported(&mut self, brushes: &[paint_formats::brush_tip::ImportedBrush], from: &str) {
         let mut skipped: Vec<&str> = Vec::new();
+        let mut resources = paint_core::paper::BrushImport::default();
+        let mut tools = Vec::new();
         for b in brushes {
-            let t = imported_brush(b, from, "");
+            let t = match imported_brush(b, from, "", &mut resources) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.status = trf("Не удалось сохранить {0}: {1}", &[&b.name, &e]);
+                    return;
+                }
+            };
             for s in &b.skipped {
                 if !skipped.contains(s) {
                     skipped.push(s);
                 }
             }
-            self.brushes.push(BrushTool { brush: t, key: None, reserved: None, before_restore: None, group: self.tool_group, lib_id: None });
+            tools.push(BrushTool { brush: t, key: None, reserved: None, before_restore: None, group: self.tool_group, lib_id: None });
         }
+        resources.commit();
+        self.brushes.extend(tools);
         self.after_import(brushes, from, skipped);
     }
 
@@ -5041,8 +5484,7 @@ app.open_canvas_dialog(d == "resolution")
         if brushes.is_empty() {
             return;
         }
-        self.brush = self.brushes.len() - 1;
-        self.tool = Tool::Brush;
+        self.select_grid_brush(self.brushes.len() - 1);
         self.grain_names = None;
         let added = match brushes {
             [one] => trf("Кисть {0} «{1}» добавлена в сетку", &[&from, &one.name]),
@@ -5090,17 +5532,28 @@ app.open_canvas_dialog(d == "resolution")
         }
         let (mut added, mut failed) = (0usize, Vec::new());
         let mut skipped: Vec<String> = Vec::new();
+        let mut originals = library::Originals::default();
+        let mut pending = Vec::new();
         for f in &files {
-            match self.import_one(f) {
+            let mut resources = paint_core::paper::BrushImport::default();
+            match self.import_one(f, &mut originals, &mut resources) {
                 Ok((n, sk)) => {
+                    if n > 0 { pending.push(resources); }
                     added += n;
                     skipped.extend(sk);
                 }
                 Err(e) => failed.push(format!("{}: {e}", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             }
         }
-        if let Some(lib) = &self.lib {
-            lib.save();
+        if let Some(lib) = &mut self.lib {
+            if added > 0 {
+                if let Err(error) = lib.save() {
+                    lib.rollback_import(lib.entries.len() - added);
+                    self.status = error;
+                    return;
+                }
+                for resources in pending { resources.commit(); }
+            }
         }
         skipped.sort();
         skipped.dedup();
@@ -5122,7 +5575,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Кисти одного файла — в библиотеку (без сохранения сведений): сколько добавлено и что
     /// пропущено при переносе.
-    fn import_one(&mut self, path: &std::path::Path) -> Result<(usize, Vec<String>), String> {
+    fn import_one(&mut self, path: &std::path::Path, originals: &mut library::Originals, resources: &mut paint_core::paper::BrushImport) -> Result<(usize, Vec<String>), String> {
         let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
         let set = if ext == "saitdat" || ext == "saitgrp" { sai2_set(path) } else { path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };
         // кисть с картинкой-отпечатком (GIMP, Photoshop): карандаш с этим отпечатком
@@ -5135,22 +5588,27 @@ app.open_canvas_dialog(d == "resolution")
             b
         };
         let res: Result<Imported, String> = (|| {
+            let mut convert = |list: Vec<paint_formats::brush_tip::ImportedBrush>, from: &str| {
+                list.into_iter().map(|b| {
+                    imported_brush(&b, from, &set, resources).map(|t| (t, b.name))
+                }).collect::<Result<Vec<_>, _>>()
+            };
             let mut skipped = Vec::new();
             Ok(match ext.as_str() {
                 "sut" | "bfps" => {
                     let list = paint_formats::csp::load(path).map_err(|e| e.to_string())?;
                     skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "CSP", &set), b.name.clone())).collect(), "Clip Studio", skipped)
+                    (convert(list, "CSP")?, "Clip Studio", skipped)
                 }
                 "kpp" | "bundle" => {
                     let list = if ext == "bundle" { paint_formats::krita::load_bundle(path) } else { paint_formats::krita::load_kpp(path).map(|b| vec![b]) }.map_err(|e| e.to_string())?;
                     skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "Krita", &set), b.name.clone())).collect(), "Krita", skipped)
+                    (convert(list, "Krita")?, "Krita", skipped)
                 }
                 "abr" => {
                     let list = std::fs::read(path).map_err(|e| e.to_string()).and_then(|d| paint_formats::brush_tip::abr_brushes(&d).map_err(|e| e.to_string()))?;
                     skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "Photoshop", &set), b.name.clone())).collect(), "Photoshop", skipped)
+                    (convert(list, "Photoshop")?, "Photoshop", skipped)
                 }
                 "saitdat" | "saitgrp" => {
                     // инструмент или группа своих инструментов SAI 2 (папка `custool`)
@@ -5193,7 +5651,7 @@ app.open_canvas_dialog(d == "resolution")
                     let bmp = std::fs::read(path.with_extension("bmp")).map_err(|e| e.to_string())?;
                     let tex = paint_core::paper::PaperTexture::from_bmp(&bmp).ok_or_else(|| tr("Картинка формы не прочитана").to_string())?;
                     let st = paint_core::Stamp { color: None, width: tex.width, height: tex.height, alpha: tex.gray };
-                    let saved = paint_core::paper::save_tip(&format!("SAI 2 {set}"), &paint_formats::brush_tip::shrink(st, paint_formats::brush_tip::MAX_SIDE)).map_err(|e| e.to_string())?;
+                    let saved = resources.save_tips(&format!("SAI 2 {set}"), &[paint_formats::brush_tip::shrink(st, paint_formats::brush_tip::MAX_SIDE)]).map_err(|e| e.to_string())?;
                     b.grain.tip = Some(saved);
                     b.custom = Some(set.clone());
                     b.extra = "SAI 2".to_string();
@@ -5201,12 +5659,12 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 "gbr" | "gih" => {
                     let (name, cells, random) = paint_formats::brush_tip::load_all(path).map_err(|e| e.to_string())?;
-                    let saved = paint_core::paper::save_tips(&name, &cells).map_err(|e| e.to_string())?;
+                    let saved = resources.save_tips(&name, &cells).map_err(|e| e.to_string())?;
                     (vec![(tip_brush(saved, random), name)], "GIMP", skipped)
                 }
                 _ => {
                     let files = paint_formats::pack::read(path).map_err(|e| e.to_string())?;
-                    let list = paint_brush::from_files(&files, tr("Кисть"));
+                    let list = paint_brush::unpack_into(&files, tr("Кисть"), resources).map_err(i18n::brush_error)?;
                     (list.into_iter().map(|b| { let n = b.custom.clone().unwrap_or_else(|| tr(b.kind.label()).to_string()); (b, n) }).collect(), "GrazySAI", skipped)
                 }
             })
@@ -5216,18 +5674,67 @@ app.open_canvas_dialog(d == "resolution")
         if list.is_empty() {
             return Err(tr("В файле нет кистей").to_string());
         }
-        lib.keep_original(path);
+        let number = lib.keep_original(path, originals).map_err(|e| e.to_string())?;
+        // SAI group names come from the group metadata, not individual file names.
+        let set = if number > 1 && !matches!(ext.as_str(), "saitdat" | "saitgrp") {
+            format!("{set} ({number})")
+        } else {
+            set
+        };
+        // Reserve every original label first, including explicit names such as "Ink (2)".
+        // Derive the same labels on every import regardless of edits in the library.
+        let mut reserved: std::collections::HashSet<_> = list.iter().map(|(_, n)| n.clone()).collect();
+        let mut next = HashMap::new();
+        let existing: std::collections::HashSet<_> = lib.entries.iter()
+            .filter(|e| e.source == source && e.set == set)
+            .map(|e| e.import_name.as_ref().unwrap_or(&e.name).clone()).collect();
         let mut added = 0;
-        for (b, name) in &list {
-            // та же кисть того же набора уже есть — второй раз не добавляется
-            if lib.entries.iter().any(|e| e.source == source && e.set == set && e.name == *name) {
-                continue;
+        for (b, base) in &list {
+            let counter = next.entry(base).or_insert(0usize);
+            let name = loop {
+                *counter += 1;
+                if *counter == 1 { break base.clone(); }
+                let candidate = format!("{base} ({counter})");
+                if reserved.insert(candidate.clone()) { break candidate; }
+            };
+            if existing.contains(&name) { continue; }
+            if let Err(error) = lib.add(b, &name, source, &set) {
+                lib.rollback_import(lib.entries.len() - added);
+                return Err(error);
             }
-            if lib.add(b, name, source, &set).is_ok() {
-                added += 1;
-            }
+            added += 1;
         }
         Ok((added, skipped.into_iter().map(str::to_string).collect()))
+    }
+
+    /// Commit drafts before changing selection. An empty draft means "clear all tags".
+    fn finish_library_edits(&mut self) -> bool {
+        let win = &mut self.lib_win;
+        if win.rename.is_none() && win.tag.is_none() { return true; }
+        if let (Some(id), Some(lib)) = (&win.sel, self.lib.as_mut()) {
+            let result = lib.edit(id, |entry| {
+                if let Some(name) = win.rename.as_deref().map(str::trim).filter(|v| !v.is_empty() && *v != entry.name) {
+                    let previous = std::mem::replace(&mut entry.name, name.to_owned());
+                    entry.import_name.get_or_insert(previous);
+                }
+                if let Some(tags) = &win.tag {
+                    entry.tags = tags.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect();
+                }
+            });
+            if let Err(error) = result {
+                self.status = error;
+                return false;
+            }
+        }
+        win.rename = None;
+        win.tag = None;
+        true
+    }
+
+    fn select_library_entry(&mut self, id: String) {
+        if self.lib_win.sel.as_ref() != Some(&id) && self.finish_library_edits() {
+            self.lib_win.sel = Some(id);
+        }
     }
 
     /// Окно библиотеки: отдельным окном системы (можно унести на другой монитор, «поверх
@@ -5257,7 +5764,7 @@ app.open_canvas_dialog(d == "resolution")
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("brush_library"), builder, |ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     let mut open = true;
-                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
+                    egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show_fitted(ctx, |ui| self.library_ui(ui));
                     closed = !open;
                 } else {
                     if raise {
@@ -5269,21 +5776,14 @@ app.open_canvas_dialog(d == "resolution")
             });
         } else {
             let mut open = true;
-            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show(ctx, |ui| self.library_ui(ui));
+            egui::Window::new(&title).id(egui::Id::new("lib_win")).open(&mut open).default_size(fit_win_size(ctx, 900.0, 560.0)).show_fitted(ctx, |ui| self.library_ui(ui));
             closed = !open;
         }
         if closed {
+            if !self.finish_library_edits() { return; }
             self.lib_win.open = false;
-            // просмотренные — уже не «новые»
             if let Some(lib) = self.lib.as_mut() {
-                let mut changed = false;
-                for e in lib.entries.iter_mut().filter(|e| e.new) {
-                    e.new = false;
-                    changed = true;
-                }
-                if changed {
-                    lib.save();
-                }
+                if let Err(error) = lib.mark_seen() { self.status = error; }
             }
             if self.lib_win.filter == library::Filter::New {
                 self.lib_win.filter = library::Filter::All;
@@ -5297,7 +5797,7 @@ app.open_canvas_dialog(d == "resolution")
         use library::Filter;
         let Some(lib) = self.lib.as_ref() else { return };
         let (sources, sets, tags) = lib.groups();
-        let entries = lib.entries.clone();
+        let entries = &lib.entries;
         let count = |f: &Filter| entries.iter().filter(|e| f.matches(e, "")).count();
         // верхняя строка
         let mut add = false;
@@ -5322,8 +5822,9 @@ app.open_canvas_dialog(d == "resolution")
         let mut take = None;
         let mut act: Option<(String, u8)> = None;
         let filter = self.lib_win.filter.clone();
-        let search = self.lib_win.search.clone();
-        let shown: Vec<library::Entry> = entries.iter().filter(|e| filter.matches(e, &search)).cloned().collect();
+        let search = self.lib_win.search.trim().to_lowercase();
+        let shown: Vec<_> = entries.iter().filter(|e| filter.matches(e, &search)).collect();
+        let mut finish_edits = false;
         ui.horizontal_top(|ui| {
             // разделы
             ui.vertical(|ui| {
@@ -5336,15 +5837,14 @@ app.open_canvas_dialog(d == "resolution")
                         pick_filter = Some(f);
                     }
                 }
-                let block = |ui: &mut egui::Ui, head: &str, items: &[String], make: &dyn Fn(String) -> Filter, pick: &mut Option<Filter>| {
+                let block = |ui: &mut egui::Ui, head: &str, items: &[(String, usize)], make: &dyn Fn(String) -> Filter, pick: &mut Option<Filter>| {
                     if items.is_empty() {
                         return;
                     }
                     ui.add_space(4.0);
                     ui.weak(head);
-                    for it in items {
+                    for (it, n) in items {
                         let f = make(it.clone());
-                        let n = count(&f);
                         if ui.selectable_label(filter == f, format!("  {it} ({n})")).clicked() {
                             *pick = Some(f);
                         }
@@ -5354,9 +5854,8 @@ app.open_canvas_dialog(d == "resolution")
                 if !sets.is_empty() {
                     ui.add_space(4.0);
                     ui.weak(tr("Наборы"));
-                    for set in &sets {
+                    for (set, n) in &sets {
                         let f = Filter::Set(set.clone());
-                        let n = count(&f);
                         ui.horizontal(|ui| {
                             if ui.small_button("×").on_hover_text(tr("Удалить набор из библиотеки…")).clicked() {
                                 ask_delete_set = Some(set.clone());
@@ -5380,13 +5879,22 @@ app.open_canvas_dialog(d == "resolution")
                 let card = self.lib_win.card;
                 let list = self.lib_win.list;
                 let sel = self.lib_win.sel.clone();
-                egui::ScrollArea::vertical().id_salt("lib_cards").max_height(ui.available_height() - 64.0).max_width(ui.available_width()).auto_shrink([false, false]).show(ui, |ui| {
-                    let per_row = if list { 1 } else { ((ui.available_width() + 6.0) / (card + 6.0)).floor().max(1.0) as usize };
-                    for row in shown.chunks(per_row) {
+                let width = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let usable = (width - ui.spacing().scroll.allocated_width()).max(0.0);
+                let per_row = if list { 1 } else { ((usable + gap) / (card + gap)).floor().max(1.0) as usize };
+                let height = if list { 34.0 } else { card * 0.25 + 30.0 };
+                let rows = shown.len().div_ceil(per_row);
+                let mut visible = std::collections::HashSet::new();
+                egui::ScrollArea::vertical().id_salt("lib_cards").max_height((ui.available_height() - 64.0).max(0.0))
+                    .max_width(width).auto_shrink([false, false]).show_rows(ui, height, rows, |ui, range| {
+                    let start = range.start * per_row;
+                    let end = (range.end * per_row).min(shown.len());
+                    for row in shown[start..end].chunks(per_row) {
                         ui.horizontal(|ui| {
                             for e in row {
+                                visible.insert(e.id.as_str());
                                 let tex = self.lib_tex.get(&e.id).cloned().or_else(|| {
-                                    let lib = self.lib.as_ref()?;
                                     let (w, h, rgba) = lib.preview(&e.id)?;
                                     // образец на шашке, как над настройками кисти
                                     let mut px = Vec::with_capacity(rgba.len());
@@ -5402,7 +5910,7 @@ app.open_canvas_dialog(d == "resolution")
                                     Some(t)
                                 });
                                 let selected = sel.as_deref() == Some(e.id.as_str());
-                                let size = if list { Vec2::new(ui.available_width(), 34.0) } else { Vec2::new(card, card * 0.25 + 30.0) };
+                                let size = Vec2::new(if list { ui.available_width() } else { card }, height);
                                 let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                                 let p = ui.painter_at(rect);
                                 p.rect_filled(rect, 3.0, if selected { sai_ui::select_bg() } else { sai_ui::gray(250) });
@@ -5441,6 +5949,9 @@ app.open_canvas_dialog(d == "resolution")
                         });
                     }
                 });
+                if self.lib_tex.len() > 256 {
+                    self.lib_tex.retain(|id, _| visible.contains(id.as_str()));
+                }
                 // выбранная кисть: имя, метки, «Взять в сетку»
                 ui.separator();
                 let sel_entry = self.lib_win.sel.as_ref().and_then(|id| self.lib.as_ref()?.entries.iter().find(|e| &e.id == id).cloned());
@@ -5448,28 +5959,19 @@ app.open_canvas_dialog(d == "resolution")
                     ui.horizontal(|ui| {
                         let mut name = self.lib_win.rename.clone().unwrap_or_else(|| e.name.clone());
                         ui.label(tr("Название:"));
-                        let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(170.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut name).id(egui::Id::new(("library_name", &e.id))).desired_width(170.0));
                         if r.changed() {
                             self.lib_win.rename = Some(name.clone());
                         }
-                        if r.lost_focus() && !name.trim().is_empty() && name != e.name {
-                            if let Some(en) = self.lib.as_mut().and_then(|l| l.get_mut(&e.id)) {
-                                en.name = name.trim().to_string();
-                            }
-                            act = Some((e.id.clone(), 3));
-                        }
+                        finish_edits |= r.lost_focus();
                         ui.label(tr("Метки:"));
-                        if self.lib_win.tag.is_empty() {
-                            self.lib_win.tag = e.tags.join(", ");
+                        let mut tags = self.lib_win.tag.clone().unwrap_or_else(|| e.tags.join(", "));
+                        let r = ui.add(egui::TextEdit::singleline(&mut tags).id(egui::Id::new(("library_tags", &e.id)))
+                            .hint_text(tr("через запятую")).desired_width(150.0));
+                        if r.changed() {
+                            self.lib_win.tag = Some(tags);
                         }
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.lib_win.tag).hint_text(tr("через запятую")).desired_width(150.0));
-                        if r.lost_focus() {
-                            let tags: Vec<String> = self.lib_win.tag.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect();
-                            if let Some(en) = self.lib.as_mut().and_then(|l| l.get_mut(&e.id)) {
-                                en.tags = tags;
-                            }
-                            act = Some((e.id.clone(), 3));
-                        }
+                        finish_edits |= r.lost_focus();
                         if ui.button(tr("Взять в сетку")).clicked() {
                             take = Some(e.id.clone());
                         }
@@ -5479,18 +5981,27 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
         });
+        if (finish_edits || take.is_some() || act.is_some() || ask_delete_set.is_some()) && !self.finish_library_edits() {
+            return;
+        }
         if let Some(set) = ask_delete_set {
             self.lib_win.delete_set = Some(set);
         }
         if let Some(set) = self.lib_win.delete_set.clone() {
-            let n = entries.iter().filter(|e| e.set == set).count();
+            let n = sets.iter().find(|(s, _)| s == &set).map_or(0, |(_, n)| *n);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(Color32::from_rgb(190, 50, 30), trf("Удалить набор «{0}» ({1} кистей) из библиотеки?", &[&set, &n]));
                 if ui.button(tr("Да")).clicked() {
+                    if !self.finish_library_edits() { return; }
                     if let Some(lib) = self.lib.as_mut() {
-                        let ids = lib.remove_set(&set);
-                        lib.save();
+                        let ids: std::collections::HashSet<_> = match lib.remove_set(&set) {
+                            Ok(ids) => ids.into_iter().collect(),
+                            Err(error) => {
+                                self.status = error;
+                                return;
+                            }
+                        };
                         self.lib_tex.retain(|id, _| !ids.contains(id));
                         if self.lib_win.sel.as_ref().is_some_and(|id| ids.contains(id)) {
                             self.lib_win.sel = None;
@@ -5510,34 +6021,22 @@ app.open_canvas_dialog(d == "resolution")
             self.lib_win.filter = f;
         }
         match act {
-            Some((id, 0)) => {
-                if self.lib_win.sel.as_deref() != Some(id.as_str()) {
-                    self.lib_win.rename = None;
-                    self.lib_win.tag.clear();
-                }
-                self.lib_win.sel = Some(id);
-            }
+            Some((id, 0)) => self.select_library_entry(id),
             Some((id, 1)) => {
                 if let Some(lib) = self.lib.as_mut() {
-                    if let Some(e) = lib.get_mut(&id) {
-                        e.fav = !e.fav;
-                    }
-                    lib.save();
+                    if let Err(error) = lib.edit(&id, |e| e.fav = !e.fav) { self.status = error; }
                 }
             }
             Some((id, 2)) => {
                 if let Some(lib) = self.lib.as_mut() {
-                    lib.remove(&id);
-                    lib.save();
+                    if let Err(error) = lib.remove(&id) {
+                        self.status = error;
+                        return;
+                    }
                 }
                 self.lib_tex.remove(&id);
                 if self.lib_win.sel.as_deref() == Some(id.as_str()) {
                     self.lib_win.sel = None;
-                }
-            }
-            Some((_, 3)) => {
-                if let Some(lib) = &self.lib {
-                    lib.save();
                 }
             }
             _ => {}
@@ -5553,11 +6052,19 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    // A manual tab switch leaves the current brush active. Reveal its actual
+    // group even when an explicit selection keeps the same brush index.
+    fn select_grid_brush(&mut self, index: usize) {
+        self.brush = index;
+        self.tab_brush = index;
+        self.tool_group = self.brushes[index].group;
+        self.tool = Tool::Brush;
+    }
+
     /// Взять кисть библиотеки в сетку — в группу «Библиотека» (уже взятая просто выбирается).
     fn take_from_library(&mut self, id: &str) {
         if let Some(i) = self.brushes.iter().position(|b| b.lib_id.as_deref() == Some(id)) {
-            self.brush = i;
-            self.tool = Tool::Brush;
+            self.select_grid_brush(i);
             return;
         }
         let Some(lib) = self.lib.as_mut() else { return };
@@ -5565,11 +6072,8 @@ app.open_canvas_dialog(d == "resolution")
             self.status = tr("Кисть библиотеки не открылась").to_string();
             return;
         };
-        let entry = lib.get_mut(id).map(|e| {
-            e.new = false;
-            e.clone()
-        });
-        lib.save();
+        let saved = lib.edit(id, |e| e.new = false);
+        let entry = lib.entries.iter().find(|e| e.id == id).cloned();
         if let Some(e) = &entry {
             brush.custom = Some(e.name.clone());
             brush.extra = e.source.clone();
@@ -5583,22 +6087,38 @@ app.open_canvas_dialog(d == "resolution")
             }
         };
         self.brushes.push(BrushTool { brush, key: None, reserved: None, before_restore: None, group, lib_id: Some(id.to_string()) });
-        self.brush = self.brushes.len() - 1;
-        self.tool = Tool::Brush;
+        self.select_grid_brush(self.brushes.len() - 1);
         self.grain_names = None;
         self.status = trf("Кисть «{0}» — в группе «{1}»", &[&entry.map(|e| e.name).unwrap_or_default(), &tr("Библиотека")]);
+        if let Err(error) = saved { self.status = error; }
     }
 
-    /// Палитра GIMP или Krita — в образцы цвета (вместо прежних, по порядку).
+    /// Палитры открываются отдельными наборами, без замены текущих образцов.
     fn load_palette(&mut self, path: &std::path::Path) {
         match paint_formats::palette::load(path) {
+            Ok(p) if p.colors.is_empty() => {
+                self.status = tr("В палитре нет доступных цветов RGB").to_string();
+            }
             Ok(p) => {
-                let n = p.colors.len().min(SWATCHES);
-                for (i, slot) in self.swatches.iter_mut().enumerate() {
-                    *slot = p.colors.get(i).map(|(c, _)| Color32::from_rgb(c[0], c[1], c[2]));
+                let first = self.swatch_sets.len();
+                let name = p.name.replace(['\n', '\r'], " ");
+                let mut used: std::collections::HashSet<_> = self.swatch_sets.iter().map(|(n, _)| n.clone()).collect();
+                let mut number = 0;
+                for page in p.colors.chunks(SWATCHES) {
+                    let label = loop {
+                        number += 1;
+                        let candidate = if number == 1 { name.clone() } else { format!("{name} ({number})") };
+                        if used.insert(candidate.clone()) { break candidate; }
+                    };
+                    let mut colors = vec![None; SWATCHES];
+                    for (slot, ([r, g, b], _)) in colors.iter_mut().zip(page) {
+                        *slot = Some(Color32::from_rgb(*r, *g, *b));
+                    }
+                    self.swatch_sets.push((label, colors));
                 }
                 self.color_views[4] = true;
-                self.status = trf("Палитра «{0}»: {1} цветов в образцах", &[&p.name, &n]);
+                self.switch_swatch_set(first);
+                self.status = trf("Палитра «{0}»: {1} цветов в образцах", &[&name, &p.colors.len()]);
             }
             Err(e) => self.status = trf("Палитра не открылась: {0}", &[&e]),
         }
@@ -5608,6 +6128,29 @@ app.open_canvas_dialog(d == "resolution")
         let hsv = sai_ui::rgb_to_hsv(c);
         let hue = if hsv[1] == 0.0 { self.hsv[0] } else { hsv[0] };
         self.hsv = [hue, hsv[1], hsv[2]];
+    }
+
+    /// Числовой ввод в панели цвета. Значения каналов всегда целые.
+    fn rgb_fields(&mut self, ui: &mut egui::Ui) -> [Rect; 3] {
+        let c = self.color();
+        let mut rgb = [c.r(), c.g(), c.b()];
+        let mut changed = false;
+        let fields = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            std::array::from_fn(|i| {
+                let name = ["R", "G", "B"][i];
+                ui.label(egui::RichText::new(name).small().strong());
+                let field = ui.add(egui::DragValue::new(&mut rgb[i]).speed(1.0))
+                    .on_hover_text(tr("Ввод цвета по цифрам"));
+                changed |= field.changed();
+                field.rect
+            })
+        }).inner;
+        if changed {
+            self.set_color(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            self.transparent = false;
+        }
+        fields
     }
 
     fn color(&self) -> Color32 {
@@ -5659,7 +6202,7 @@ app.open_canvas_dialog(d == "resolution")
             self.import_csp(&path);
             return;
         }
-        if ext == "clip" || ext == "psd" || ext == "psb" || ext == "ora" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
+        if ext == "clip" || ext == "psd" || ext == "psb" || ext == "ora" || ext == "kra" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
             let started = Instant::now();
             let loaded = read_guarded(|| paint_formats::convert::load(&path));
             match loaded {
@@ -5677,8 +6220,9 @@ app.open_canvas_dialog(d == "resolution")
                         &[&files::display_path(&path), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
-                    // .clip пока не записываем: первое сохранение предлагает .sai2.
-                    self.file = if ext == "clip" { None } else { Some(path) };
+                    // Путь отличает импортированный CLIP от пустого холста.
+                    // save() разрешает прямую запись только для layered_ext.
+                    self.file = Some(path);
                     self.selected = first_raster(&self.doc.layers).unwrap_or_default();
                     self.live = None;
                     self.fit_pending = true;
@@ -5808,25 +6352,24 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Закончить начатое на холсте (штрих, трансформация, окна с предпросмотром) перед сменой вкладки.
     fn settle(&mut self) {
+        self.plugin_ask = None;
+        self.cancel_figure();
         self.timeline.playing = None;
         if self.transform.is_some() {
             self.finish_transform(true);
         }
         self.finish_filter(false);
         self.finish_gradient(true);
-        if let Some(d) = self.outline_dialog.take() {
-            let keys = self.doc.set_layer_pixels(&d.path, d.original);
-            self.invalidate(keys);
-        }
-        if let Some(d) = self.grow_dialog.take() {
-            self.doc.selection = d.original;
-        }
+        self.finish_outline(false);
+        self.finish_grow(false);
         // Finish edits while their layer paths still belong to this canvas.
         self.end_stroke();
         self.end_move();
         self.sel_poly = None;
         self.finish_text(true);
         self.layer_props = None;
+        self.bg_color_edit = None;
+        self.canvas_dialog = None;
     }
 
     /// Перейти на вкладку `i`.
@@ -5922,6 +6465,7 @@ app.open_canvas_dialog(d == "resolution")
         let pristine = self.file.is_none() && !self.active_dirty() && !self.doc.can_undo();
         self.picked_layers.clear();
         if pristine {
+            self.discard_scene_edit();
             self.mask_edit = false;
             self.last_end = None;
             self.line_plot = None;
@@ -5971,6 +6515,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         self.settle();
+        self.discard_scene_edit();
         self.canvas.clear();
         if self.tabs.len() == 1 {
             self.last_end = None;
@@ -5993,6 +6538,11 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Закрыть вкладку, спросив, если в ней есть несохранённое.
+    fn cancel_close_tab(&mut self) {
+        self.close_ask = None;
+        self.closing_all = false;
+    }
+
     fn request_close_tab(&mut self, i: usize) {
         let dirty = if i == self.active_tab { self.active_dirty() } else { self.tabs.get(i).and_then(|t| t.as_ref()).is_some_and(|t| t.dirty) };
         if dirty {
@@ -6055,7 +6605,9 @@ app.open_canvas_dialog(d == "resolution")
             self.finish_transform(true);
         }
         match self.file.clone() {
-            Some(f) if self.exit_saving && !self.had_vectors && layered_ext(&f).is_some() && self.shared_save_target(&f) => {
+            // The recovery record only has a path, not the version on disk.
+            Some(f) if self.canvas.restored || files::saf_needs_picker(&f, false) => self.ask_save_as(),
+            Some(f) if !self.had_vectors && layered_ext(&f).is_some() && self.shared_save_target(&f) => {
                 self.prompt_save_path(numbered_path(&f));
             }
             Some(f) if !self.had_vectors && layered_ext(&f).is_some() => self.save_to(f),
@@ -6072,6 +6624,9 @@ app.open_canvas_dialog(d == "resolution")
             self.finish_transform(true);
         }
         match self.file.clone() {
+            Some(f) if !self.had_vectors && layered_ext(&f).is_some() && files::saf_needs_picker(&f, true) => {
+                self.prompt_save_path(numbered_path(&f));
+            }
             Some(f) if !self.had_vectors && layered_ext(&f).is_some() => self.save_to(numbered_path(&f)),
             _ => self.ask_save_as(),
         }
@@ -6082,13 +6637,15 @@ app.open_canvas_dialog(d == "resolution")
     fn shared_save_target(&self, path: &std::path::Path) -> bool {
         let canonical = path.canonicalize().ok();
         self.tabs.iter().flatten().filter_map(|tab| tab.file.as_deref()).any(|other| {
-            other == path || canonical.as_ref().is_some_and(|p| other.canonicalize().as_ref().ok() == Some(p))
+            other == path || files::same_saf_document(path, other) || canonical.as_ref().is_some_and(|p| other.canonicalize().as_ref().ok() == Some(p))
         })
     }
 
     fn ask_save_as(&mut self) {
         let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(tr("НовыйХолст1.sai2")));
-        let suggested = if self.had_vectors {
+        let suggested = if self.canvas.restored && self.file.is_some() {
+            numbered_path(&base.with_extension("sai2"))
+        } else if self.had_vectors {
             let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             base.with_file_name(format!("{stem}-paint-rs.sai2"))
         } else {
@@ -6133,7 +6690,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn open_viewer_at(&mut self, dir: PathBuf, mode: file_viewer::Mode, name: String) {
         let mut v = file_viewer::FileViewer::new(mode, dir, name, self.viewer_marks.clone());
-        (v.view, v.sort) = self.viewer_view;
+        v.restore_view(self.viewer_view);
         self.viewer = Some((self.canvas.id, v));
     }
 
@@ -6142,7 +6699,7 @@ app.open_canvas_dialog(d == "resolution")
         let Some(dir) = file_viewer::saf_cache_dir() else { return };
         let _ = std::fs::create_dir_all(&dir);
         let mut v = file_viewer::FileViewer::new_private_cache(file_viewer::Mode::Browse, dir, String::new(), self.viewer_marks.clone());
-        (v.view, v.sort) = self.viewer_view;
+        v.restore_view(self.viewer_view);
         self.viewer = Some((self.canvas.id, v));
     }
 
@@ -6192,13 +6749,22 @@ app.open_canvas_dialog(d == "resolution")
             return true; // одно окно за раз
         }
         let Some(ctx) = self.ctx.clone() else { return false };
-        self.file_dialog = Some((self.canvas.id, files::ask(ask, suggested, &ctx)));
+        self.track_dialog(files::ask(ask, suggested, &ctx));
         true
+    }
+
+    fn track_dialog(&mut self, pending: files::Pending) {
+        let brushes = match pending.ask {
+            files::Ask::SaveBrush(i) => self.brush_snapshot(Some(i)),
+            files::Ask::SaveBrushSet => self.brush_snapshot(None),
+            _ => Vec::new(),
+        };
+        self.file_dialog = Some(FileRequest { owner: self.canvas.id, layer: self.selected_uid(), pending, brushes });
     }
 
     // Индексы вкладок сдвигаются при закрытии. Искать исходный холст по его
     // постоянному номеру и проверять результат переключения (может идти мазок).
-    fn complete_write(&mut self, owner: u64, ask: files::Ask, path: PathBuf) {
+    fn activate_dialog_owner(&mut self, owner: u64) -> bool {
         if self.canvas.id != owner {
             if let Some(view) = self.views.iter().position(|v| {
                 self.tabs[v.canvas].as_ref().is_some_and(|t| t.canvas.id == owner)
@@ -6208,23 +6774,28 @@ app.open_canvas_dialog(d == "resolution")
         }
         if self.canvas.id != owner || self.live.is_some() {
             self.status = tr("Отмена").to_string();
-            return;
+            return false;
         }
-        // AnimExport пишет синхронно — flush сразу. RecordExport пишет в отдельном
-        // потоке, его flush отложен в recording_tick (иначе гонка: пустой файл в URI).
-        let flush_after = matches!(ask, files::Ask::AnimExport(_));
-        let saf_path = path.clone();
+        true
+    }
+
+    fn complete_write(&mut self, owner: u64, ask: files::Ask, path: PathBuf) {
+        if !self.activate_dialog_owner(owner) { return; }
         match ask {
             files::Ask::SaveAs => self.save_to(path),
             files::Ask::Export(ext) => self.export_to(path, ext),
             files::Ask::AnimExport(k) => self.run_anim_export(k, path),
-            files::Ask::RecordExport(_) => self.run_record_export(path),
+            files::Ask::RecordExport(zip) => self.run_record_export(path, zip),
             _ => unreachable!(),
         }
-        if flush_after {
-            if let Err(e) = files::saf_flush(&saf_path) {
-                    self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&saf_path), &e]);
-            }
+    }
+
+    fn answer_write(&mut self, yes: bool) {
+        let Some((action, path)) = self.confirm_write.take() else { return };
+        if !yes { return; }
+        match action {
+            ConfirmWrite::Canvas(owner, ask) => self.complete_write(owner, ask, path),
+            ConfirmWrite::Brushes(brushes) => self.save_brush_file(path, brushes),
         }
     }
 
@@ -6232,6 +6803,7 @@ app.open_canvas_dialog(d == "resolution")
         let ext = match ask {
             files::Ask::SaveAs => layered_ext(&path).unwrap_or("sai2"),
             files::Ask::Export(ext) => ext,
+            files::Ask::AnimExport(2 | 4) if cfg!(target_os = "android") => "zip",
             files::Ask::AnimExport(3) => "mp4",
             files::Ask::AnimExport(0) => "gif",
             files::Ask::RecordExport(true) => "zip",
@@ -6241,7 +6813,7 @@ app.open_canvas_dialog(d == "resolution")
         let target = files::with_ext(path.clone(), ext);
         if target != path && target.exists() {
             // Системное окно проверяло другое имя.
-            self.confirm_write = Some((owner, ask, target));
+            self.confirm_write = Some((ConfirmWrite::Canvas(owner, ask), target));
         } else {
             self.complete_write(owner, ask, target);
         }
@@ -6249,9 +6821,17 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Ответ системного окна, если пришёл.
     fn poll_file_dialog(&mut self) {
-        let Some(answer) = self.file_dialog.as_ref().and_then(|(_, d)| d.poll()) else { return };
-        let (owner, pending) = self.file_dialog.take().unwrap();
+        let Some(answer) = self.file_dialog.as_ref().and_then(|request| request.pending.poll()) else { return };
+        let FileRequest { owner, pending, layer, brushes } = self.file_dialog.take().unwrap();
         match (answer, pending.ask) {
+            #[cfg(any(test, target_os = "android"))]
+            (files::Answer::Failed(error), ask) => {
+                if ask == files::Ask::SaveAs && self.exit_saving {
+                    self.exit_saving = false;
+                    self.exit_waiting = None;
+                }
+                self.status = error;
+            }
             (files::Answer::Path(p), files::Ask::Open) => {
                 self.open_path = p.display().to_string();
                 self.open(p);
@@ -6259,7 +6839,16 @@ app.open_canvas_dialog(d == "resolution")
             (files::Answer::Path(p), ask @ (files::Ask::SaveAs | files::Ask::Export(_) |
                 files::Ask::AnimExport(_) | files::Ask::RecordExport(_))) => self.picked_write(owner, ask, p),
             (files::Answer::Path(p), files::Ask::Model3d(add)) => {
+                if !self.activate_dialog_owner(owner) { return; }
+                let mut target = self.selected.clone();
+                if !layer.is_some_and(|uid| resolve_preview(&self.doc, uid, &mut target))
+                    || (add && self.doc.layer(&target).is_none_or(|l| l.scene3d.is_none())) {
+                    self.status = tr("Отмена").to_string();
+                    return;
+                }
+                self.selected = target;
                 if add {
+                    self.s3d_sync();
                     self.s3d_add_model(&p);
                 } else {
                     self.s3d_new_layer(&p);
@@ -6276,8 +6865,12 @@ app.open_canvas_dialog(d == "resolution")
                 self.watermark.image = Some(p);
                 self.watermark_preview = None;
             }
-            (files::Answer::Path(p), files::Ask::SaveBrush(i)) => self.save_brush_file(files::with_ext(p, "gsbrush"), Some(i)),
-            (files::Answer::Path(p), files::Ask::SaveBrushSet) => self.save_brush_file(files::with_ext(p, "gsbrushes"), None),
+            (files::Answer::Path(p), ask @ (files::Ask::SaveBrush(_) | files::Ask::SaveBrushSet)) => {
+                let ext = if matches!(ask, files::Ask::SaveBrushSet) { "gsbrushes" } else { "gsbrush" };
+                let target = files::with_ext(p.clone(), ext);
+                let exact = target == p;
+                self.request_brush_write(target, brushes, exact);
+            }
             (files::Answer::Unavailable, files::Ask::Open) => self.show_open = true,
             (files::Answer::Unavailable, files::Ask::SaveAs) => self.show_save_as = Some(owner),
             (files::Answer::Unavailable, files::Ask::Reference) => self.status = String::from(tr("Перетащите картинку в окно с Ctrl")),
@@ -6292,13 +6885,46 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    fn save_to(&mut self, path: PathBuf) {
-        self.finish_pending_scene();
+    fn finish_drawing_for_write(&mut self) {
+        if self.stroke_in_progress() { self.end_stroke(); }
+        self.end_move();
         self.finish_gradient(true);
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
+        self.finish_outline(true);
+        self.finish_grow(true);
+        if self.filter.is_some() { self.finish_filter(true); }
+        if self.transform.is_some() { self.finish_transform(true); }
         self.finish_text(true);
+    }
+
+    // Clearing a recovery slot deletes its file, even after an atomic replacement.
+    fn recovery_target(&self, path: &std::path::Path) -> bool {
+        let resolved = std::cell::OnceCell::new();
+        self.canvas.slot.iter()
+            .chain(self.tabs.iter().flatten().filter_map(|tab| tab.canvas.slot.as_ref()))
+            .chain(self.recovery_found.iter())
+            .any(|slot| {
+                slot.file == path || resolved.get_or_init(|| path.canonicalize().ok()).as_ref()
+                    .is_some_and(|p| slot.file.canonicalize().as_ref().ok() == Some(p))
+            })
+    }
+
+    fn save_to(&mut self, path: PathBuf) {
+        self.write_canvas_to(path);
+        // При отказе записи сохраняем причину ошибки. Иначе следующий
+        // check_exit примет отказ за отмену диалога выбора файла.
+        if self.exit_saving && self.exit_waiting == Some(self.active_tab) && self.active_dirty() {
+            self.exit_saving = false;
+            self.exit_waiting = None;
+        }
+    }
+
+    fn write_canvas_to(&mut self, path: PathBuf) {
+        if self.recovery_target(&path) {
+            self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &std::io::ErrorKind::AlreadyExists]);
+            return;
+        }
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
         let started = Instant::now();
         let result: Result<(), Box<dyn std::error::Error>> = match layered_ext(&path) {
             // стили слоя PSD и OpenRaster не хранят — в файл они идут пикселями (в рисовалке остаются стилями)
@@ -6328,8 +6954,8 @@ app.open_canvas_dialog(d == "resolution")
         if self.confirm_write.is_some() || self.file_dialog.is_some() {
             return;
         }
-        if path.exists() && !matches!(ask, files::Ask::AnimExport(2)) {
-            self.confirm_write = Some((self.canvas.id, ask, path));
+        if path.exists() && (cfg!(target_os = "android") || !matches!(ask, files::Ask::AnimExport(2))) {
+            self.confirm_write = Some((ConfirmWrite::Canvas(self.canvas.id, ask), path));
         } else {
             self.complete_write(self.canvas.id, ask, path);
         }
@@ -6357,8 +6983,8 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn export_to(&mut self, path: PathBuf, ext: &str) {
-        self.finish_pending_scene();
-        self.finish_gradient(true);
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
         let result: Result<(), Box<dyn std::error::Error>> = match ext {
             "psd" | "psb" | "ora" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
             _ if !self.doc.fits_flat() => Err(trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&self.doc.width, &self.doc.height]).into()),
@@ -6388,7 +7014,12 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(f) = self.filter.take() {
             self.filter_last = Some(FilterDialog { original: Default::default(), sel: Default::default(), ..f });
         }
-        self.move_drag = None;
+        if let Some(drag) = self.move_drag.take() { self.restore_move(drag); }
+        self.invalidate_display();
+    }
+
+    // A change to the canvas appearance must not discard a live edit.
+    fn invalidate_display(&mut self) {
         self.thumbs.clear();
         self.display.clear();
         self.disp_fallback = None;
@@ -6540,6 +7171,30 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
     fn render_pending(&mut self, budget: Duration) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        // The renderer borrows the preview only for this synchronous batch.
+        // Saving, recording and editing always see the real layer.
+        let mut preview = self.outline_dialog.take();
+        let mut swapped = false;
+        if let Some(d) = preview.as_mut() {
+            if d.mark == self.doc.history_mark() && resolve_preview(&self.doc, d.uid, &mut d.path) {
+                if let (Some(layer), Some(pixels)) = (self.doc.layer_mut(&d.path), d.shown.as_mut()) {
+                    std::mem::swap(&mut layer.pixels, pixels);
+                    swapped = true;
+                }
+            }
+        }
+        let changed = self.render_pending_tiles(budget);
+        if let Some(d) = preview.as_mut().filter(|_| swapped) {
+            std::mem::swap(&mut self.doc.layer_mut(&d.path).unwrap().pixels, d.shown.as_mut().unwrap());
+        }
+        self.outline_dialog = preview;
+        changed
+    }
+
+    fn render_pending_tiles(&mut self, budget: Duration) -> bool {
         let started = Instant::now();
         let mut changed = false;
         let (w, h) = (self.doc.width as i32, self.doc.height as i32);
@@ -6806,7 +7461,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn can_paint(&self) -> bool {
-        self.doc
+        !self.doc.parent_locked(&self.selected) && self.doc
             .layer(&self.selected)
             .is_some_and(|l| l.children.is_none() && l.visible && l.paintable())
     }
@@ -6913,7 +7568,7 @@ app.open_canvas_dialog(d == "resolution")
         let m = self.opts.min_pressure;
         let gate = |p: f32| ((p - m) / (1.0 - m)).max(0.0);
         let (raw, pressure, eraser, label) = match (fresh, touch_force) {
-            (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "WinTab" { tr("перо (WinTab)") } else { tr("перо (XInput 2)") }),
+            (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "AppKit" { "AppKit" } else if api == "WinTab" { tr("перо (WinTab)") } else { tr("перо (XInput 2)") }),
             (None, Some(f)) => {
                 let eraser = {
                     #[cfg(target_os = "android")]
@@ -7017,9 +7672,18 @@ app.open_canvas_dialog(d == "resolution")
         false
     }
 
+    fn selected_uid(&self) -> Option<u64> {
+        self.doc.layer(&self.selected).map(|layer| layer.uid)
+    }
+
+    fn vector_edit_allowed(&self, path: &[usize], uid: u64) -> bool {
+        !self.doc.parent_locked(path) && self.doc.layer(path).is_some_and(|l|
+            l.uid == uid && l.visible && !l.lock_paint && !l.lock_all)
+    }
+
     fn quick_nodes(&self) -> bool {
         self.tool == Tool::Brush && !self.mask_edit && !self.sel_tool() && self.line_tool == LineTool::Pen
-            && self.filter.is_none() && self.doc.layer(&self.selected).is_some_and(|l|
+            && !self.doc.parent_locked(&self.selected) && self.filter.is_none() && self.doc.layer(&self.selected).is_some_and(|l|
                 l.visible && !l.lock_all && !l.lock_paint && l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"))
     }
 
@@ -7028,6 +7692,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn begin_modified_stroke(&mut self, p: InputPoint, eraser_end: bool, remove: Option<bool>) {
+        self.sync_figure();
         // точки прошлого штриха (если его сбросили без `end_stroke`) — не в этот
         self.pending_points.clear();
         let (source, force, pointer) = self.pointer_touch_context();
@@ -7036,9 +7701,14 @@ app.open_canvas_dialog(d == "resolution")
         #[cfg(not(target_os = "android"))]
         let finger = false;
         self.stroke_touch = Some(StrokeTouchOrigin { pointer, source, force, finger });
+        if self.tool == Tool::Figures { self.begin_figure(p); return; }
         // A mask or selection brush must not dispatch to the underlying
         // vector tool, even when the selected layer contains linework.
         let vector_input = !self.mask_edit && !self.sel_tool();
+        if vector_input && self.doc.parent_locked(&self.selected) {
+            self.status = tr("Запрет рисования").to_string();
+            return;
+        }
         let shap = vector_input && self.doc.layer(&self.selected).is_some_and(|l| {
             l.visible && !l.lock_paint && !l.lock_all && l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")
         });
@@ -7052,6 +7722,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         if shap && self.filter.is_none() {
             // слой фигур: протяжка задаёт рамку фигуры
+            self.vector_drag_uid = self.selected_uid();
             self.shape_drag = Some((Vec2::new(p.x, p.y), Vec2::new(p.x, p.y)));
             return;
         }
@@ -7097,6 +7768,7 @@ app.open_canvas_dialog(d == "resolution")
                         _ => Vec::new(),
                     };
                     self.line_edit = Some(LineEdit {
+                        uid: layer.uid,
                         path: self.selected.clone(),
                         shapes,
                         orig_pixels: None,
@@ -7120,6 +7792,7 @@ app.open_canvas_dialog(d == "resolution")
             // перо слоя контура: точки копятся, по отрыву становятся кривой
             self.smoother = Stabilizer::with_level(self.stabilizer);
             let q = self.smoother.push(p);
+            self.vector_drag_uid = self.selected_uid();
             self.line_stroke = Some(vec![paint_core::vectorize::StrokePoint { at: [q.x as f64, q.y as f64], pressure: q.pressure as f64 }]);
             return;
         }
@@ -7148,7 +7821,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         if self.mask_edit && !self.sel_tool() {
-            if self.doc.layer(&self.selected).is_some_and(|l| l.lock_all || l.lock_paint) {
+            if self.doc.parent_locked(&self.selected) || self.doc.layer(&self.selected).is_some_and(|l| l.lock_all || l.lock_paint) {
                 self.status = tr("Запрет рисования").to_string();
                 return;
             }
@@ -7231,11 +7904,12 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.last_point = Some(p);
         let rgb = self.stroke_color(&mut stroke);
+        let Some(uid) = self.selected_uid() else { return };
+        let mut live = LiveStroke::on_layer(self.selected.clone(), uid, stroke, rgb);
         if self.line_from.is_some() {
-            self.live = Some(LiveStroke::new(self.selected.clone(), stroke, rgb));
+            self.live = Some(live);
             return;
         }
-        let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
         let q = self.smoother.push(p);
         self.shift_lock = None;
         let anti = self.brushes[tool_index].anti_hook;
@@ -7255,6 +7929,31 @@ app.open_canvas_dialog(d == "resolution")
         if !self.is_finger_stroke() {
             return;
         }
+        self.cancel_palette_stroke();
+    }
+
+    fn cancel_vector_drag(&mut self) {
+        self.vector_drag_uid = None;
+        self.shape_drag = None;
+        self.shape_node = None;
+        self.shape_moved = false;
+        self.line_stroke = None;
+        if let Some(mut edit) = self.line_edit.take() {
+            if let Some(original) = edit.orig_pixels {
+                if resolve_preview(&self.doc, edit.uid, &mut edit.path) {
+                    let keys = self.doc.set_layer_pixels(&edit.path, original);
+                    self.invalidate(keys);
+                    self.thumbs.clear();
+                }
+            }
+        }
+    }
+
+    fn cancel_palette_stroke(&mut self) {
+        self.cancel_vector_drag();
+        self.cancel_figure();
+        self.line_from = None;
+        self.last_point = None;
         if let Some(live) = self.live.take() {
             let keys = self.doc.live_cancel(live);
             self.invalidate(keys);
@@ -7270,7 +7969,6 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.sel_stroke = None;
         self.sel_subtract = false;
-        self.line_stroke = None;
         self.pending_points.clear();
         self.pending_start = None;
         self.hook = None;
@@ -7298,20 +7996,44 @@ app.open_canvas_dialog(d == "resolution")
         for (from, to) in mirror.reflections(a).into_iter().zip(mirror.reflections(b)) {
             let (u, v) = (screen(from.x, from.y), screen(to.x, to.y));
             let (r0, r1) = (radius(from), radius(to));
-            if u.distance(v) <= (r0 - r1).abs().max(0.01) {
-                painter.circle(if r0 >= r1 { u } else { v }, r0.max(r1), color, outline);
+            let shape = if u.distance(v) <= (r0 - r1).abs().max(0.01) {
+                egui::Shape::Circle(egui::epaint::CircleShape { center: if r0 >= r1 { u } else { v }, radius: r0.max(r1), fill: color, stroke: outline })
+            } else {
+                // Общие касательные двух кругов учитывают изменение нажима.
+                let angle = (v - u).angle();
+                let half = ((r0 - r1) / u.distance(v)).clamp(-1.0, 1.0).acos();
+                let mut points = Vec::with_capacity(34);
+                for (center, radius, start, end) in [(v, r1, -half, half), (u, r0, half, std::f32::consts::TAU - half)] {
+                    for i in 0..=16 {
+                        points.push(center + Vec2::angled(angle + start + (end - start) * i as f32 / 16.0) * radius);
+                    }
+                }
+                egui::Shape::convex_polygon(points, color, outline)
+            };
+            let Some((w, h)) = mirror.wrap else {
+                painter.add(shape);
                 continue;
-            }
-            // Общие касательные двух кругов учитывают изменение нажима.
-            let angle = (v - u).angle();
-            let half = ((r0 - r1) / u.distance(v)).clamp(-1.0, 1.0).acos();
-            let mut points = Vec::with_capacity(34);
-            for (center, radius, start, end) in [(v, r1, -half, half), (u, r0, half, std::f32::consts::TAU - half)] {
-                for i in 0..=16 {
-                    points.push(center + Vec2::angled(angle + start + (end - start) * i as f32 / 16.0) * radius);
+            };
+            // Повторяем готовый контур на видимых холстах, включая переходы через швы.
+            // Ограничиваем число копий при уходе указателя далеко за пределы холста.
+            let reach = r0.max(r1) / self.zoom;
+            let shifts = |a: f32, b: f32, size: f32| {
+                let center = (0.5 - (a + b) * 0.5 / size).round() as i32;
+                let lo = (-1.0 - (a.max(b) + reach) / size).ceil() as i32;
+                let hi = (2.0 - (a.min(b) - reach) / size).floor() as i32;
+                lo.max(center.saturating_sub(3))..=hi.min(center.saturating_add(3))
+            };
+            let bounds = shape.visual_bounding_rect();
+            for x in shifts(from.x, to.x, w) {
+                for y in shifts(from.y, to.y, h) {
+                    let offset = screen(from.x + x as f32 * w, from.y + y as f32 * h) - u;
+                    if bounds.translate(offset).intersects(painter.clip_rect()) {
+                        let mut copy = shape.clone();
+                        copy.translate(offset);
+                        painter.add(copy);
+                    }
                 }
             }
-            painter.add(egui::Shape::convex_polygon(points, color, outline));
         }
     }
 
@@ -7512,6 +8234,13 @@ app.open_canvas_dialog(d == "resolution")
         // перо поднято — остаток очереди дорисовать
         self.drain_points(None);
         self.report_frames();
+        self.sync_figure();
+        if let Some(uid) = self.vector_drag_uid.take() {
+            if !self.vector_edit_allowed(&self.selected, uid) {
+                self.cancel_vector_drag();
+                return;
+            }
+        }
         if let Some((_, shapes)) = self.shape_node.take() {
             if std::mem::take(&mut self.shape_moved) {
                 self.store_shapes(shapes);
@@ -7519,7 +8248,11 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         if let Some((a, b)) = self.shape_drag.take() {
-            self.commit_shape(a, b);
+            if self.tool == Tool::Figures { self.finish_figure_drag(a, b); } else { self.commit_shape(a, b); }
+            return;
+        }
+        if self.line_edit.as_ref().is_some_and(|e| !self.vector_edit_allowed(&e.path, e.uid)) {
+            self.cancel_vector_drag();
             return;
         }
         if let Some(e) = self.line_edit.take() {
@@ -7587,8 +8320,6 @@ app.open_canvas_dialog(d == "resolution")
         let Some(mut live) = self.live.take() else {
             return;
         };
-        self.thumbs.clear();
-        self.dirty = true;
         // прямой штрих сглаживателю не отдавался
         if let Some(a) = self.line_from.take() {
             live.stroke.add_point(a);
@@ -7610,7 +8341,10 @@ app.open_canvas_dialog(d == "resolution")
         let mark = self.doc.history_mark();
         let keys = self.doc.live_finish(live);
         self.invalidate(keys);
-        if self.stages_enabled && self.doc.history_mark() != mark {
+        if self.doc.history_mark() == mark { return; }
+        self.thumbs.clear();
+        self.dirty = true;
+        if self.stages_enabled {
             if let Some(dir) = settings::dir() {
                 self.stages.submit(dir.join("stroke-versions"), self.file_name(), self.doc.snapshot());
             }
@@ -7678,6 +8412,10 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Показ правки контура: слой — по рабочим кривым, если они менялись с прошлого кадра.
     fn render_line_edit(&mut self) {
+        if self.line_edit.as_ref().is_some_and(|e| !self.vector_edit_allowed(&e.path, e.uid)) {
+            self.cancel_vector_drag();
+            return;
+        }
         let Some(e) = self.line_edit.as_mut().filter(|e| e.stale) else { return };
         e.stale = false;
         let pixels = paint_formats::linework::render_shapes(&e.shapes);
@@ -7808,6 +8546,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let reach = 6.0 / self.zoom as f64;
         self.shape_node = lw::hit_node(&shapes, x, y, reach).map(|n| (n, shapes));
+        self.vector_drag_uid = self.shape_node.as_ref().map(|_| layer.uid);
     }
 
     /// Кривые слоя фигур после правки — одной записью истории.
@@ -7823,26 +8562,33 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Точка «Линии» или «Кривой»: повторный щелчок на том же месте (двойной) новой не ставит.
     fn plot_point(&mut self, p: InputPoint) {
+        let Some(uid) = self.selected_uid() else { return };
         let at = [p.x as f64, p.y as f64];
         let near = 2.0 / self.zoom as f64;
-        match self.line_plot.as_mut().filter(|(path, _)| *path == self.selected) {
+        match self.line_plot.as_mut().filter(|(id, _)| *id == uid) {
             Some((_, pts)) => {
                 if pts.last().is_none_or(|l| (l[0] - at[0]).hypot(l[1] - at[1]) > near) {
                     pts.push(at);
                 }
             }
-            None => self.line_plot = Some((self.selected.clone(), vec![at])),
+            None => self.line_plot = Some((uid, vec![at])),
         }
     }
 
     /// Закончить «Линию» или «Кривую» (двойной щелчок, Enter).
     fn finish_plot(&mut self) {
-        let Some((path, pts)) = self.line_plot.take() else { return };
+        self.sync_figure();
+        let Some((uid, pts)) = self.line_plot.take() else { return };
+        if self.selected_uid() != Some(uid) { return; }
+        if self.tool == Tool::Figures { self.finish_figure_plot(uid, pts); return; }
+        let path = self.selected.clone();
         // слой могли запереть или скрыть, пока ставили точки
-        let Some(v) = self.doc.layer(&path).filter(|l| l.visible && !l.lock_paint && !l.lock_all).and_then(|l| l.vector.as_ref()) else { return };
+        if !self.vector_edit_allowed(&path, uid) { return; }
+        let Some(v) = self.doc.layer(&path).and_then(|l| l.vector.as_ref()) else { return };
         let shap = &v.kind == b"shap";
         if pts.len() < if shap { 3 } else { 2 } {
             self.status = String::from(tr("Нужно больше точек"));
+            self.line_plot = Some((uid, pts));
             return;
         }
         if shap {
@@ -7898,19 +8644,32 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    fn stroke_in_progress(&self) -> bool {
+        self.live.is_some() || self.mask_stroke.is_some() || self.sel_stroke.is_some()
+            || self.shape_drag.is_some() || self.shape_node.is_some()
+            || self.line_stroke.is_some() || self.line_edit.is_some()
+    }
+
     fn can_undo_edit(&self) -> bool {
-        self.doc.can_undo() || self.line_plot.is_some() || self.gradient.is_some()
+        self.outline_dialog.is_some() || self.grow_dialog.is_some() || self.move_drag.is_some() || self.stroke_in_progress() || self.doc.can_undo() || self.line_plot.is_some() || self.gradient.is_some()
             || self.filter.is_some() || self.transform.is_some()
             || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
     }
 
     fn can_redo_edit(&self) -> bool {
-        self.doc.can_redo() && self.transform.is_none() && self.gradient.is_none()
+        self.outline_dialog.is_none() && self.grow_dialog.is_none() && self.move_drag.is_none() && !self.stroke_in_progress() && self.doc.can_redo() && self.transform.is_none() && self.gradient.is_none()
             && self.filter.is_none() && self.text_edit.is_none() && self.line_plot.is_none()
     }
 
     fn undo(&mut self) {
-        self.s3d_finish();
+        if self.grow_dialog.is_some() { self.finish_grow(false); return; }
+        if self.outline_dialog.is_some() { self.finish_outline(false); return; }
+        if let Some(drag) = self.move_drag.take() { self.restore_move(drag); return; }
+        if self.stroke_in_progress() {
+            self.cancel_palette_stroke();
+            return;
+        }
+        if !self.s3d_finish() { return; }
         // A temporary text layer shifts the paths in existing undo entries.
         // Commit it first so undo targets the text and redo can restore it.
         self.finish_text(true);
@@ -7934,6 +8693,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let size = (self.doc.width, self.doc.height);
+        let appearance = (self.doc.bg_code, self.doc.bg_color, self.doc.effect_color);
         let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
         if let Some(keys) = self.doc.undo() {
             self.after_history(active, keys);
@@ -7943,16 +8703,19 @@ app.open_canvas_dialog(d == "resolution")
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
             self.invalidate_all();
+        } else if appearance != (self.doc.bg_code, self.doc.bg_color, self.doc.effect_color) {
+            self.invalidate_display();
         }
         self.sel_dirty = true;
     }
 
     fn redo(&mut self) {
-        self.s3d_finish();
+        if !self.s3d_finish() { return; }
         if !self.can_redo_edit() {
             return;
         }
         let size = (self.doc.width, self.doc.height);
+        let appearance = (self.doc.bg_code, self.doc.bg_color, self.doc.effect_color);
         let active = self.doc.layer(&self.selected).map(|layer| layer.uid);
         if let Some(keys) = self.doc.redo() {
             self.after_history(active, keys);
@@ -7962,6 +8725,8 @@ app.open_canvas_dialog(d == "resolution")
         if size != (self.doc.width, self.doc.height) {
             self.fit_pending = true;
             self.invalidate_all();
+        } else if appearance != (self.doc.bg_code, self.doc.bg_color, self.doc.effect_color) {
+            self.invalidate_display();
         }
         self.sel_dirty = true;
     }
@@ -8154,26 +8919,30 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Повернуть слой на 90° (`cw`) или отразить (`horizontal`) — из меню «Слой» и с панели.
-    fn layer_turn(&mut self, cw: Option<bool>, horizontal: Option<bool>) {
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
+    fn layer_turn(&mut self, cw: Option<bool>, horizontal: Option<bool>) -> bool {
+        let Some(uid) = self.selected_uid() else { return false };
+        if !self.finish_pending_scene() { return false; }
+        self.finish_drawing_for_write();
+        if self.selected_uid() != Some(uid) { return false; }
         // Замок «перемещения» действует и на отражение/поворот — как на трансформацию.
         let path = self.selected.clone();
-        if !self.doc.layer(&path).is_some_and(|l| l.movable()) {
+        if self.doc.parent_locked(&path) || !self.doc.layer(&path).is_some_and(|l| l.children.is_none() && l.visible && l.movable()) {
             self.status = String::from(tr("Трансформировать можно видимый обычный слой без запрета перемещения"));
-            return;
+            return false;
         }
         self.rec(actions::Step::LayerTurn(cw, horizontal));
+        let mark = self.doc.history_mark();
         let keys = match (cw, horizontal) {
             (Some(cw), _) => self.doc.rotate_layer(&path, cw),
             (_, Some(h)) => self.doc.flip_layer(&path, h),
-            _ => return,
+            _ => return false,
         };
+        if self.doc.history_mark() == mark { return true; }
         self.invalidate(keys);
         self.sel_dirty = true;
         self.thumbs.clear();
         self.dirty = true;
+        true
     }
 
     /// Кнопки на панели для инструментов выделения, перемещения, вида и пипетки (по образцу
@@ -8218,7 +8987,7 @@ app.open_canvas_dialog(d == "resolution")
                                 1 => self.layer_turn(None, Some(false)),
                                 2 => self.layer_turn(Some(false), None),
                                 _ => self.layer_turn(Some(true), None),
-                            }
+                            };
                         }
                     }
                 });
@@ -8300,7 +9069,7 @@ app.open_canvas_dialog(d == "resolution")
         let layer = self.doc.layer(path)?;
         let text = layer.vector.as_ref().filter(|v| &v.kind == b"text" && paint_formats::sai2_text::parse(&v.raw).is_some());
         let text_movable = text.is_some() && !layer.lock_move && !layer.lock_all && layer.scene3d.is_none();
-        if layer.children.is_some() || !layer.visible || !(layer.movable() || text_movable) {
+        if self.doc.parent_locked(path) || layer.children.is_some() || !layer.visible || !(layer.movable() || text_movable) {
             self.status = String::from(tr("Двигать можно видимый обычный или текстовый слой без запрета перемещения"));
             return None;
         }
@@ -8321,6 +9090,7 @@ app.open_canvas_dialog(d == "resolution")
             [false; 4]
         };
         Some(MoveDrag {
+            uid: layer.uid,
             others: Vec::new(),
             path: path.to_vec(),
             start: at,
@@ -8336,8 +9106,35 @@ app.open_canvas_dialog(d == "resolution")
         })
     }
 
+    fn resolve_move(&self, drag: &mut MoveDrag) -> bool {
+        let valid = |d: &mut MoveDrag| resolve_preview(&self.doc, d.uid, &mut d.path)
+            && self.doc.layer(&d.path).is_some_and(|l| l.visible && !l.lock_all && !l.lock_move);
+        valid(drag) && drag.others.iter_mut().all(valid)
+    }
+
+    fn restore_move(&mut self, mut drag: MoveDrag) {
+        if drag.fast { self.view_tiles = drag.destination_view; }
+        for mut d in std::mem::take(&mut drag.others).into_iter().chain(std::iter::once(drag)) {
+            if d.fast || d.offset == (0, 0) || !resolve_preview(&self.doc, d.uid, &mut d.path) { continue; }
+            self.doc.selection = d.orig_sel;
+            self.sel_dirty = true;
+            let mut keys = self.doc.set_layer_pixels(&d.path, d.original);
+            if let Some(layer) = self.doc.layer_mut(&d.path) {
+                if let Some(v) = d.original_vector { layer.vector = Some(v); }
+                if let (Some(mask), Some(original)) = (&mut layer.mask, d.orig_mask) {
+                    keys.extend(mask.hide.tiles.keys().copied());
+                    keys.extend(original.tiles.keys().copied());
+                    mask.hide = original;
+                }
+            }
+            self.invalidate_move(keys);
+        }
+        self.thumbs.clear();
+    }
+
     fn update_move(&mut self, at: Vec2) {
         let Some(mut drag) = self.move_drag.take() else { return };
+        if !self.resolve_move(&mut drag) { self.restore_move(drag); return; }
         for other in &mut drag.others {
             self.update_one_move(other, at);
         }
@@ -8351,6 +9148,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let moved_vector = d.original_vector.as_ref().and_then(|v| {
+            if off == (0, 0) { return Some(v.clone()); }
             paint_formats::sai2_text::translated(&v.raw, off.0, off.1).map(|raw| paint_core::layer::VectorData { kind: v.kind, raw })
         });
         if d.original_vector.is_some() && moved_vector.is_none() {
@@ -8383,6 +9181,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn end_move(&mut self) {
         let Some(mut d) = self.move_drag.take() else { return };
+        if !self.resolve_move(&mut d) { self.restore_move(d); return; }
         if d.fast {
             self.view_tiles = d.destination_view;
             if d.offset == (0, 0) {
@@ -8396,18 +9195,24 @@ app.open_canvas_dialog(d == "resolution")
         }
         let mut group = std::mem::take(&mut d.others);
         group.push(d);
+        let mark = self.doc.history_mark();
         self.doc.commit_moves(group.into_iter().map(|m| (m.path, m.original, m.orig_mask, m.orig_sel, m.original_vector)));
+        if self.doc.history_mark() == mark { return; }
         self.thumbs.clear();
         self.dirty = true;
     }
 
     /// Начать трансформацию (Ctrl+T): выделенное или всё содержимое текущего слоя.
     fn begin_transform(&mut self) {
-        if self.filter.is_some() {
+        if self.filter.is_some() || self.transform.is_some() {
             return;
         }
+        let Some(uid) = self.selected_uid() else { return };
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
+        if self.selected_uid() != Some(uid) { return; }
         let Some(layer) = self.doc.layer(&self.selected) else { return };
-        if layer.children.is_some() || !layer.visible || !layer.movable() {
+        if self.doc.parent_locked(&self.selected) || layer.children.is_some() || !layer.visible || !layer.movable() {
             self.status = String::from(tr("Трансформировать можно видимый обычный слой без запрета перемещения"));
             return;
         }
@@ -8563,8 +9368,9 @@ app.open_canvas_dialog(d == "resolution")
         if apply {
             if t.shown {
                 let source = Arc::unwrap_or_clone(t.source);
+                let mark = self.doc.history_mark();
                 self.doc.move_commit(&t.path, source.pixels, source.mask, source.selection);
-                self.dirty = true;
+                self.dirty |= self.doc.history_mark() != mark;
             }
             self.status = String::from(tr("Трансформация применена"));
         } else {
@@ -8579,15 +9385,36 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Действие над всем холстом: применить, показать заново (размер мог измениться).
-    fn canvas_op(&mut self, f: impl FnOnce(&mut Document) -> Vec<Key>) {
-        if self.transform.is_some() {
-            self.finish_transform(true);
+    fn canvas_op(&mut self, op: CanvasEdit) -> bool {
+        if !self.s3d_finish() { return false; }
+        self.finish_drawing_for_write();
+        self.cancel_figure();
+        self.line_plot = None;
+        match op.apply(&mut self.doc) {
+            Ok(true) => {}
+            Ok(false) => {
+                if matches!(op, CanvasEdit::Trim) {
+                    self.status = tr("Нет выделения").to_string();
+                }
+                return false;
+            }
+            Err(e) => {
+                self.status = trf("Кривые слоя не прочитаны: {0}", &[&e]);
+                return false;
+            }
         }
-        f(&mut self.doc);
+        if matches!(op, CanvasEdit::Flatten) {
+            self.selected = vec![0];
+            self.picked_layers.clear();
+            self.mask_edit = false;
+        }
+        self.nav = None;
+        self.nav_dirty.clear();
         self.dirty = true;
         self.fit_pending = true;
         self.invalidate_all();
         self.status = trf("Холст {0}×{1}", &[&self.doc.width, &self.doc.height]);
+        true
     }
 
     /// Открыть фильтр для текущего слоя.
@@ -8646,14 +9473,13 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn open_filter(&mut self, kind: FilterKind) {
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
-        if self.filter.is_some() {
-            return;
-        }
+        if self.filter.is_some() { return; }
+        let Some(uid) = self.selected_uid() else { return };
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
+        if self.selected_uid() != Some(uid) { return; }
         let Some(layer) = self.doc.layer(&self.selected) else { return };
-        if layer.children.is_some() || !layer.paintable() {
+        if self.doc.parent_locked(&self.selected) || layer.children.is_some() || !layer.paintable() {
             self.status = String::from(tr("Фильтр применяется к обычному слою без запрета рисования"));
             return;
         }
@@ -8851,8 +9677,9 @@ app.open_canvas_dialog(d == "resolution")
         if apply {
             self.rec(actions::Step::Filter(f.kind, actions::filter_params(&f)));
             let sel = self.doc.selection.clone();
+            let mark = self.doc.history_mark();
             self.doc.move_commit(&f.path, original, None, sel);
-            self.dirty = true;
+            self.dirty |= self.doc.history_mark() != mark;
             self.thumbs.clear();
         }
         // настройки — для следующего открытия, и после «Отмены» тоже
@@ -9038,21 +9865,32 @@ app.open_canvas_dialog(d == "resolution")
     /// двигают только его рамку, без выделения — слой; Ctrl+стрелки (Cut & Nudge) вырезают
     /// выделенное и двигают вместе с рамкой, без выделения — слой. Shift — шаг 10 px.
     fn nudge(&mut self, dx: i32, dy: i32, cut: bool) {
-        if self.picked_layers.len() > 1 && self.doc.selection.is_empty() {
+        if self.move_drag.is_some() || self.filter.is_some() || self.transform.is_some() { return; }
+        let Some(uid) = self.selected_uid() else { return };
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
+        if self.selected_uid() != Some(uid) { return; }
+        // Validate the entire group before moving any selected pixels.
+        let group_cut = cut && self.picked_layers.len() > 1 && !self.doc.selection.is_empty();
+        if group_cut && !self.doc.picked_roots(&self.picked_layers).iter().any(|path| self.doc.has_pixels_in_selection(path)) {
+            self.status = String::from(tr("В выделении нет рисунка, нечего вырезать"));
+            return;
+        }
+        if self.doc.selection.is_empty() || group_cut {
             self.begin_move(Vec2::ZERO);
             self.update_move(Vec2::new(dx as f32, dy as f32));
             self.end_move();
             return;
         }
-        if !cut && !self.doc.selection.is_empty() {
+        if !cut {
             self.doc.nudge_selection(dx, dy);
             self.sel_dirty = true;
             return;
         }
-        if !self.doc.layer(&self.selected).is_some_and(|l| l.movable()) {
+        if self.doc.parent_locked(&self.selected) || !self.doc.layer(&self.selected).is_some_and(|l| l.visible && l.children.is_none() && l.movable()) {
             return;
         }
-        if cut && !self.doc.selection.is_empty() && !self.doc.has_pixels_in_selection(&self.selected) {
+        if !self.doc.has_pixels_in_selection(&self.selected) {
             self.status = String::from(tr("В выделении нет рисунка, нечего вырезать"));
             return;
         }
@@ -9066,16 +9904,25 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Залить область `area` основным цветом на текущем слое.
-    fn fill_area(&mut self, area: &paint_core::tile::MaskMap) {
+    fn fill_area(&mut self, area: Option<&paint_core::tile::MaskMap>) -> bool {
         if !self.can_paint() {
             self.status = String::from(tr("Заливать можно видимый обычный слой без запрета рисования"));
-            return;
+            return false;
         }
         let c = self.color();
-        let keys = self.doc.fill(&self.selected.clone(), area, [c.r(), c.g(), c.b()]);
+        let rgb = [c.r(), c.g(), c.b()];
+        let keys = if let Some(area) = area {
+            self.doc.fill(&self.selected, area, rgb)
+        } else {
+            if self.doc.selection.mask.tiles.is_empty() && !self.doc.layer(&self.selected).is_some_and(|l| l.preserve_opacity)
+                && self.too_big_for_whole() { return false; }
+            self.doc.fill_selection(&self.selected, rgb)
+        };
+        if keys.is_empty() { return true; }
         self.invalidate(keys);
         self.thumbs.clear();
         self.dirty = true;
+        true
     }
 
     /// Заливка «ведром» с точки (x, y).
@@ -9093,17 +9940,48 @@ app.open_canvas_dialog(d == "resolution")
         ui.checkbox(&mut self.fill_omissions, tr("Уменьшить мелкие пропуски")).on_hover_text(tr("У кончиков сужающихся линий и хвостов мазков заливка не оставляет светлых точек"));
     }
 
-    fn fill_at(&mut self, x: f32, y: f32) {
+    fn wand_region(&mut self, x: f32, y: f32, bucket: bool) -> Option<paint_core::tile::MaskMap> {
+        if !(0.0..self.doc.width as f32).contains(&x) || !(0.0..self.doc.height as f32).contains(&y) {
+            return None;
+        }
+        use paint_core::selection::WandTiles;
+        let mask = &self.doc.selection.mask;
+        let mut clip = None;
+        if bucket {
+            let layer = self.doc.layer(&self.selected)?;
+            if layer.preserve_opacity && layer.pixels.tiles.is_empty() { return None; }
+            if layer.preserve_opacity && (mask.tiles.is_empty() || layer.pixels.tiles.len() < mask.tiles.len()) {
+                clip = Some(WandTiles::Opacity(&layer.pixels));
+            } else if !mask.tiles.is_empty() {
+                clip = Some(WandTiles::Selection(mask));
+            }
+        }
         let src = self.doc.pick_source_view(&self.selected);
-        let area = paint_core::selection::magic_wand_closing(&src, self.doc.width, self.doc.height, x.floor() as i32, y.floor() as i32, paint_core::selection::WandOptions { tolerance: self.wand_tolerance, gap: self.fill_gap, expand: self.fill_expand, omissions: self.fill_omissions });
-        self.fill_area(&area);
+        let options = paint_core::selection::WandOptions {
+            tolerance: self.wand_tolerance, gap: self.fill_gap, expand: self.fill_expand, omissions: self.fill_omissions,
+        };
+        let area = paint_core::selection::wand_for_tiles(&src, self.doc.width, self.doc.height, x as i32, y as i32, options, clip);
+        if area.is_none() {
+            self.status = trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&self.doc.width, &self.doc.height]);
+        }
+        area
+    }
+
+    fn fill_at(&mut self, x: f32, y: f32) {
+        if !self.can_paint() {
+            self.status = String::from(tr("Заливать можно видимый обычный слой без запрета рисования"));
+            return;
+        }
+        if let Some(area) = self.wand_region(x, y, true) {
+            self.fill_area(Some(&area));
+        }
     }
 
     /// Alt+Delete: залить выделенное (без выделения — весь слой).
-    fn fill_selection(&mut self) {
+    fn fill_selection(&mut self) -> bool {
+        if !self.fill_area(None) { return false; }
         self.rec(actions::Step::Fill);
-        let all = paint_core::selection::Selection::all(self.doc.width, self.doc.height);
-        self.fill_area(&all);
+        true
     }
 
     /// Выделение по непрозрачности слоя (Ctrl + щелчок по миниатюре).
@@ -9118,9 +9996,9 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Волшебная палочка по текущему слою.
     fn wand_at(&mut self, x: f32, y: f32, mode: Combine) {
-        let src = self.doc.pick_source_view(&self.selected);
-        let area = paint_core::selection::magic_wand_closing(&src, self.doc.width, self.doc.height, x.floor() as i32, y.floor() as i32, paint_core::selection::WandOptions { tolerance: self.wand_tolerance, gap: self.fill_gap, expand: self.fill_expand, omissions: self.fill_omissions });
-        self.apply_selection(&area, mode);
+        if let Some(area) = self.wand_region(x, y, false) {
+            self.apply_selection(&area, mode);
+        }
     }
 
     fn pick_color(&mut self, x: f32, y: f32) {
@@ -9156,11 +10034,12 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// В папке анимации видны только назначенные кадрам рисунки.
-    /// Независимый слой помещаем над папкой, сохраняя внешнюю группу.
+    /// Независимый слой помещаем над первой папкой анимации или папкой
+    /// с полным замком, сохраняя внешнюю доступную группу.
     fn new_layer_path(&self) -> Vec<usize> {
         let mut path = self.selected.clone();
         for depth in 1..path.len() {
-            if self.doc.layer(&path[..depth]).is_some_and(|layer| layer.anim.is_some()) {
+            if self.doc.layer(&path[..depth]).is_some_and(|layer| layer.lock_all || layer.anim.is_some()) {
                 path.truncate(depth);
                 break;
             }
@@ -9195,7 +10074,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Действия со слоем из кнопок под списком, меню «Слой» и клавиш образца.
     /// Маска выбранного слоя: 0 — новая, 1 — применить, 2 — удалить.
     fn can_mask_command(&self, what: u8) -> bool {
-        self.doc.layer(&self.selected).is_some_and(|l| !l.lock_all && match what {
+        !self.doc.parent_locked(&self.selected) && self.doc.layer(&self.selected).is_some_and(|l| !l.lock_all && match what {
             0 => l.mask.is_none(),
             1 => l.can_apply_mask(),
             _ => l.mask.is_some(),
@@ -9239,16 +10118,28 @@ app.open_canvas_dialog(d == "resolution")
         Some((selected.unwrap_or(first), keys))
     }
 
-    fn layer_action(&mut self, action: LayerAction) {
-        self.rec(actions::Step::Layer(action));
-        if self.filter.is_some() {
-            self.finish_filter(true);
+    fn merge_visible_layers(&mut self) {
+        if !self.s3d_finish() { return; }
+        self.finish_drawing_for_write();
+        let name = trf("Слой{0}", &[&(count_layers(&self.doc.layers) + 1)]);
+        if let Some((i, keys)) = self.doc.merge_visible(&name) {
+            self.selected = vec![i];
+            self.after_structure(keys);
         }
-        if self.transform.is_some() {
-            self.finish_transform(true);
-        }
-        let path = self.selected.clone();
+    }
+
+    fn layer_action(&mut self, action: LayerAction) -> bool {
+        let Some(uid) = self.selected_uid() else { return false };
+        if !self.finish_pending_scene() { return false; }
+        self.finish_drawing_for_write();
+        // Finishing an empty caption removes its temporary row. Never
+        // redirect the requested operation to the layer underneath.
+        let mut path = self.selected.clone();
+        if !resolve_preview(&self.doc, uid, &mut path) { return false; }
+        self.selected = path.clone();
+        let mark = self.doc.history_mark();
         let result = match action {
+            LayerAction::Duplicate if self.doc.parent_locked(&path) => None,
             LayerAction::Duplicate => {
                 let keys = self.doc.duplicate_layer(&path);
                 let mut p = path.clone();
@@ -9256,7 +10147,7 @@ app.open_canvas_dialog(d == "resolution")
                 Some((p, keys))
             }
             LayerAction::Delete if self.picked_layers.len() > 1 => self.doc.delete_picked(&self.picked_layers),
-            LayerAction::Delete if self.doc.layer(&path).is_none_or(|l| l.lock_all) => return,
+            LayerAction::Delete if self.doc.parent_locked(&path) || self.doc.layer(&path).is_none_or(|l| l.lock_all) => None,
             LayerAction::Up | LayerAction::Down if self.picked_layers.len() > 1 => {
                 self.move_selected_layers(StackMove::Step { up: matches!(action, LayerAction::Up) })
             }
@@ -9264,6 +10155,8 @@ app.open_canvas_dialog(d == "resolution")
                 let keys = self.doc.delete_layer(&path);
                 Some((path.clone(), keys))
             }
+            LayerAction::Clear | LayerAction::ClearCopied if self.doc.parent_locked(&path) => None,
+            LayerAction::Clear if self.doc.layer(&path).is_none_or(|l| l.children.is_some() || !l.paintable()) => None,
             LayerAction::Clear => Some((path.clone(), self.doc.clear_layer(&path))),
             LayerAction::ClearCopied => Some((path.clone(), self.doc.clear_copied_pixels(&path))),
             LayerAction::Merge => self.doc.merge_down(&path),
@@ -9272,6 +10165,7 @@ app.open_canvas_dialog(d == "resolution")
             LayerAction::Down => self.doc.move_layer(&path, -1),
         };
         match result {
+            Some(_) if self.doc.history_mark() == mark => {}
             Some((p, keys)) => {
                 // Deleting a masked layer may leave another masked row at
                 // exactly the same path. Never inherit its mask as a target.
@@ -9284,8 +10178,16 @@ app.open_canvas_dialog(d == "resolution")
                 self.after_structure(keys);
                 if let Some(ids) = picked { self.picked_layers = ids; }
             }
-            None => self.status = String::from(tr("С этим слоем так нельзя (нужен обычный слой и обычный слой под ним)")),
+            None => {
+                self.status = match action {
+                    LayerAction::Merge | LayerAction::Transfer => String::from(tr("С этим слоем так нельзя (нужен обычный слой и обычный слой под ним)")),
+                    _ => format!("✖ {}", actions::Step::Layer(action).label()),
+                };
+                return false;
+            }
         }
+        self.rec(actions::Step::Layer(action));
+        true
     }
 
     /// То же, но без пометки «изменено» (живая правка, которая потом запишется шагом).
@@ -9370,8 +10272,31 @@ app.open_canvas_dialog(d == "resolution")
         // меню (~870px в русском, в длинных переводах больше) не влезает в телефон (360–430px)
         // И в портретный планшет (768–820px) — заменяем бургером, который раскрывает те же
         // пункты. Ландшафтный планшет/десктоп (ширина ≥900) — горизонтальная панель как прежде.
-        let narrow = layout_class(ui.ctx()) == LayoutClass::Phone || ui.ctx().screen_rect().width() < 900.0;
-        if narrow {
+        let narrow = ui.ctx().screen_rect().width() < 900.0;
+        if layout_class(ui.ctx()) == LayoutClass::Phone {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size = Vec2::splat(40.0);
+            ui.horizontal_wrapped(|ui| {
+                // Меню может закрыться уже на нажатии вне него. Это касание
+                // до отпускания принадлежит меню, даже если под ним был холст.
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    self.mobile_menu_press = self.mobile_menu_open;
+                } else if !ui.input(|i| i.pointer.primary_down()) {
+                    self.mobile_menu_press = false;
+                }
+                // В egui 0.29 menu.inner возвращается лишь при закрытии изнутри.
+                // Фактическую видимость отмечаем при построении содержимого.
+                self.mobile_menu_open = false;
+                ui.menu_button_scrolled(egui::RichText::new("☰").strong(), |ui| {
+                    self.mobile_menu_open = true;
+                    self.menu_items(ui);
+                }).response.on_hover_text(tr("Меню"));
+                if ui.button(tr("Инструменты")).clicked() {
+                    self.mobile_sheet(3);
+                }
+                self.mobile_shortcuts(ui);
+            });
+        } else if narrow {
             ui.menu_button_scrolled(egui::RichText::new(format!("☰  {}", tr("Меню"))).strong(), |ui| self.menu_items(ui));
         } else {
             egui::menu::bar(ui, |ui| self.menu_items(ui));
@@ -9406,6 +10331,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui.add(menu_item("Открыть…", "Ctrl+O")).clicked() {
                     self.ask_open();
+                    ui.close_menu();
+                }
+                if ui.button(tr("Конвертер 3D…")).clicked() {
+                    self.convert_3d.open_file(ui.ctx());
                     ui.close_menu();
                 }
                 if ui.add(menu_item("Сохранить", "Ctrl+S")).clicked() {
@@ -9557,19 +10486,14 @@ app.open_canvas_dialog(d == "resolution")
                 ] {
                     if ui.add(menu_icons::button(item)).clicked() {
                         self.rec(actions::Step::Canvas(op));
-                        self.canvas_op(|d| match op {
-                            0 => d.flip_canvas(true),
-                            1 => d.flip_canvas(false),
-                            2 => d.rotate_canvas(false),
-                            _ => d.rotate_canvas(true),
-                        });
+                        self.canvas_op(crate::CanvasEdit::Turn(op));
                         ui.close_menu();
                     }
                 }
                 if ui.add_enabled(!self.doc.selection.is_empty(), menu_icons::button("Обрезать по выделению")).clicked() {
-                    self.rec(actions::Step::Trim);
-                    self.canvas_op(|d| d.trim_to_selection());
-                    self.sel_dirty = true;
+                    if self.canvas_op(crate::CanvasEdit::Trim) {
+                        self.rec(actions::Step::Trim);
+                    }
                     ui.close_menu();
                 }
                 ui.separator();
@@ -9592,9 +10516,10 @@ app.open_canvas_dialog(d == "resolution")
                     ] {
                         if sai_ui::menu_radio(ui, self.doc.bg_code == code, tr(name)).clicked() {
                             let color = self.doc.bg_color;
-                            self.doc.set_background(code, color);
-                            self.invalidate_all();
-                            self.dirty = true;
+                            if self.doc.edit_background(code, color) {
+                                self.invalidate_display();
+                                self.dirty = true;
+                            }
                             ui.close_menu();
                         }
                     }
@@ -9609,9 +10534,10 @@ app.open_canvas_dialog(d == "resolution")
                         (0, "Обычный"),
                     ] {
                         if sai_ui::menu_radio(ui, self.doc.fx() == fx, name).clicked() {
-                            self.doc.effect_color = paint_core::paper::fx_tag(fx);
-                            self.invalidate_all();
-                            self.dirty = true;
+                            if self.doc.edit_effect_color(fx) {
+                                self.invalidate_display();
+                                self.dirty = true;
+                            }
                             ui.close_menu();
                         }
                     }
@@ -9634,7 +10560,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.add_layer(true);
                     ui.close_menu();
                 }
-                if ui.add(menu_icons::button("Новый слой 3D…")).on_hover_text(tr("Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX или COLLADA: камера, поза по суставам, вид")).clicked() {
+                if ui.add(menu_icons::button("Новый слой 3D…")).on_hover_text(tr("Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид")).clicked() {
                     let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
                     if !self.native_dialog(files::Ask::Model3d(false), &dir) {
                         self.status = String::from(tr("Окно выбора файла недоступно; перетащите файл модели в окно"));
@@ -9724,7 +10650,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.separator();
                 let is_vec = self.doc.layer(&self.selected).is_some_and(|l| l.vector.is_some() || l.scene3d.is_some());
                 if ui.add_enabled(is_vec, menu_icons::button("Растеризовать слой")).clicked() {
-                    self.s3d_finish();
+                    if !self.s3d_finish() { return; }
                     let path = self.selected.clone();
                     let keys = self.doc.rasterize_layer(&path);
                     self.invalidate(keys);
@@ -9732,11 +10658,11 @@ app.open_canvas_dialog(d == "resolution")
                     self.dirty = true;
                     ui.close_menu();
                 }
-                let can_outline = self.outline_dialog.is_none() && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
+                let can_outline = self.outline_dialog.is_none() && !self.doc.parent_locked(&self.selected) && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
                 if ui.add_enabled(can_outline, menu_icons::button("Обводка…")).clicked() {
                     if let Some(l) = self.doc.layer(&self.selected) {
                         let (width, position, canvas_edges) = self.outline_last;
-                        self.outline_dialog = Some(OutlineDialog { path: self.selected.clone(), original: l.pixels.clone(), width, position, canvas_edges, preview: true, dirty: true });
+                        self.outline_dialog = Some(OutlineDialog { uid: l.uid, path: self.selected.clone(), shown: None, color: self.color(), mark: self.doc.history_mark(), width, position, canvas_edges, preview: true, dirty: true });
                     }
                     ui.close_menu();
                 }
@@ -9748,26 +10674,18 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 if ui.add(menu_icons::button("Слить видимые")).clicked() {
-                    if self.transform.is_some() {
-                        self.finish_transform(true);
-                    }
-                    let name = trf("Слой{0}", &[&(count_layers(&self.doc.layers) + 1)]);
-                    if let Some((i, keys)) = self.doc.merge_visible(&name) {
-                        self.selected = vec![i];
-                        self.after_structure(keys);
-                        self.dirty = true;
-                    }
+                    self.merge_visible_layers();
                     ui.close_menu();
                 }
                 if ui.add(menu_icons::button("Свести всё")).clicked() {
-                    self.rec(actions::Step::Flatten);
-                    self.canvas_op(|d| d.flatten_layers());
-                    self.selected = vec![0];
+                    if self.canvas_op(crate::CanvasEdit::Flatten) {
+                        self.rec(actions::Step::Flatten);
+                    }
                     ui.close_menu();
                 }
                 ui.separator();
                 if ui.add_enabled(self.doc.layer(&self.selected).is_some(), menu_icons::button("Свойства слоя…")).clicked() {
-                    self.layer_props = self.doc.layer(&self.selected).map(|l| (self.selected.clone(), l.name.clone()));
+                    self.layer_props = self.doc.layer(&self.selected).map(|l| (l.uid, self.selected.clone(), l.name.clone()));
                     ui.close_menu();
                 }
             });
@@ -9793,7 +10711,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.separator();
                 for (grow, name) in [(true, "Расширить выделение…"), (false, "Сузить выделение…")] {
                     if ui.add_enabled(has && self.grow_dialog.is_none(), menu_icons::button(name)).clicked() {
-                        self.grow_dialog = Some(GrowDialog { grow, n: self.grow_last, preview: true, original: self.doc.selection.clone(), dirty: true });
+                        self.grow_dialog = Some(GrowDialog { grow, n: self.grow_last, preview: true, shown: None, mark: self.doc.history_mark(), dirty: true });
                         ui.close_menu();
                     }
                 }
@@ -10137,9 +11055,8 @@ app.open_canvas_dialog(d == "resolution")
                         if sai_ui::menu_radio(ui, i18n::code() == code, native).clicked() {
                             i18n::set(code);
                             i18n::install_fonts(ui.ctx());
-                            let mut s = settings::Settings::load();
-                            s.set("lang", code);
-                            s.save();
+                            self.chosen_language = Some(i18n::code());
+                            self.save_settings();
                             ui.close_menu();
                         }
                     }
@@ -10152,9 +11069,7 @@ app.open_canvas_dialog(d == "resolution")
                     .changed()
                 {
                     keys::set_hints(on);
-                    let mut s = settings::Settings::load();
-                    s.set("key_hints", on as u8);
-                    s.save();
+                    self.save_settings();
                 }
                 ui.separator();
                 if sai_ui::menu_checkbox(ui, &mut self.show_history, tr("История")).clicked() {
@@ -10170,9 +11085,7 @@ app.open_canvas_dialog(d == "resolution")
                 if sai_ui::menu_checkbox(ui, &mut self.dark_theme, tr("Тёмная тема")).changed() {
                     sai_ui::set_dark(self.dark_theme);
                     sai_ui::apply_style(ui.ctx());
-                    let mut st = settings::Settings::load();
-                    st.set("dark_theme", self.dark_theme as u8);
-                    st.save();
+                    self.save_settings();
                 }
                 // как меню Window в SAI 2017
                 let w = &mut self.win;
@@ -10215,10 +11128,12 @@ app.open_canvas_dialog(d == "resolution")
                 // у стыкуемых панелей сторона — в дереве вкладок: собрать его заново
                 if sides && w.dock {
                     self.dock = dock::default_layout(w.tools_right, w.layers_right);
+                    self.dock_windows.clear();
                 }
                 sai_ui::menu_checkbox(ui, &mut w.dock, tr("Стыкуемые панели")).on_hover_text(tr("Панель можно схватить за вкладку, оторвать в окно и пристыковать к любому краю"));
                 if w.dock && ui.button(tr("Сбросить раскладку панелей")).clicked() {
                     self.dock = dock::default_layout(w.tools_right, w.layers_right);
+                    self.dock_windows.clear();
                     ui.close_menu();
                 }
                 ui.separator();
@@ -10262,9 +11177,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 if sai_ui::menu_checkbox(ui, &mut self.check_updates, tr("Проверять обновления при запуске")).changed() {
-                    let mut s = settings::Settings::load();
-                    s.set("check_updates", self.check_updates as u8);
-                    s.save();
+                    self.save_settings();
                 }
                 ui.separator();
                 if ui.add(menu_icons::button("О программе")).clicked() {
@@ -10272,6 +11185,10 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
             });
+            if layout_class(ui.ctx()) == LayoutClass::Phone {
+                // Ссылка и проверка обновлений уже есть в «Помощи».
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(egui::RichText::new("GitHub").weak()).frame(false))
                     .on_hover_text(update::REPO)
@@ -10299,36 +11216,26 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Быстрая панель над холстом: отмена, выделение, масштаб, угол, сглаживание.
     fn quick_bar(&mut self, ui: &mut egui::Ui) {
-        let b = Vec2::splat(20.0);
-        // На узком телефоне (~384dp) контролов больше, чем влезает в ряд (~850px контента) —
-        // horizontal_wrapped переносит хвост на вторую-третью строку, все кнопки видны и
-        // достижимы (раньше правые уходили за край). На десктопе — одна строка без переноса.
+        if cfg!(target_os = "android") {
+            ui.horizontal_wrapped(|ui| {
+                self.dock_undo(ui, Vec2::splat(40.0));
+                self.dock_redo(ui, Vec2::splat(40.0));
+                self.mobile_shortcuts(ui);
+            });
+            self.mobile_extra(ui);
+        } else {
+            self.quick_controls(ui, false);
+        }
+    }
+
+    fn quick_controls(&mut self, ui: &mut egui::Ui, mobile: bool) {
+        let b = Vec2::splat(if mobile { 36.0 } else { 20.0 });
         ui.horizontal_wrapped(|ui| {
-            if sai_ui::icon_button(
-                ui,
-                b,
-                false,
-                self.can_undo_edit(),
-                &keys::hint(tr("Отменить (Ctrl+Z)")),
-                |p, r, c| sai_ui::glyph(p, r, c, "undo"),
-            )
-            .clicked()
-            {
-                self.undo();
+            if !mobile {
+                self.dock_undo(ui, b);
+                self.dock_redo(ui, b);
+                ui.separator();
             }
-            if sai_ui::icon_button(
-                ui,
-                b,
-                false,
-                self.can_redo_edit(),
-                &keys::hint(tr("Повторить (Ctrl+Y)")),
-                |p, r, c| sai_ui::glyph(p, r, c, "redo"),
-            )
-            .clicked()
-            {
-                self.redo();
-            }
-            ui.separator();
             let has_sel = !self.doc.selection.is_empty();
             if sai_ui::icon_button(ui, b, false, has_sel, &keys::hint(tr("Снять выделение (Ctrl+D)")), |p, r, c| sai_ui::glyph(p, r, c, "deselect")).clicked() {
                 self.deselect();
@@ -10420,8 +11327,9 @@ app.open_canvas_dialog(d == "resolution")
                         ui.selectable_value(&mut self.stabilizer, v, v.label());
                     }
                 });
-            if sai_ui::icon_button(ui, b, self.straight, true, tr("Прямая линия: каждый штрих — прямая (Shift + нажатие — прямая от конца прошлого штриха)"), |p, r, c| sai_ui::glyph(p, r, c, "line")).clicked() {
-                self.straight = !self.straight;
+            if !mobile {
+                self.figure_menu(ui);
+                self.dock_straight(ui, b);
             }
             if sai_ui::icon_button(ui, b, self.ruler.ignore, self.ruler.visible, tr("Не замечать линейку"), |p, r, c| {
                 sai_ui::glyph(p, r, c, "ruler")
@@ -10433,9 +11341,57 @@ app.open_canvas_dialog(d == "resolution")
         });
     }
 
-    /// Кнопка дока «инструмент» (Кисть/Заливка/Пипетка/Перемещение/Рука): ставит активный
-    /// инструмент. Общая для портретного (ряды) и ландшафтного (колонка) докуков — иначе
-    /// два ряда дублировали бы тело каждой кнопки.
+    fn dock_straight(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        if sai_ui::icon_button(ui, b, self.straight, true, tr("Прямая линия: каждый штрих — прямая (Shift + нажатие — прямая от конца прошлого штриха)"), |p, r, c| sai_ui::glyph(p, r, c, "line")).clicked() {
+            self.straight = !self.straight;
+        }
+    }
+
+    fn dock_redo(&mut self, ui: &mut egui::Ui, b: Vec2) {
+        if sai_ui::icon_button(ui, b, false, self.can_redo_edit(), &keys::hint(tr("Повторить (Ctrl+Y)")),
+            |p, r, c| sai_ui::glyph(p, r, c, "redo")).clicked()
+        {
+            self.redo();
+        }
+    }
+
+    fn mobile_shortcuts(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(40.0);
+        self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
+        self.dock_straight(ui, b);
+        if ui.add(egui::Button::new("•••").selected(self.mobile_more).min_size(b))
+            .on_hover_text(tr("Быстрая панель")).clicked()
+        {
+            self.mobile_more = !self.mobile_more;
+        }
+    }
+
+    fn mobile_extra(&mut self, ui: &mut egui::Ui) {
+        if !self.mobile_more {
+            return;
+        }
+        let b = Vec2::splat(40.0);
+        // Короткий экран в альбомной ориентации — оставляем место для холста.
+        let height = (ui.ctx().screen_rect().height() * 0.33).min(232.0);
+        egui::ScrollArea::vertical().id_salt("mobile_extra")
+            .min_scrolled_height(height).max_height(height).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    self.figure_menu(ui);
+                    self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
+                    self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
+                    self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
+                    #[cfg(target_os = "android")]
+                    {
+                        self.dock_finger(ui, b);
+                        self.dock_lock(ui, b);
+                    }
+                });
+                if self.win.show[4] {
+                    self.quick_controls(ui, true);
+                }
+            });
+    }
+
     fn dock_tool(&mut self, ui: &mut egui::Ui, b: Vec2, tool: Tool, label: &'static str, glyph: &'static str) {
         if sai_ui::icon_button(
             ui,
@@ -10527,70 +11483,102 @@ app.open_canvas_dialog(d == "resolution")
             p.rect_stroke(rect, 7.0, egui::Stroke::new(1.6_f32, c));
         });
         if resp.clicked() {
-            self.win.show[2] = true;
+            self.mobile_sheet(2);
         }
     }
 
-    /// Телефон портрет: док снизу — два ряда по 4 кнопки × 48px (зона большого пальца).
-    /// 8 кнопок × 48px не влезают в один ряд на экран 384dp, поэтому два ряда
-    /// (решение автора 15.12.2026): все инструменты видны сразу, без прокрутки.
-    fn mobile_tool_dock(&mut self, ui: &mut egui::Ui) {
-        let b = Vec2::splat(48.0);
-        ui.vertical(|ui| {
-            // Ряд 1: инструменты.
-            ui.horizontal(|ui| {
-                self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
-                self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
-                self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
-                self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
-            });
-            // Ряд 2: рука, отмена, образец цвета + режимы телефона (блокировка ориентации, палец).
-            ui.horizontal(|ui| {
-                self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
-                self.dock_undo(ui, b);
-                self.dock_color(ui, b);
-                #[cfg(target_os = "android")]
-                {
-                    self.dock_lock(ui, b);
-                    self.dock_finger(ui, b);
-                }
-            });
-        });
+    fn mobile_sheet(&mut self, index: usize) {
+        let open = !self.win.show[index];
+        self.win.show[..4].fill(false);
+        self.win.show[index] = open;
+        self.mobile_more = false;
     }
 
-    /// Телефон ландшафт: док сбоку — ДВЕ КОЛОНКИ по 4 кнопки × 40px (план @62 «ландшафт →
-    /// тулбар сбоку»). Одна колонка из 8 кнопок (360px с разделителями) не влезает в высоту
-    /// компактного ландшафта (≈210–320px доступными) — все кнопки прятались бы за прокрутку.
-    /// Две колонки (≈184px высотой) влезают везде; группировка как в портретном доке: колонка 1 —
-    /// инструменты, колонка 2 — рука/отмена + режимы телефона. ScrollArea — страховка на
-    /// случай экзотически низкого экрана; если влезает, скроллбар не показывается.
-    fn mobile_tool_dock_side(&mut self, ui: &mut egui::Ui) {
-        let b = Vec2::splat(40.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Колонка 1: инструменты.
-                    ui.vertical(|ui| {
-                        self.dock_tool(ui, b, Tool::Brush, "Кисть", "brush");
-                        self.dock_tool(ui, b, Tool::Fill, "Заливка", "bucket");
-                        self.dock_tool(ui, b, Tool::Picker, "Пипетка", "picker");
-                        self.dock_tool(ui, b, Tool::Move, "Перемещение", "move");
-                    });
-                    // Колонка 2: рука, отмена, образец цвета + режимы телефона (блокировка
-                    // ориентации, палец).
-                    ui.vertical(|ui| {
-                        self.dock_tool(ui, b, Tool::Hand, "Рука (панорама)", "hand");
-                        self.dock_undo(ui, b);
-                        self.dock_color(ui, b);
-                        #[cfg(target_os = "android")]
-                        {
-                            self.dock_lock(ui, b);
-                            self.dock_finger(ui, b);
+    fn mobile_brush_index(&self, erase: bool) -> Option<usize> {
+        let suitable = |b: &BrushTool| match b.kind {
+            ToolKind::Eraser | ToolKind::BinEraser => erase,
+            ToolKind::SelPen | ToolKind::SelErs | ToolKind::BinSelPen | ToolKind::BinSelErs
+            | ToolKind::Bucket | ToolKind::Gradient => false,
+            _ => !erase,
+        };
+        [Some(self.brush), self.mobile_brush].into_iter().flatten()
+            .find(|&i| self.brushes.get(i).is_some_and(suitable))
+            .or_else(|| self.brushes.iter().position(suitable))
+    }
+
+    fn mobile_draw(&mut self, erase: bool, linework: bool) {
+        if let Some(i) = self.mobile_brush_index(erase && !linework) {
+            if self.mobile_brush_index(false) == Some(self.brush) {
+                self.mobile_brush = Some(self.brush);
+            }
+            self.brush = i;
+            self.tool_group = self.brushes[i].group;
+            self.tool = Tool::Brush;
+            self.win.show[..4].fill(false);
+            self.mobile_more = false;
+            if linework {
+                self.line_tool = if erase { LineTool::Eraser } else { LineTool::Pen };
+            }
+        }
+    }
+
+    fn mobile_tool_dock(&mut self, ui: &mut egui::Ui, side: bool) {
+        let span = if side { ui.available_height() } else { ui.available_width() };
+        let gap = 4.0;
+        let size = ((span - 5.0 * gap) / 6.0).floor().clamp(40.0, 48.0);
+        let b = Vec2::splat(size);
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        let layout = if side { egui::Layout::top_down(egui::Align::Center) }
+                     else { egui::Layout::left_to_right(egui::Align::Center) };
+        let draw = |ui: &mut egui::Ui| {
+            if !side {
+                ui.set_height(size);
+            }
+            ui.with_layout(layout, |ui| {
+                ui.add_space(((span - 6.0 * size - 5.0 * gap) * 0.5).max(0.0));
+                let linework = !self.mask_edit && self.doc.layer(&self.selected)
+                    .is_some_and(|l| l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"));
+                for (erase, label, glyph) in [(false, "Кисть", "brush"), (true, "Ластик", "eraser")] {
+                    let active = self.tool == Tool::Brush && if linework {
+                        !self.sel_tool() && self.line_tool == if erase { LineTool::Eraser } else { LineTool::Pen }
+                    } else {
+                        self.mobile_brush_index(erase) == Some(self.brush)
+                    };
+                    if sai_ui::icon_button(ui, b, active, self.mobile_brush_index(erase && !linework).is_some(),
+                        tr(label), |p, r, c| sai_ui::glyph(p, r, c, glyph)).clicked()
+                    {
+                        self.mobile_draw(erase, linework);
+                    }
+                }
+                self.dock_color(ui, b);
+                if sai_ui::icon_button(ui, b, self.win.show[1], true, tr("Слои"), |p, r, c| {
+                    let center = r.center();
+                    let stroke = egui::Stroke::new(1.6_f32, c);
+                    for y in [-6.0, 0.0, 6.0] {
+                        let mid = center + Vec2::new(0.0, y);
+                        let left = mid - Vec2::new(12.0, 0.0);
+                        let right = mid + Vec2::new(12.0, 0.0);
+                        let bottom = mid + Vec2::new(0.0, 6.0);
+                        p.line_segment([left, bottom], stroke);
+                        p.line_segment([bottom, right], stroke);
+                        if y < 0.0 {
+                            let top = mid - Vec2::new(0.0, 6.0);
+                            p.line_segment([left, top], stroke);
+                            p.line_segment([top, right], stroke);
                         }
-                    });
-                });
+                    }
+                }).clicked() {
+                    self.mobile_sheet(1);
+                }
+                self.dock_undo(ui, b);
+                self.dock_redo(ui, b);
             });
+        };
+        if side {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, draw);
+        } else {
+            egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, draw);
+        }
     }
 
     /// Отделённые панели (Separate User Interface Panel в SAI) — каждая в своём окне системы;
@@ -10612,9 +11600,8 @@ app.open_canvas_dialog(d == "resolution")
             }
             let title = tr(SHOW_NAMES[i]);
             let mut vis = true;
-            // Шторка у нижнего края: в edge-to-edge под ней панель навигации — поднимаем на
-            // нижний инсет, чтобы кнопки шторки не уходили за системную панель.
-            let bottom_off = -6.0 - self.safe_insets[3];
+            // Оставляем док доступным для переключения между цветом и слоями.
+            let bottom_off = -6.0 - (screen.bottom() - ctx.available_rect().bottom()).max(self.safe_insets[3]);
             egui::Area::new(egui::Id::new(("mobile_sheet", i)))
                 .anchor(egui::Align2::CENTER_BOTTOM, [0.0, bottom_off])
                 .order(egui::Order::Foreground)
@@ -10625,8 +11612,8 @@ app.open_canvas_dialog(d == "resolution")
                         ui.horizontal(|ui| {
                             ui.strong(title);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let close = sai_ui::icon_button(ui, Vec2::splat(22.0), false, true, tr("Закрыть"), |p, r, c| {
-                                    let pad = 5.0;
+                                let close = sai_ui::icon_button(ui, Vec2::splat(40.0), false, true, tr("Закрыть"), |p, r, c| {
+                                    let pad = 11.0;
                                     let stroke = egui::Stroke::new(1.6_f32, c);
                                     p.line_segment([r.left_top() + Vec2::splat(pad), r.right_bottom() - Vec2::splat(pad)], stroke);
                                     p.line_segment([r.right_top() + Vec2::new(-pad, pad), r.left_bottom() + Vec2::new(pad, -pad)], stroke);
@@ -10637,9 +11624,8 @@ app.open_canvas_dialog(d == "resolution")
                             });
                         });
                         ui.separator();
-                        // Высота под экран: на портретном телефоне в color-панели все секции,
-                        // поэтому показываем больше без лишней прокрутки; ландшафт — не ниже 340.
-                        let sheet_h = (screen.height() * 0.55).clamp(340.0, 560.0);
+                        let available = screen.height() - self.safe_insets[1] + bottom_off;
+                        let sheet_h = (available * 0.55).clamp(340.0, 560.0).min((available - 80.0).max(48.0));
                         egui::ScrollArea::vertical()
                             .id_salt(("mobile_sheet_scroll", i))
                             .max_height(sheet_h)
@@ -10689,7 +11675,7 @@ app.open_canvas_dialog(d == "resolution")
                 if class == egui::ViewportClass::Embedded {
                     // система не даёт второго окна — плавающее окно внутри главного
                     let mut open = true;
-                    egui::Window::new(&title).id(egui::Id::new(("panel_win", i))).open(&mut open).default_size(size).show(ctx, |ui| body(self, ui));
+                    egui::Window::new(&title).id(egui::Id::new(("panel_win", i))).open(&mut open).default_size(size).show_fitted(ctx, |ui| body(self, ui));
                     closed = !open;
                 } else {
                     egui::CentralPanel::default().show(ctx, |ui| body(self, ui));
@@ -10862,6 +11848,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.color_views[5] = !self.color_views[5];
             }
         });
+        self.rgb_fields(ui);
         if self.color_views[0] {
             ui.vertical_centered(|ui| {
                 sai_ui::color_wheel(ui, &mut self.hsv, 178.0);
@@ -10939,7 +11926,10 @@ app.open_canvas_dialog(d == "resolution")
             match sai_ui::swatches(ui, &self.swatches, &mut self.swatch_sel, labels, [10.0, 12.0, 14.0][self.win.swatch_size.min(2) as usize]) {
                 Some(sai_ui::SwatchAction::Pick(c)) => self.set_color(c),
                 Some(sai_ui::SwatchAction::Register(i)) => self.swatches[i] = Some(self.color()),
-                Some(sai_ui::SwatchAction::Delete(i)) => self.swatches[i] = None,
+                Some(sai_ui::SwatchAction::Delete(i)) => {
+                    self.phone_swatches_pending = false;
+                    self.swatches[i] = None;
+                }
                 None => {}
             }
         }
@@ -11256,12 +12246,16 @@ app.open_canvas_dialog(d == "resolution")
         } else if self.transform.as_ref().is_some_and(|t| (t.dirty || t.job.is_some()) && t.drag.is_none()) {
             self.update_transform(true);
         }
+        if self.tool == Tool::Figures {
+            self.figure_options(ui);
+            ui.separator();
+        }
         if self.doc.layer(&self.selected).is_some_and(|l| l.vector.as_ref().is_some_and(|v| &v.kind == b"shap")) {
             use paint_formats::linework::ShapeKind;
             ui.label(tr("Фигура (протяните на холсте):"));
             ui.horizontal_wrapped(|ui| {
                 for (k, name) in [(ShapeKind::Rectangle, tr("Прямоугольник")), (ShapeKind::Ellipse, tr("Эллипс")), (ShapeKind::Triangle, tr("Треугольник"))] {
-                    if ui.selectable_label(self.shape_tool == ShapeTool::Template && self.shape_kind == k, name).clicked() {
+                    if ui.selectable_label(self.tool == Tool::Brush && self.shape_tool == ShapeTool::Template && self.shape_kind == k, name).clicked() {
                         self.shape_kind = k;
                         self.shape_tool = ShapeTool::Template;
                         self.tool = Tool::Brush;
@@ -11274,7 +12268,7 @@ app.open_canvas_dialog(d == "resolution")
                     (ShapeTool::Color, tr("Цвет"), tr("Щелчок по фигуре — перекрасить в основной цвет")),
                     (ShapeTool::Edit, tr("Узлы"), tr("Двигать узлы")),
                 ] {
-                    if ui.selectable_label(self.shape_tool == t, name).on_hover_text(tip).clicked() {
+                    if ui.selectable_label(self.tool == Tool::Brush && self.shape_tool == t, name).on_hover_text(tip).clicked() {
                         self.shape_tool = t;
                         self.tool = Tool::Brush;
                     }
@@ -11295,7 +12289,7 @@ app.open_canvas_dialog(d == "resolution")
                     (LineTool::Edit, tr("Узлы"), &keys::hint(tr("Двигать узлы (I)"))),
                     (LineTool::Pressure, tr("Нажим"), &keys::hint(tr("Нажим узла: тянуть вверх или вниз (P)"))),
                 ] {
-                    if ui.selectable_label(self.line_tool == t, name).on_hover_text(tip).clicked() {
+                    if ui.selectable_label(self.tool == Tool::Brush && self.line_tool == t, name).on_hover_text(tip).clicked() {
                         self.line_tool = t;
                         self.tool = Tool::Brush;
                     }
@@ -11303,6 +12297,7 @@ app.open_canvas_dialog(d == "resolution")
             });
             ui.add_space(4.0);
         }
+        if self.tool == Tool::Figures { return; }
         if matches!(self.tool, Tool::Wand | Tool::Fill) {
             let tol = &mut self.wand_tolerance;
             sai_ui::row(ui, tr("Допуск"), lw, true, |ui| {
@@ -12142,7 +13137,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.data_mut(|d| d.insert_persisted(fid, open));
             } else if response.double_clicked() && self.opts.dbl_props {
                 // двойной щелчок по слою — «Свойства слоя» (имя), как в SAI
-                self.layer_props = self.doc.layer(path).map(|l| (path.clone(), l.name.clone()));
+                self.layer_props = self.doc.layer(path).map(|l| (l.uid, path.clone(), l.name.clone()));
             }
             if is_folder && was_open && !open {
                 self.focus_collapsed_folder(path);
@@ -12957,9 +13952,31 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    // Подогнанный холст вписываем заново, при ручном масштабе сохраняем
+    // точку рисунка под центром окна. Учитываем и изменение высоты панелей.
+    fn resize_mobile_view(&mut self, rect: Rect) {
+        let old = self.view.size();
+        let new = rect.size();
+        if self.fit_pending || old == new || old.x.min(old.y) <= 10.0 || new.x.min(new.y) <= 10.0 {
+            return;
+        }
+        let doc = Vec2::new(self.doc.width as f32, self.doc.height as f32);
+        let fitted = (old.x / doc.x).min(old.y / doc.y).min(1.0) * 0.95;
+        let center = self.offset + old * (0.5 / self.zoom);
+        if (self.zoom - fitted).abs() < 0.00001 && (center - doc * 0.5).length() < 0.1 {
+            self.fit_pending = true;
+        } else {
+            self.offset = center - new * (0.5 / self.zoom);
+        }
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
+        self.sync_figure();
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        if self.drawing_view == 0 && layout_class(ui.ctx()) == LayoutClass::Phone {
+            self.resize_mobile_view(rect);
+        }
         self.view = rect;
         // кнопки пера (средняя и правая кнопки мыши): пипетка, палитра, отмена — по настройкам
         let (mid_click, right_click) = (response.middle_clicked(), response.secondary_clicked());
@@ -12989,44 +14006,39 @@ app.open_canvas_dialog(d == "resolution")
             self.popup_frame = ui.ctx().cumulative_pass_nr();
             ui.ctx().request_repaint();
         }
-        // Long-press → быстрая палитра (план @58): неподвижное удержание одним пальцем ~450 мс
-        // на телефоне. Движение отменяет удержание (это рисование); при срабатывании открываем
-        // popup_at (та же палитра, что и по правому клику) и отменяем штрих, чтобы не осталась точка.
-        // Десктоп не делаем — там есть правый клик, а пауза мышой при штрихе не должна звать меню.
-        if layout_class(ui.ctx()) == LayoutClass::Phone {
-            let lp_down = ui.input(|i| i.pointer.primary_down());
-            let lp_at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
-            if lp_down {
-                if let Some(pp) = lp_at {
-                    match self.lp_start {
-                        None => {
-                            self.lp_start = Some(std::time::Instant::now());
-                            self.lp_pos = pp;
-                            self.lp_fired = false;
-                        }
-                        Some(t) if !self.lp_fired => {
-                            if (pp - self.lp_pos).length() > 12.0 {
-                                self.lp_start = None; // сдвинулся — это рисование, не long-press
-                            } else if t.elapsed() >= std::time::Duration::from_millis(450) {
-                                self.lp_fired = true;
-                                self.popup_at = Some(pp);
-                                self.popup_frame = ui.ctx().cumulative_pass_nr();
-                                self.cancel_touch_stroke();
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
+        // Засекаем удержание только с первого нажатия на сам холст.
+        // Пауза в середине штриха и работа с ползунками меню не вызывают палитру.
+        if layout_class(ui.ctx()) == LayoutClass::Phone && self.drawing_view == 0 {
+            let (down, pressed, pos, multi) = ui.input(|i| (
+                i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.latest_pos(), i.multi_touch().is_some()
+            ));
+            let blocked = self.mobile_menu_press || self.mobile_menu_open || self.popup_at.is_some() || multi;
+            if pressed {
                 self.lp_start = None;
-                self.lp_fired = false;
+                if let Some(pp) = pos.filter(|_| !blocked && response.hovered()) {
+                    self.lp_start = Some(Instant::now());
+                    self.lp_pos = pp;
+                    ui.ctx().request_repaint_after(Duration::from_millis(450));
+                }
+            }
+            #[cfg(target_os = "android")]
+            let pen = self.pointer_touch_context().0 == TouchSource::Pen;
+            #[cfg(not(target_os = "android"))]
+            let pen = false;
+            if !down || blocked || (!pressed && pen) || pos.is_none_or(|pp| (pp - self.lp_pos).length() > 12.0) {
+                self.lp_start = None;
+            } else if self.lp_start.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
+                self.lp_start = None;
+                self.popup_at = Some(self.lp_pos);
+                self.popup_frame = ui.ctx().cumulative_pass_nr();
+                self.cancel_palette_stroke();
+                ui.ctx().request_repaint();
             }
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, sai_ui::field());
         let (w, h) = (self.doc.width as f32, self.doc.height as f32);
-        if self.fit_pending && rect.width() > 10.0 {
+        if self.fit_pending && rect.width() > 10.0 && rect.height() > 10.0 {
             self.zoom = (rect.width() / w).min(rect.height() / h).min(1.0) * 0.95;
             self.offset = Vec2::new(
                 (w - rect.width() / self.zoom) / 2.0,
@@ -13093,7 +14105,8 @@ app.open_canvas_dialog(d == "resolution")
         }
         // указатель над окном поверх холста (опорная картинка, «История», диалоги): колесо и
         // нажатие — этому окну, не холсту; начатый мазок отпускается как обычно
-        let covered = pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let covered = (layout_class(ui.ctx()) == LayoutClass::Phone && (self.mobile_menu_open || self.mobile_menu_press || self.popup_at.is_some()))
+            || pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
         if covered {
             scroll = 0.0;
             zoom_delta = 1.0;
@@ -13347,6 +14360,26 @@ app.open_canvas_dialog(d == "resolution")
             if released || !ui.input(|i| i.pointer.primary_down()) {
                 self.ruler_drag = None;
             }
+        } else if self.tool == Tool::Figures && !panning {
+            self.figure_mods(ui.input(|i| i.modifiers));
+            if ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
+                self.cancel_figure();
+            } else {
+                if pressed && response.hovered() && !self.finger_rejected() {
+                    if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer) {
+                        let p = to_canvas(pos, self.zoom, self.offset);
+                        self.begin_stroke(InputPoint { x: p.x, y: p.y, pressure: 1.0 }, false);
+                    }
+                }
+                if let Some(pos) = pointer.or_else(|| moves.last().copied()) {
+                    self.update_figure(to_canvas(pos, self.zoom, self.offset));
+                }
+                if released || !ui.input(|i| i.pointer.primary_down()) {
+                    self.release_figure();
+                    if self.shape_drag.is_some() { self.end_stroke(); }
+                    if response.double_clicked() { self.finish_plot(); }
+                }
+            }
         } else if self.sel_shift.is_some() || (!panning && self.tool == Tool::Brush && self.sel_tool()
             && self.sel_stroke.is_none() && pressed && response.hovered() && ctrl && !ui.input(|i| i.modifiers.alt)) {
             if ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
@@ -13406,6 +14439,8 @@ app.open_canvas_dialog(d == "resolution")
             }
             self.render_line_edit();
             if released || !ui.input(|i| i.pointer.primary_down()) { self.end_stroke(); }
+        } else if self.move_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) {
+            if let Some(drag) = self.move_drag.take() { self.restore_move(drag); }
         } else if self.move_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && (self.tool == Tool::Move || (ctrl && !self.move_guarded()))) {
             // Перемещение: инструмент «Перемещение» или Ctrl + перетаскивание (как в SAI).
             if self.move_drag.is_none() {
@@ -13943,15 +14978,16 @@ app.open_canvas_dialog(d == "resolution")
         self.draw_text_box(&painter, xf);
         self.draw_line_nodes(&painter, xf);
         // Граница выделения («бегущие муравьи») и выделение, которое сейчас тянут.
+        let shown_selection = self.grow_dialog.as_ref().and_then(|d| d.shown.as_ref()).unwrap_or(&self.doc.selection);
         if self.sel_dirty {
             self.sel_tint.clear();
-            self.sel_outline = self.doc.selection.outline();
+            self.sel_outline = shown_selection.outline();
             self.sel_dirty = false;
         }
         let to_screen = |x: f32, y: f32| xf.to_screen(Vec2::new(x, y));
         if self.show_selection && self.tool == Tool::Brush && self.sel_tool() {
             let delta = self.sel_shift.map_or(Vec2::ZERO, |(_, d)| d);
-            for (&(x, y), tile) in &self.doc.selection.mask.tiles {
+            for (&(x, y), tile) in &shown_selection.mask.tiles {
                 let origin = Vec2::new((x * TILE) as f32, (y * TILE) as f32) + delta;
                 let uv = [Vec2::ZERO, Vec2::X, Vec2::splat(1.0), Vec2::Y];
                 let quad = uv.map(|v| xf.to_screen(origin + v * TILE as f32));
@@ -14018,8 +15054,10 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         if self.line_from.is_some() {
-            let clip = if self.wrap_around || vang != 0.0 {
+            let clip = if vang != 0.0 {
                 painter.clip_rect()
+            } else if self.wrap_around {
+                egui::Rect::from_two_pos(to_screen(-w, -h), to_screen(2.0 * w, 2.0 * h))
             } else {
                 egui::Rect::from_two_pos(to_screen(0.0, 0.0), to_screen(w, h))
             };
@@ -14046,7 +15084,10 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         // Точки «Линии» и «Кривой»; последний отрезок идёт за указателем.
-        if let Some((path, pts)) = self.line_plot.as_ref().filter(|(path, _)| *path == self.selected) {
+        if self.tool == Tool::Figures {
+            self.preview_figure(&painter, pointer.map(|p| to_canvas(p, self.zoom, self.offset)), to_screen);
+        } else if let Some((_, pts)) = self.line_plot.as_ref().filter(|(uid, _)| Some(*uid) == self.selected_uid()) {
+            let path = &self.selected;
             let mut all = pts.clone();
             if let Some(h) = painter.ctx().pointer_hover_pos() {
                 let q = to_canvas(h, self.zoom, self.offset);
@@ -14065,7 +15106,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         // Фигура, которую тянут на слое фигур.
-        if let Some((a, b)) = self.shape_drag {
+        if let Some((a, b)) = self.shape_drag.filter(|_| self.tool != Tool::Figures) {
             use paint_formats::linework::ShapeKind;
             let (x0, x1, y0, y1) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
             let pts: Vec<Pos2> = match self.shape_kind {
@@ -14178,11 +15219,95 @@ app.open_canvas_dialog(d == "resolution")
 }
 
 impl PaintApp {
+    fn finish_outline(&mut self, apply: bool) {
+        let Some(mut d) = self.outline_dialog.take() else { return };
+        self.outline_last = (d.width, d.position, d.canvas_edges);
+        if let Some(shown) = d.shown.take() {
+            self.invalidate(shown.tiles.into_keys());
+        }
+        if apply && resolve_preview(&self.doc, d.uid, &mut d.path) {
+            let c = self.color();
+            let (o, i) = d.spread();
+            let mark = self.doc.history_mark();
+            let keys = self.doc.outline(&d.path, o, i, d.canvas_edges, [c.r(), c.g(), c.b()]);
+            if self.doc.history_mark() != mark {
+                self.invalidate(keys);
+                self.dirty = true;
+                self.thumbs.clear();
+            }
+        }
+    }
+
+    fn preview_outline(&mut self) {
+        let c = self.color();
+        let Some(d) = self.outline_dialog.as_mut() else { return };
+        if !d.dirty && d.mark == self.doc.history_mark() && d.color == c { return; }
+        d.color = c;
+        if !resolve_preview(&self.doc, d.uid, &mut d.path) {
+            self.finish_outline(false);
+            return;
+        }
+        d.mark = self.doc.history_mark();
+        d.dirty = false;
+        let mut keys = Vec::new();
+        if let Some(shown) = d.shown.take() {
+            keys.extend(shown.tiles.into_keys());
+        }
+        if d.preview {
+            let (o, i) = d.spread();
+            let layer = self.doc.layer(&d.path).unwrap();
+            let mut pixels = layer.pixels.clone();
+            pixels.tiles.extend(self.doc.outline_tiles(&layer.pixels, layer.preserve_opacity, o, i, d.canvas_edges, [c.r(), c.g(), c.b()]));
+            keys.extend(pixels.tiles.keys().copied());
+            d.shown = Some(pixels);
+        }
+        self.invalidate(keys);
+    }
+
+    fn finish_grow(&mut self, apply: bool) {
+        let Some(d) = self.grow_dialog.take() else { return };
+        self.grow_last = d.n;
+        if apply {
+            self.rec(actions::Step::Grow(d.n, d.grow));
+            self.doc.grow_selection_by(d.n, d.grow);
+        }
+        self.sel_dirty = true;
+    }
+
+    fn preview_grow(&mut self) {
+        let Some(d) = self.grow_dialog.as_mut() else { return };
+        if !d.dirty && d.mark == self.doc.history_mark() { return; }
+        d.mark = self.doc.history_mark();
+        d.dirty = false;
+        d.shown = d.preview.then(|| {
+            let mut s = self.doc.selection.clone();
+            s.grow_by(d.n, d.grow);
+            s
+        });
+        self.sel_dirty = true;
+    }
+
+    fn finish_layer_props(&mut self, ok: bool) {
+        let Some((uid, mut path, name)) = self.layer_props.take() else { return };
+        let name = name.trim();
+        if !ok || name.is_empty() || !resolve_preview(&self.doc, uid, &mut path) {
+            return;
+        }
+        let mark = self.doc.history_mark();
+        self.doc.rename_layer(&path, name);
+        if self.doc.history_mark() != mark {
+            self.dirty = true;
+            if self.doc.layer(&path[..path.len() - 1]).is_some_and(|l| l.anim.is_some()) {
+                self.frame_changed();
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.show_keys {
             let mut open = true;
             let mut reset = false;
-            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).default_height(480.0).show(ctx, |ui| {
+            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).default_height(480.0).show_fitted(ctx, |ui| {
                 ui.label(tr("Нажмите на клавишу действия, затем новое сочетание (Esc — отмена)."));
                 ui.horizontal(|ui| {
                     ui.label(tr("Поиск:"));
@@ -14190,7 +15315,9 @@ impl PaintApp {
                 });
                 ui.label(egui::RichText::new(tr("Свою клавишу инструмента сетки задают в его «Свойствах…» (правый щелчок по инструменту).")).small().weak());
                 let filter = self.keys_filter.to_lowercase();
-                egui::ScrollArea::vertical().id_salt("keys_list").max_height(420.0).show(ui, |ui| {
+                let phone = layout_class(ctx) == LayoutClass::Phone;
+                let list_h = if phone { (safe_ui_rect(ctx).height() - 215.0).clamp(64.0, 420.0) } else { 420.0 };
+                egui::ScrollArea::new([phone, true]).id_salt("keys_list").max_height(list_h).show(ui, |ui| {
                     egui::Grid::new("keys").num_columns(2).striped(true).show(ui, |ui| {
                         for (a, _, name, _) in keys::ALL {
                             if !filter.is_empty() && !tr(name).to_lowercase().contains(&filter) {
@@ -14229,7 +15356,7 @@ impl PaintApp {
         let mut answer = None;
         if let Some(slot) = self.recovery_found.front() {
             let original = &slot.original;
-            egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.label(tr("Прошлый сеанс закончился без сохранения."));
                 if !original.is_empty() {
                     ui.label(trf("Файл: {0}", &[&original]));
@@ -14255,8 +15382,9 @@ impl PaintApp {
         }
         self.update_gradient(ctx);
         // брошенные точки «Линии» и «Кривой»: сменили слой или инструмент
-        let plotting = self.tool == Tool::Brush && self.doc.layer(&self.selected).and_then(|l| l.vector.as_ref()).is_some_and(|v| if &v.kind == b"shap" { self.shape_tool == ShapeTool::Curve } else { matches!(self.line_tool, LineTool::Line | LineTool::Curve) });
-        if self.line_plot.as_ref().is_some_and(|(path, _)| !plotting || *path != self.selected) {
+        self.sync_figure();
+        let plotting = self.tool == Tool::Figures || self.tool == Tool::Brush && self.doc.layer(&self.selected).and_then(|l| l.vector.as_ref()).is_some_and(|v| if &v.kind == b"shap" { self.shape_tool == ShapeTool::Curve } else { matches!(self.line_tool, LineTool::Line | LineTool::Curve) });
+        if self.line_plot.as_ref().is_some_and(|(uid, _)| !plotting || Some(*uid) != self.selected_uid()) {
             self.line_plot = None;
         }
         if self.line_tool_brush != self.brush {
@@ -14278,9 +15406,9 @@ impl PaintApp {
                 _ => self.file_name(),
             };
             let mut choice = None;
-            egui::Window::new(tr("Закрыть холст")).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(trf("В «{0}» есть несохранённые изменения.", &[&name]));
-                ui.horizontal(|ui| {
+            egui::Window::new(tr("Закрыть холст")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+                confirmation_details(ui, trf("В «{0}» есть несохранённые изменения.", &[&name]));
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(tr("Закрыть без сохранения")).clicked() {
                         choice = Some(true);
                     }
@@ -14295,17 +15423,14 @@ impl PaintApp {
                     self.close_tab(i);
                     self.close_all_step();
                 }
-                Some(false) => {
-                    self.close_ask = None;
-                    self.closing_all = false;
-                }
+                Some(false) => self.cancel_close_tab(),
                 None => {}
             }
         }
         let mut bg_done = None;
         if let Some(c) = self.bg_color_edit.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Цвет фона холста")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Цвет фона холста")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 let mut col = Color32::from_rgb(c[0], c[1], c[2]);
                 if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
                     *c = [col.r(), col.g(), col.b()];
@@ -14325,17 +15450,15 @@ impl PaintApp {
         }
         if let Some(ok) = bg_done {
             let c = self.bg_color_edit.take().unwrap();
-            if ok && c != self.doc.bg_color {
-                let code = self.doc.bg_code;
-                self.doc.set_background(code, c);
-                self.invalidate_all();
+            if ok && self.doc.edit_background(self.doc.bg_code, c) {
+                self.invalidate_display();
                 self.dirty = true;
             }
         }
         let mut lp_done = None;
-        if let Some((_, name)) = self.layer_props.as_mut() {
+        if let Some((_, _, name)) = self.layer_props.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Свойства слоя")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Свойства слоя")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("Имя слоя:"));
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
@@ -14357,23 +15480,14 @@ impl PaintApp {
             }
         }
         if let Some(ok) = lp_done {
-            let (path, name) = self.layer_props.take().unwrap();
-            let name = name.trim().to_string();
-            if ok && !name.is_empty() {
-                if let Some(l) = self.doc.layer_mut(&path) {
-                    if l.name != name {
-                        l.name = name;
-                        self.dirty = true;
-                    }
-                }
-            }
+            self.finish_layer_props(ok);
         }
         let mut props_done = None;
         let capturing = self.tool_key_capture;
         let mut start_capture = false;
         if let Some((_, name, extra, key)) = self.tool_props.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Свойства инструмента")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Свойства инструмента")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 egui::Grid::new("toolprops").num_columns(2).show(ui, |ui| {
                     ui.label(tr("Имя:"));
                     ui.add(egui::TextEdit::singleline(name).char_limit(16).desired_width(140.0));
@@ -14433,7 +15547,7 @@ impl PaintApp {
         let mut outline_finish = None;
         if let Some(d) = self.outline_dialog.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Обводка")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Обводка")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 let before = (d.width, d.position, d.canvas_edges, d.preview);
                 ui.horizontal(|ui| {
                     ui.label(tr("Ширина:"));
@@ -14465,32 +15579,9 @@ impl PaintApp {
             }
         }
         if let Some(apply) = outline_finish {
-            let d = self.outline_dialog.take().unwrap();
-            let keys = self.doc.set_layer_pixels(&d.path, d.original.clone());
-            self.invalidate(keys);
-            self.outline_last = (d.width, d.position, d.canvas_edges);
-            if apply {
-                let c = self.color();
-                let (o, i) = d.spread();
-                let keys = self.doc.outline(&d.path, o, i, d.canvas_edges, [c.r(), c.g(), c.b()]);
-                self.invalidate(keys);
-                self.dirty = true;
-                self.thumbs.clear();
-            }
-        } else if self.outline_dialog.as_ref().is_some_and(|d| d.dirty) {
-            let c = self.color();
-            let d = self.outline_dialog.as_mut().unwrap();
-            d.dirty = false;
-            let d = self.outline_dialog.as_ref().unwrap();
-            let mut pixels = d.original.clone();
-            if d.preview {
-                let (o, i) = d.spread();
-                let preserve = self.doc.layer(&d.path).is_some_and(|l| l.preserve_opacity);
-                pixels.tiles.extend(self.doc.outline_tiles(&d.original, preserve, o, i, d.canvas_edges, [c.r(), c.g(), c.b()]));
-            }
-            let path = d.path.clone();
-            let keys = self.doc.set_layer_pixels(&path, pixels);
-            self.invalidate(keys);
+            self.finish_outline(apply);
+        } else {
+            self.preview_outline();
         }
         let mut grow_finish = None;
         if let Some(d) = self.grow_dialog.as_mut() {
@@ -14499,7 +15590,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .show(ctx, |ui| {
+                .show_fitted(ctx, |ui| {
                     let before = (d.n, d.preview);
                     ui.horizontal(|ui| {
                         ui.label(tr("Ширина:"));
@@ -14524,22 +15615,9 @@ impl PaintApp {
             }
         }
         if let Some(apply) = grow_finish {
-            let d = self.grow_dialog.take().unwrap();
-            self.grow_last = d.n;
-            self.doc.selection = d.original;
-            if apply {
-                self.rec(actions::Step::Grow(d.n, d.grow));
-                self.doc.grow_selection_by(d.n, d.grow);
-            }
-            self.sel_dirty = true;
-        } else if let Some(d) = self.grow_dialog.as_mut().filter(|d| d.dirty) {
-            d.dirty = false;
-            let mut s = d.original.clone();
-            if d.preview {
-                s.grow_by(d.n, d.grow);
-            }
-            self.doc.selection = s;
-            self.sel_dirty = true;
+            self.finish_grow(apply);
+        } else {
+            self.preview_grow();
         }
         let mut finish = None;
         let mut reset = false;
@@ -14547,7 +15625,7 @@ impl PaintApp {
         if let Some(f) = self.filter.as_mut() {
             let title = filter_title(f.kind);
             let mut open = true;
-            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 let before = (f.hs, f.bc, f.radius, f.preview, f.amount, f.threshold, (f.width_px, f.thicken, f.dust_size, f.dust_mode));
                 let mut ch = false;
                 egui::Grid::new("filter").num_columns(2).show(ui, |ui| {
@@ -14986,7 +16064,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .show(ctx, |ui| {
+                .show_fitted(ctx, |ui| {
                     ui.label(trf("Сейчас: {0}×{1} px", &[&w, &h]));
                     let before = d.size;
                     egui::Grid::new("canvasdlg").num_columns(2).show(ui, |ui| {
@@ -15065,19 +16143,17 @@ impl PaintApp {
         if let Some((resample, [nw, nh], mode, anchor, shift)) = apply {
             self.canvas_dialog = None;
             if ((nw, nh) != (self.doc.width, self.doc.height) || shift.is_some_and(|s| s != (0, 0))) && self.shows(nw, nh) {
-                // пересэмплирование идёт целым буфером старого и нового размера
+                // Сохраняем предел площади для плотных слоёв и истории отмены.
                 let fits = u64::from(nw) * u64::from(nh) <= paint_core::document::MAX_FLAT;
                 if resample && (!fits || self.too_big_for_whole()) {
                     if !fits {
                         self.status = trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&nw, &nh]);
                     }
                 } else if resample {
-                    self.canvas_op(|d| d.resample_canvas(nw, nh, mode));
+                    self.canvas_op(CanvasEdit::Scale(nw, nh, mode));
                 } else {
-                    self.canvas_op(|d| match shift {
-                        Some((x, y)) => d.reframe_canvas(nw, nh, x, y),
-                        None => d.resize_canvas(nw, nh, anchor),
-                    });
+                    let (dx, dy) = shift.unwrap_or_else(|| paint_core::canvas_ops::anchor_offset(self.doc.width, self.doc.height, nw, nh, anchor));
+                    self.canvas_op(CanvasEdit::Frame(nw, nh, dx, dy));
                 }
             }
         } else if close {
@@ -15089,7 +16165,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .show(ctx, |ui| {
+                .show_fitted(ctx, |ui| {
                     ui.label(tr("Путь к файлу .sai2 (или перетащите файл в окно):"));
                     ui.add(egui::TextEdit::singleline(&mut self.open_path).desired_width(420.0));
                     ui.horizontal(|ui| {
@@ -15105,11 +16181,26 @@ impl PaintApp {
                 });
             self.show_open &= open;
         }
+        if self.settings_warning.get() && !self.exit_ask && !self.exit_saving {
+            let message = self.settings_error.borrow().clone().unwrap_or_default();
+            let mut open = true;
+            egui::Window::new(tr("Настройки")).id(egui::Id::new("settings_write_error"))
+                .open(&mut open).collapsible(false).default_width(fit_win_w(ctx, 420.0)).show_fitted(ctx, |ui| {
+                    // Keep the retry button outside the scrollable path on small screens.
+                    egui::ScrollArea::vertical().max_height(safe_ui_rect(ctx).height() * 0.45).show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(message).color(ui.visuals().error_fg_color)).wrap());
+                    });
+                    if ui.button(tr("Сохранить")).clicked() {
+                        self.save_settings();
+                    }
+                });
+            if !open { self.settings_warning.set(false); }
+        }
         self.assets_window(ctx);
         self.library_window(ctx);
         if self.ask_gray {
             let mut choice = None;
-            egui::Window::new(tr("Оттенки серого")).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Оттенки серого")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.label(tr("Все слои холста станут серыми. Цвет вернёт только отмена (Ctrl+Z)."));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Перевести")).clicked() {
@@ -15139,7 +16230,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .show(ctx, |ui| {
+                .show_fitted(ctx, |ui| {
                     egui::Grid::new("newcanvas").num_columns(2).show(ui, |ui| {
                         ui.label(tr("Ширина:"));
                         ui.add(
@@ -15232,12 +16323,12 @@ impl PaintApp {
                 });
             self.show_new &= open;
         }
-        if let Some((_, _, path)) = &self.confirm_write {
+        if let Some((_, path)) = &self.confirm_write {
             let mut answer = None;
-            egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(files::display_path(path));
-                ui.label(tr("Такой файл уже есть — он будет заменён."));
-                ui.horizontal(|ui| {
+            egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+                ui.add(egui::Label::new(tr("Такой файл уже есть — он будет заменён.")).wrap());
+                confirmation_details(ui, files::display_path(path));
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(tr("Заменить")).clicked() {
                         answer = Some(true);
                     }
@@ -15247,15 +16338,12 @@ impl PaintApp {
                 });
             });
             if let Some(yes) = answer {
-                let (owner, ask, path) = self.confirm_write.take().unwrap();
-                if yes {
-                    self.complete_write(owner, ask, path);
-                }
+                self.answer_write(yes);
             }
         }
         if let Some(owner) = self.show_save_as {
             let mut open = true;
-            egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.label(tr("Путь к файлу .sai2:"));
                 ui.add(egui::TextEdit::singleline(&mut self.save_path).desired_width(460.0));
                 if self.had_vectors {
@@ -15283,7 +16371,7 @@ impl PaintApp {
         }
         if self.show_about {
             let mut open = true;
-            egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
                 // Метка сборки (время + коммит) ставится в build.rs — меняется при каждой
                 // пересборке, поэтому видно, что стоит новый APK, а не старая сборка с тем же 1.5.0.
@@ -15321,6 +16409,7 @@ impl PaintApp {
         }
         self.record_export_window(ctx);
         self.s3d_window(ctx);
+        if let Some(msg) = self.convert_3d.ui(ctx) { self.status = msg; }
         self.style_window(ctx);
         self.actions_window(ctx);
         self.customize_windows(ctx);
@@ -15450,7 +16539,7 @@ impl PaintApp {
             let tex = r.tex.get_or_insert_with(|| ctx.load_texture(format!("ref{}", r.id), egui::ColorImage::from_rgba_unmultiplied(r.size, &r.rgba), egui::TextureOptions::LINEAR)).id();
             let mut open = true;
             let frame = egui::Frame::window(&ctx.style()).fill(sai_ui::panel().gamma_multiply(r.opacity)).shadow(egui::epaint::Shadow::NONE);
-            egui::Window::new(&r.name).id(egui::Id::new(("ref", r.id))).open(&mut open).resizable(false).frame(frame).show(ctx, |ui| {
+            egui::Window::new(mobile_title(ctx, &r.name)).id(egui::Id::new(("ref", r.id))).open(&mut open).resizable(false).frame(frame).show_fitted(ctx, |ui| {
                 ui.spacing_mut().slider_width = 110.0;
                 ui.add(egui::Slider::new(&mut r.opacity, 0.1..=1.0).show_value(false).text(tr("Непрозрачность")));
                 ui.add(egui::Slider::new(&mut r.scale, 0.05..=4.0).logarithmic(true).show_value(false).text(tr("Масштаб")));
@@ -15496,48 +16585,102 @@ impl PaintApp {
         let swatches: Vec<Color32> = self.swatches.iter().flatten().copied().take(32).collect();
         let names: Vec<String> = self.brushes.iter().map(|b| b.custom.clone().unwrap_or_else(|| tr(b.name).to_string())).collect();
         let (size_lo, size_hi) = { let r = SIZE_RANGES[(self.size_range as usize).min(SIZE_RANGES.len() - 1)]; (r.1, r.2) };
-        let area = egui::Area::new(egui::Id::new("popup_palette")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+        let phone = layout_class(ctx) == LayoutClass::Phone;
+        let safe = safe_ui_rect(ctx);
+        let wide = phone && safe.width() > safe.height() && safe.width() >= 530.0;
+        let width = if phone { (safe.width() - 28.0).min(if wide { 606.0 } else { 300.0 }) } else { 204.0 };
+        let height = (safe.height() - 24.0).max(48.0);
+        let area = egui::Area::new(egui::Id::new("popup_palette")).order(egui::Order::Foreground);
+        let area = if phone {
+            area.anchor(egui::Align2::CENTER_CENTER, safe.center() - ctx.screen_rect().center())
+                .constrain_to(safe)
+        } else {
+            area.fixed_pos(at)
+        };
+        let area = area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(16.0 * 12.0);
-                let cell = 16.0;
-                if sai_ui::color_wheel(ui, &mut self.hsv, 168.0) {
-                    self.transparent = false;
+                ui.set_width(width);
+                if phone {
+                    // Area начинает с высоты стандартного окна egui (400 точек).
+                    // После поворота используем всю доступную высоту телефона.
+                    ui.set_max_height(height);
                 }
-                for row in [self.recent_colors.clone(), swatches] {
-                    if row.is_empty() {
-                        continue;
-                    }
-                    for chunk in row.chunks(12) {
-                        if let Some(c) = sai_ui::recent_row(ui, chunk, cell) {
-                            pick = Some(c);
+                let mut colors = |ui: &mut egui::Ui| {
+                    let wheel: f32 = if wide { 148.0 } else { 168.0 };
+                    ui.vertical_centered(|ui| {
+                        if sai_ui::color_wheel(ui, &mut self.hsv, wheel.min(ui.available_width())) {
+                            self.transparent = false;
+                        }
+                    });
+                    let cols = if phone { 8 } else { 12 };
+                    let cell = ((ui.available_width() - 3.0) / cols as f32)
+                        .min(if wide { 25.0 } else if phone { 32.0 } else { 16.0 });
+                    for row in [&self.recent_colors[..], &swatches[..]] {
+                        if !row.is_empty() {
+                            for chunk in row.chunks(cols) {
+                                if let Some(c) = sai_ui::recent_row(ui, chunk, cell) {
+                                    pick = Some(c);
+                                }
+                            }
+                            ui.add_space(3.0);
                         }
                     }
-                    ui.add_space(3.0);
+                };
+                let active = self.tool;
+                let brush = self.brush;
+                let mut tools = |ui: &mut egui::Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Размер"));
+                        let text = if size_val < 10.0 { format!("{:.1}", size_val) } else { format!("{:.0}", size_val) };
+                        size_changed = sai_ui::bar(ui, &mut size_val, size_lo, size_hi, text, if phone { 110.0 } else { 80.0 }, true).changed();
+                        let b = Vec2::splat(if phone { 36.0 } else { 20.0 });
+                        eyedropper = sai_ui::icon_button(ui, b, active == Tool::Picker, true, tr("Пипетка"),
+                            |p, r, c| sai_ui::glyph(p, r, c, "picker")).clicked();
+                        if phone && ui.add(egui::Button::new("×").min_size(b)).on_hover_text(tr("Закрыть")).clicked() {
+                            close = true;
+                        }
+                    });
+                    ui.separator();
+                    if phone {
+                        ui.spacing_mut().interact_size.y = 34.0;
+                        let cell_w = ((ui.available_width() - 6.0) / 3.0).floor();
+                        for (row, chunk) in names.chunks(3).enumerate() {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (col, name) in chunk.iter().enumerate() {
+                                    let i = row * 3 + col;
+                                    let label = egui::Button::new(name).wrap().frame(false)
+                                        .selected(i == brush && active == Tool::Brush);
+                                    if ui.add_sized([cell_w, 34.0], label).clicked() {
+                                        tool = Some(i);
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        egui::Grid::new("popup_tools").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
+                            for (i, n) in names.iter().enumerate() {
+                                if ui.selectable_label(i == brush && active == Tool::Brush, n).clicked() {
+                                    tool = Some(i);
+                                }
+                                if i % 3 == 2 { ui.end_row(); }
+                            }
+                        });
+                    }
+                };
+                if wide {
+                    ui.columns(2, |columns| {
+                        egui::ScrollArea::vertical().id_salt("palette_colors").max_height(height).show(&mut columns[0], colors);
+                        egui::ScrollArea::vertical().id_salt("palette_brushes").max_height(height).show(&mut columns[1], tools);
+                    });
+                } else {
+                    let min_height = if phone { height } else { 64.0 };
+                    egui::ScrollArea::vertical().id_salt("palette").min_scrolled_height(min_height).max_height(height).show(ui, |ui| {
+                        colors(ui);
+                        ui.separator();
+                        tools(ui);
+                    });
                 }
-                ui.separator();
-                // Размер кисти + пипетка (быстрое long-press меню).
-                ui.horizontal(|ui| {
-                    ui.label(tr("Размер"));
-                    let text = if size_val < 10.0 { format!("{:.1}", size_val) } else { format!("{:.0}", size_val) };
-                    if sai_ui::bar(ui, &mut size_val, size_lo, size_hi, text, 80.0, true).changed() {
-                        size_changed = true;
-                    }
-                    let tip = tr("Пипетка");
-                    if sai_ui::icon_button(ui, Vec2::splat(20.0), self.tool == Tool::Picker, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "picker")).clicked() {
-                        eyedropper = true;
-                    }
-                });
-                ui.separator();
-                egui::Grid::new("popup_tools").num_columns(3).spacing([2.0, 2.0]).show(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        if ui.selectable_label(i == self.brush && self.tool == Tool::Brush, n).clicked() {
-                            tool = Some(i);
-                        }
-                        if i % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
             });
         });
         // щелчок мимо окошка закрывает его (кроме кадра, где оно открылось: нажатие и отпускание
@@ -15552,6 +16695,7 @@ impl PaintApp {
         if let Some(i) = tool {
             self.tool = Tool::Brush;
             self.brush = i;
+            self.tool_group = self.brushes[i].group;
             close = true;
         }
         if size_changed {
@@ -15570,9 +16714,8 @@ impl PaintApp {
     /// Окно истории: шаги по порядку, щелчок — вернуться к состоянию после шага.
     fn history_window(&mut self, ctx: &egui::Context) {
         let (undo, redo) = self.doc.history_steps();
-        let busy = self.live.is_some() || self.outline_dialog.is_some() || self.grow_dialog.is_some()
-            || self.move_drag.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some()
-            || self.sel_stroke.is_some() || self.line_plot.is_some() || self.s3d.as_ref().is_some_and(|edit| edit.blocks_history()) || self.layer_props.is_some();
+        let busy = self.stroke_in_progress() || self.outline_dialog.is_some() || self.grow_dialog.is_some()
+            || self.move_drag.is_some() || self.line_plot.is_some() || self.s3d.as_ref().is_some_and(|edit| edit.blocks_history()) || self.layer_props.is_some();
         let label = |i: &paint_core::StepInfo| {
             use paint_core::StepKind as K;
             let what = match i.kind {
@@ -15594,7 +16737,7 @@ impl PaintApp {
         let mut open = true;
         // сколько шагов отменить (+) или повторить (−)
         let mut go: Option<i64> = None;
-        egui::Window::new(tr("История")).id(egui::Id::new("history_window")).open(&mut open).default_width(240.0).default_height(360.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(tr("История")).id(egui::Id::new("history_window")).open(&mut open).default_width(240.0).default_height(360.0).resizable(true).show_fitted(ctx, |ui| {
             if busy {
                 ui.disable();
             }
@@ -15664,15 +16807,16 @@ impl PaintApp {
         let mut browse_cache = false;
         // Высота ограничена экраном + скролл: на низких разрешениях контент прокручивается,
         // а ряд кнопок OK/Отмена закреплён вне скролла и виден всегда (иначе уезжал за край).
-        let screen_h = ctx.screen_rect().height();
-        let scroll_h = (screen_h - 150.0).max(220.0);
-        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let phone = layout_class(ctx) == LayoutClass::Phone;
+        let screen_h = if phone { safe_ui_rect(ctx).height() } else { ctx.screen_rect().height() };
+        let scroll_h = (screen_h - 150.0).max(96.0);
+        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
                 ui.separator();
             };
-            egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(scroll_h).show(ui, |ui| {
+            egui::ScrollArea::new([phone, true]).id_salt("settings_scroll").max_height(scroll_h).show(ui, |ui| {
                 head(ui, tr("Общие"));
                 ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
                 ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
@@ -15682,7 +16826,7 @@ impl PaintApp {
                 ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
                 ui.checkbox(&mut o.spring_color, tr("То же для смены основного цвета (X)"));
                 ui.checkbox(&mut o.spring_funcs, tr("То же для функций (*)"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Удержание считается с, мс:"));
                     ui.add(egui::DragValue::new(&mut o.spring_ms).range(50..=2000));
                 });
@@ -15691,7 +16835,7 @@ impl PaintApp {
                 // кнопки пера — у планшетов это средняя и правая кнопки мыши
                 let names = [tr("ничего"), tr("рука"), tr("пипетка"), tr("палитра у курсора"), tr("отменить")];
                 for (label, v, id) in [(tr("Нижняя кнопка пера (средняя кнопка мыши):"), &mut o.btn_middle, "btn_mid"), (tr("Верхняя кнопка пера (правая кнопка мыши):"), &mut o.btn_right, "btn_right")] {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(label);
                         egui::ComboBox::from_id_salt(id).selected_text(names[(*v as usize).min(4)]).show_ui(ui, |ui| {
                             for (k, n) in names.iter().enumerate() {
@@ -15705,16 +16849,16 @@ impl PaintApp {
                 ui.checkbox(&mut o.duplex_revert, tr("Повторное нажатие клавиши инструмента возвращает прежний"));
                 ui.weak(tr("(*) Зеркало вида, «Не замечать линейку», «Прямая линия»"));
                 head(ui, tr("Защита от случайного сдвига слоя"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс:"));
                     ui.add(egui::DragValue::new(&mut o.move_guard_ms).range(0..=2000));
                 });
                 head(ui, tr("Память и восстановление"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Память истории до переноса на диск, МБ:"));
                     ui.add(egui::DragValue::new(&mut o.history_mb).range(64..=65536).speed(16));
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
                     ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
                 });
@@ -15723,16 +16867,20 @@ impl PaintApp {
                     browse_cache = true;
                 }
                 head(ui, tr("Кривая нажима пера"));
+                let curve_width = ui.available_width();
                 ui.horizontal(|ui| {
                     sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
                     ui.vertical(|ui| {
+                        if phone {
+                            ui.set_max_width((curve_width - 168.0).max(64.0));
+                        }
                         ui.weak(tr("По горизонтали — нажим пера, по вертикали — нажим для кисти. Тяните точки; выше прямой — мягче, ниже — жёстче."));
                         if ui.button(tr("Прямая")).clicked() {
                             o.pressure_curve = paint_core::curve::PressureCurve::default();
                         }
                     });
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Минимальный нажим для мазка:"));
                     let mut v = o.min_pressure * 100.0;
                     if ui.add(egui::DragValue::new(&mut v).range(0.0..=90.0).suffix("%")).changed() {
@@ -15745,7 +16893,7 @@ impl PaintApp {
                 let backends = [gpu_composite::Backend::Auto, gpu_composite::Backend::Cpu, gpu_composite::Backend::Gpu];
                 let names = [tr("Авто (по замеру)"), tr("Процессор"), tr("Видеокарта")];
                 let cur = backends.iter().position(|b| *b == o.composite_backend).unwrap_or(0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Сведение слоёв при показе:"));
                     egui::ComboBox::from_id_salt("composite_backend").selected_text(names[cur]).show_ui(ui, |ui| {
                         for (k, b) in backends.iter().enumerate() {
@@ -15760,7 +16908,7 @@ impl PaintApp {
                     let modes = [FingerMode::UntilPenUsed, FingerMode::Always, FingerMode::Never];
                     let mode_names = [tr("Палец до первого пера"), tr("Только перо"), tr("Палец всегда")];
                     let cur_mode = modes.iter().position(|m| *m == o.finger_mode).unwrap_or(0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(tr("Стилус и палец:"));
                         egui::ComboBox::from_id_salt("finger_mode").selected_text(mode_names[cur_mode]).show_ui(ui, |ui| {
                             for (k, m) in modes.iter().enumerate() {
@@ -15771,7 +16919,10 @@ impl PaintApp {
                 }
             }); // конец ScrollArea
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            if phone {
+                ui.spacing_mut().interact_size = Vec2::new(48.0, 36.0);
+            }
+            ui.horizontal_wrapped(|ui| {
                 ok = ui.button("OK").clicked();
                 cancel = ui.button(tr("Отмена")).clicked();
                 if ui.button(tr("По умолчанию")).clicked() {
@@ -15801,7 +16952,10 @@ impl PaintApp {
     // Live edits are undoable only after commit. Asking to close must not
     // silently discard them or finish the edit if the user cancels.
     fn active_dirty(&self) -> bool {
-        self.dirty || self.scene_pending()
+        self.dirty || self.scene_pending() || self.move_drag.as_ref().is_some_and(|d| d.offset != (0, 0))
+            || self.live.is_some() || self.mask_stroke.is_some()
+            || self.line_stroke.is_some() || self.line_edit.as_ref().is_some_and(|e| e.changed)
+            || self.shape_moved || self.shape_drag.is_some_and(|(a,b)| a != b)
             || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
             || self.gradient.as_ref().is_some_and(|e| e.g.from != e.g.to)
     }
@@ -15813,8 +16967,13 @@ impl PaintApp {
 
     /// Закрытие окна программы: при несохранённом — вопрос (как у SAI при выходе).
     fn check_exit(&mut self, ctx: &egui::Context) {
+        self.check_exit_with(ctx, actions::save);
+    }
+
+    fn check_exit_with(&mut self, ctx: &egui::Context, write: impl Fn(&actions::ActionSet) -> Result<(), String>) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ok {
-            if self.any_dirty() {
+            self.save_settings();
+            if self.any_dirty() || self.actions.pending_errors().next().is_some() || self.settings_error.borrow().is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.exit_ask = true;
             } else {
@@ -15852,6 +17011,15 @@ impl PaintApp {
             }
         }
         self.exit_saving = false;
+        if !self.actions.retry_pending(write) {
+            self.show_actions = true;
+            return;
+        }
+        self.save_settings();
+        if self.settings_error.borrow().is_some() {
+            self.exit_ask = true;
+            return;
+        }
         self.exit_ok = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -15884,15 +17052,29 @@ impl PaintApp {
     fn exit_window(&mut self, ctx: &egui::Context) {
         let names = self.exit_names();
         let mut choice = None;
-        egui::Window::new(tr("Выход")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.label(tr("Сохранить изменения в рисунках?"));
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        egui::Window::new(tr("Выход")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
+            // Reserve room for the actions even in landscape with a long error path.
+            let details_height = (safe_ui_rect(ctx).height() * 0.45).min(240.0);
+            egui::ScrollArea::vertical().max_height(details_height).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                if let Some(message) = self.settings_error.borrow().as_ref() {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+                if self.actions.pending_errors().next().is_some() {
+                    ui.label(tr("Автодействия"));
+                    for message in self.actions.pending_errors() {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    }
+                }
+                if !names.is_empty() {
+                    ui.label(tr("Сохранить изменения в рисунках?"));
+                }
                 for n in &names {
                     ui.label(format!("• {n}"));
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Сохранить")).clicked() {
                     choice = Some(0);
                 }
@@ -15935,15 +17117,17 @@ fn text_hit(t: &paint_formats::sai2_text::TextLayer, x: f64, y: f64) -> Option<u
     if x < x0 - pad || x > x1 + pad || y < y0 - pad || y > y1 + pad {
         return None;
     }
-    // ближайший курсор: по середине его отрезка
-    (0..carets.len()).min_by(|&a, &b| {
-        let d = |i: usize| {
-            let c = carets[i];
-            let (mx, my) = ((c[0][0] + c[1][0]) / 2.0, (c[0][1] + c[1][1]) / 2.0);
-            (mx - x).powi(2) + (my - y).powi(2)
-        };
-        d(a).total_cmp(&d(b))
-    })
+    // Compare distances to the actual caret segments, including rotated text.
+    let distance = |i: usize| {
+        let [[x0, y0], [x1, y1]] = carets[i];
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0)
+        } else { 0.0 };
+        (x0 + dx * t - x).powi(2) + (y0 + dy * t - y).powi(2)
+    };
+    (0..carets.len()).min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
 }
 
 fn layer_thumbnail(doc: &Document, path: &[usize], size: usize) -> Option<egui::ColorImage> {
@@ -16147,9 +17331,7 @@ impl PaintApp {
             }
             // Инсеты: первый кадр, смена ориентации и пока ещё нули (система могла ещё не
             // сообщить на первом кадре). Чтение из кэша дёшево; android.rs ретраит до 120 кадров.
-            if zero || resized || self.safe_insets == [0.0; 4] {
-                self.safe_insets = android::system_insets().map(|v| v as f32 / ppp);
-            }
+            self.safe_insets = android::system_insets().map(|v| v as f32 / ppp);
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -16167,6 +17349,7 @@ impl eframe::App for PaintApp {
 
     /// Для проверок: `PAINT_EXPORT_ON_EXIT=файл.png` — сохранить холст и вывести сводку по перу.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_library_edits();
         #[cfg(target_os = "android")]
         PAUSE_APP.with(|slot| slot.set(std::ptr::null_mut()));
         self.save_settings();
@@ -16317,6 +17500,10 @@ impl eframe::App for PaintApp {
             self.size_drag = None;
         }
         self.update_safe_corners(ctx);
+        let [left, top, right, bottom] = self.safe_insets;
+        let screen = ctx.screen_rect();
+        let safe = Rect::from_min_max(screen.min + Vec2::new(left, top), screen.max - Vec2::new(right, bottom));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("safe_ui_rect"), safe));
         // Телефон: холст-первым — один раз на запуск закрываем боковые панели (холст получит
         // всю ширину) и сворачиваем колор-панель до свотчей (круг/ползунки — раскрываются
         // тумблером). Флаг не персистится — на каждый запуск; заново открыть можно меню «Вид».
@@ -16328,12 +17515,7 @@ impl eframe::App for PaintApp {
             // Полная панель цвета, как на десктопе: все секции включены [круг, RGB, HSV, смеситель,
             // образцы, черновик]. Лишнее сворачивается крупными тумблерами над панелью.
             self.color_views = [true; 6];
-            // Дефолтная палитра в образцы: иначе на телефоне цвета неоткуда брать (swatches пусты).
-            if self.swatches.iter().all(|s| s.is_none()) {
-                for (i, slot) in self.swatches.iter_mut().enumerate() {
-                    *slot = DEFAULT_PALETTE.get(i).copied();
-                }
-            }
+            self.init_phone_swatches();
         }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
@@ -16392,11 +17574,11 @@ impl eframe::App for PaintApp {
         if let Some(error) = self.stages.poll() {
             self.status = error;
         }
-        self.autosave();
         self.check_studio(ctx);
         self.recording_tick(ctx);
         self.s3d_sync();
         self.s3d_tick(ctx);
+        self.autosave();
         if let Some(e) = self.dyn_error.as_ref().and_then(|e| e.borrow_mut().take()) {
             self.status = trf("Ошибка плагина «{0}»: {1}", &[&tr("Динамика"), &e.lines().next().unwrap_or("")]);
             self.plugin_log.push(e);
@@ -16512,10 +17694,11 @@ impl eframe::App for PaintApp {
             self.finish_text(true);
         }
         // набор надписи на холсте забирает клавиатуру, как поле ввода
-        if self.text_edit.is_some() && !ctx.wants_keyboard_input() {
+        // Finishing a caption with Escape still consumes this frame's shortcuts.
+        let typing = ctx.wants_keyboard_input() || self.text_edit.is_some() || self.viewer.is_some();
+        if self.text_edit.is_some() && !ctx.wants_keyboard_input() && self.viewer.is_none() {
             self.text_keys(ctx);
         }
-        let typing = ctx.wants_keyboard_input() || self.text_edit.is_some() || self.viewer.is_some();
         // запасные сочетания: Shift+Ctrl+Z — повтор, Ctrl+Plus — приблизить
         let redo_alt = ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::Z));
         let zoom_alt = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Plus));
@@ -16946,6 +18129,16 @@ impl eframe::App for PaintApp {
                     ui.colored_label(Color32::from_rgb(220, 50, 50), format!("● REC {}", recording::size_text(r.bytes()))).on_hover_text(r.path.display().to_string());
                     ui.separator();
                 }
+                if layout_class(ctx) == LayoutClass::Phone {
+                    egui::ScrollArea::horizontal().id_salt("phone_status").show(ui, |ui| {
+                        ui.label(&self.status);
+                        for note in &self.notes {
+                            ui.separator();
+                            ui.weak(note);
+                        }
+                    });
+                    return;
+                }
                 // справа — нажим, диск, память: сообщению — что останется
                 let room = (ui.available_width() - 470.0).max(120.0);
                 ui.scope(|ui| {
@@ -16997,31 +18190,32 @@ impl eframe::App for PaintApp {
                 });
             });
         });
-        // Телефон (фаза 3): тач-док с основными инструментами. Портрет — снизу (два ряда под
-        // большим пальцем); ландшафт — сбоку ДВЕ КОЛОНКИ (зона большого пальца при горизонтальном
-        // держании; план @62 «ландшафт → тулбар сбоку»). Десктоп/планшет — не рисуется.
+        // Нижний системный отступ нужен только самой нижней видимой панели.
+        let inner_bottom = top_base.inner_margin(egui::Margin {
+            left: top_margin.left + self.safe_insets[0],
+            right: top_margin.right + self.safe_insets[2],
+            ..top_margin
+        });
+        let above_status = if self.win.show[6] { inner_bottom } else { bottom_frame };
+        let mut tabs_frame = above_status;
+        // Одна полоса вдоль короткой стороны с учётом системных отступов.
         if layout_class(ctx) == LayoutClass::Phone {
             let r = ctx.screen_rect();
             if r.width() > r.height() {
-                // Боковой док — между меню-баром и статус-баром, к скруглённым углам экрана не
-                // прилегает, поэтому угловые safe_corners ему не нужны (они только зажали бы
-                // две колонки). Ширина: 2 колонки × 40px + интервал + поля рамки.
-                // Боковой док у правого края: в ландшафте там может быть вырез камеры или
-                // навигация — отступаем на правый инсет и расширяем панель на эту же величину,
-                // чтобы две колонки кнопок не сжались.
                 egui::SidePanel::right("dock")
                     .frame(top_base.inner_margin(egui::Margin {
                         right: top_margin.right + self.safe_insets[2],
                         ..top_margin
                     }))
                     .resizable(false)
-                    .exact_width(104.0 + self.safe_insets[2])
+                    .exact_width(48.0 + top_margin.left + top_margin.right + self.safe_insets[2])
                     .show(ctx, |ui| {
-                        self.mobile_tool_dock_side(ui);
+                        self.mobile_tool_dock(ui, true);
                     });
             } else {
-                egui::TopBottomPanel::bottom("dock").frame(bottom_frame).show(ctx, |ui| {
-                    self.mobile_tool_dock(ui);
+                tabs_frame = inner_bottom;
+                egui::TopBottomPanel::bottom("dock").frame(above_status).show(ctx, |ui| {
+                    self.mobile_tool_dock(ui, false);
                 });
             }
         }
@@ -17034,10 +18228,13 @@ impl eframe::App for PaintApp {
             // Телефон: холст получает всю ширину — боковые панели становятся плавающими
             // оверлеями поверх него (место не занимают); открытие/закрытие — через show[i]
             // (крестик на окне, меню «Вид»). docs/mobile-adaptation-plan.md, фаза 2.
-            self.mobile_panel_overlays(ctx);
-            if self.win.show[4] {
-                egui::TopBottomPanel::top("quick").show(ctx, |ui| self.quick_bar(ui));
+            if self.mobile_more {
+                // Док получает полную высоту даже с раскрытыми командами.
+                egui::TopBottomPanel::top("phone_extra").frame(inner_bottom).show(ctx, |ui| {
+                    self.mobile_extra(ui);
+                });
             }
+            self.mobile_panel_overlays(ctx);
         } else if !self.win.panels_hidden {
             let full = self.win.show;
             // отделённые панели — в своих окнах, в главном их место освобождается
@@ -17064,7 +18261,7 @@ impl eframe::App for PaintApp {
         }
         let mut tab_click = None;
         let mut tab_close = None;
-        egui::TopBottomPanel::bottom("tabs").frame(bottom_frame).show_animated(ctx, !self.win.panels_hidden && self.win.show[5], |ui| {
+        egui::TopBottomPanel::bottom("tabs").frame(tabs_frame).show_animated(ctx, !self.win.panels_hidden && self.win.show[5], |ui| {
             ui.horizontal(|ui| {
                 for i in 0..self.views.len() {
                     let active = i == self.active_view;
@@ -17110,15 +18307,20 @@ impl eframe::App for PaintApp {
         if docked {
             self.dock_area(ctx);
         } else {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show(ctx, |ui| self.canvas(ui));
+            let mut frame = egui::Frame::none();
+            if layout_class(ctx) == LayoutClass::Phone {
+                frame = frame.fill(sai_ui::field()).inner_margin(egui::Margin {
+                    left: self.safe_insets[0],
+                    ..Default::default()
+                });
+            }
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.canvas(ui));
         }
         if let Some(mut fv) = self.float_view {
             // плавающий вид рисуется тем же холстом со своим масштабом, сдвигом и поворотом
             let mut open = true;
             let main = (self.zoom, self.offset, self.view_angle, self.view_flip, self.view);
-            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
+            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show_fitted(ctx, |ui| {
                 (self.zoom, self.offset, self.view_angle, self.view_flip) = (fv.zoom, fv.offset, fv.angle, fv.flip);
                 self.drawing_view = 1;
                 ui.set_min_size(Vec2::new(160.0, 120.0));
@@ -17191,14 +18393,32 @@ fn menu_item(label: &'static str, shortcut: &str) -> egui::Button<'static> {
     }
 }
 
-/// Прокручиваемое содержимое вложенного меню (d1). Прокрутка включается ТОЛЬКО когда меню
-/// реально не влезает на экран: egui двигает меню вверх так, чтобы низ был у края (menu.rs:
-/// `pos.y = screen.max.y - height - button`), поэтому эффективная доступная высота любого
-/// меню ≈ высота экрана, и обрезается оно лишь став выше экрана. Порог = высота экрана минус
-/// запас под рамку/кнопку: ScrollArea (auto_shrink) на коротком меню сжимается без скроллбара,
-/// а на длинном — даёт прокрутку вместо обрезки за краем. Свободная функция (не метод) — тело
-/// меню остаётся замыканием с `self` без двойного мутабельного захвата.
+fn menu_just_opened(ui: &egui::Ui, key: egui::Id) -> bool {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| {
+        let previous = data.get_temp::<u64>(key);
+        data.insert_temp(key, pass);
+        previous.is_none_or(|p| p.saturating_add(1) < pass)
+    })
+}
+
+/// Ограничиваем меню доступной областью, сохраняя прокрутку длинных списков.
 fn menu_scroll<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if layout_class(ui.ctx()) == LayoutClass::Phone {
+        let safe = safe_ui_rect(ui.ctx());
+        let size = (safe.size() - Vec2::new(68.0, 66.0)).max(Vec2::splat(64.0));
+        ui.set_width(size.x.min(380.0));
+        ui.spacing_mut().interact_size.y = 31.0;
+        // При повторном открытии показываем начало меню, даже если последнее
+        // действие выполняли в конце длинного списка в другой ориентации.
+        let first = menu_just_opened(ui, ui.layer_id().id.with("phone_menu_pass"));
+        let mut scroll = egui::ScrollArea::both().id_salt("phone_menu")
+            .max_height(size.y).min_scrolled_height(size.y);
+        if first {
+            scroll = scroll.scroll_offset(Vec2::ZERO);
+        }
+        return scroll.show(ui, add_contents).inner;
+    }
     let screen = ui.ctx().screen_rect();
     let h = (screen.height() - 40.0).max(120.0);
     egui::ScrollArea::vertical().max_height(h).show(ui, add_contents).inner
@@ -17221,6 +18441,18 @@ impl MenuScrollExt for egui::Ui {
         title: impl Into<egui::WidgetText>,
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
+        if layout_class(self.ctx()) == LayoutClass::Phone
+            && self.stack().iter().any(|node| node.kind() == Some(egui::UiKind::Menu))
+        {
+            // Вложенное меню раскрывается в той же области, без вылета за боковой край.
+            let title = title.into();
+            let first = menu_just_opened(self, self.make_persistent_id(("section_pass", title.text())));
+            let section = egui::CollapsingHeader::new(title).open(first.then_some(false)).show(self, add_contents);
+            if section.header_response.clicked() {
+                section.header_response.scroll_to_me(Some(egui::Align::Min));
+            }
+            return egui::InnerResponse { response: section.header_response, inner: section.body_returned };
+        }
         self.menu_button(title, |ui| menu_scroll(ui, add_contents))
     }
 }
@@ -17277,9 +18509,12 @@ pub fn run_desktop() -> eframe::Result {
     // увидит метку и вернётся к OpenGL — иначе галочку было бы негде снять.
     let marker = settings::dir().filter(|_| forced.is_none()).map(|d| d.join("wgpu-starting"));
     let back_to_opengl = || {
-        let mut s = settings::Settings::load();
-        s.set(renderer_setting_key(), "glow");
-        s.save();
+        if let Err(message) = settings::update(|mut s| {
+            s.set(renderer_setting_key(), "glow");
+            s
+        }) {
+            eprintln!("{message}");
+        }
     };
     if wanted == "wgpu" {
         if marker.as_ref().is_some_and(|m| m.exists()) {
@@ -17467,7 +18702,7 @@ type Imported = (Vec<(paint_brush::Brush, String)>, &'static str, Vec<&'static s
 
 /// Кисть другой программы (CSP, Krita, Photoshop) — кисть GrazySAI: картинки и текстура — в свою
 /// папку программы под именем «откуда набор кисть»; `from` — подпись во второй строке ячейки.
-fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: &str) -> paint_brush::Brush {
+fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: &str, resources: &mut paint_core::paper::BrushImport) -> Result<paint_brush::Brush, String> {
         let file = if set.is_empty() { format!("{from} {}", b.name) } else { format!("{from} {set} {}", b.name) };
         let kind = if b.erase {
             ToolKind::Eraser
@@ -17495,25 +18730,23 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
         };
         t.custom = Some(b.name.clone());
         t.extra = from.to_string();
-        if let (Some(tex), Some(dir)) = (&b.texture, paint_core::paper::user_dir("brushtex")) {
-            let name: String = file.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
-            if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{name}.bmp")), tex.to_bmp())).is_ok() {
-                t.grain.tex = TexChoice::File(name);
-                t.grain.tex_strength = b.texture_density;
-                t.grain.tex_scale = b.texture_scale;
-            }
+        if let Some(tex) = &b.texture {
+            let base = paint_brush::safe_name(&file);
+            let name = resources.save_texture(&base, &tex.to_bmp()).map_err(|e| e.to_string())?;
+            t.grain.tex = TexChoice::File(name);
+            t.grain.tex_strength = b.texture_density;
+            t.grain.tex_scale = b.texture_scale;
         }
         if let Some(tip) = &b.tip {
             let cells: Vec<paint_core::Stamp> = std::iter::once(tip.clone()).chain(b.tip_more.iter().cloned()).collect();
-            if let Ok(name) = paint_core::paper::save_tips(&file, &cells) {
-                t.grain.tip = Some(name);
-                t.grain.tip_random = b.tip_random;
-            }
+            let name = resources.save_tips(&file, &cells).map_err(|e| e.to_string())?;
+            t.grain.tip = Some(name);
+            t.grain.tip_random = b.tip_random;
         }
         t.grain.tip_angle = b.tip_angle;
         t.grain.tip_ratio = b.tip_ratio;
         t.grain.tip_follow = b.tip_follow;
-    t.brush
+    Ok(t.brush)
 }
 
 /// Сетка размеров кисти, как в SAI: кружок и число, 5 в ряд; `numbers` — только числа. Возвращает
@@ -17683,6 +18916,242 @@ mod input_tests {
     use super::*;
 
     #[test]
+    fn rgb_keyboard_entry_matches_issue_193() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.set_color(Color32::WHITE);
+        app.transparent = true;
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut rects = [Rect::NOTHING; 3];
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| rects = app.rgb_fields(ui));
+            });
+            rects
+        };
+        for (channel, text) in ["20", "0", "1"].into_iter().enumerate() {
+            let pos = frame(vec![])[channel].center();
+            for pressed in [true, false, true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            frame(vec![]);
+            frame(vec![egui::Event::Text(text.into())]);
+            frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                pressed: true, repeat: false, modifiers: Default::default() }]);
+        }
+        assert_eq!(app.color(), Color32::from_rgb(20, 0, 1));
+        assert!(!app.transparent);
+    }
+
+    #[test]
+    fn mobile_menu_dismissal_consumes_one_press() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.mobile_menu_open = true;
+        for (pressed, consumed) in [(true, true), (false, false), (true, false)] {
+            let pos = Pos2::new(530.0, 180.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 360.0))),
+                events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("menu").show(ctx, |ui| app.menu_bar(ui));
+            });
+            assert_eq!(app.mobile_menu_press, consumed);
+        }
+    }
+
+    #[test]
+    fn mobile_palette_fits_with_all_swatches_after_rotation() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.swatches = DEFAULT_PALETTE.into_iter().map(Some).collect();
+        app.recent_colors = DEFAULT_PALETTE[..RECENT_COLORS].to_vec();
+        for (w, h, left, top, right, bottom) in [
+            (384.0, 832.0, 0.0, 29.0, 0.0, 48.0),
+            (832.0, 384.0, 48.0, 0.0, 29.0, 0.0),
+            (320.0, 600.0, 0.0, 26.0, 0.0, 42.0),
+        ] {
+            let safe = Rect::from_min_max(egui::pos2(left, top), egui::pos2(w - right, h - bottom));
+            app.popup_at = Some(safe.right_bottom());
+            for _ in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("safe_ui_rect"), safe));
+                    app.popup_palette(ctx);
+                });
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::new("popup_palette"))).unwrap();
+            assert!(safe.contains_rect(rect), "{rect:?} {safe:?}");
+            if h > 800.0 {
+                assert!(rect.height() > 500.0, "palette still using the default area height");
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_dialog_respects_bars_after_rotation() {
+        let ctx = egui::Context::default();
+        for (size, start, end) in [
+            (Vec2::new(384.0, 832.0), Vec2::new(0.0, 29.0), Vec2::new(0.0, 48.0)),
+            (Vec2::new(832.0, 384.0), Vec2::new(29.0, 0.0), Vec2::new(48.0, 0.0)),
+            (Vec2::new(832.0, 384.0), Vec2::new(48.0, 0.0), Vec2::new(29.0, 0.0)),
+        ] {
+            let safe = Rect::from_min_max(start.to_pos2(), (size - end).to_pos2());
+            let mut rect = Rect::NOTHING;
+            for _ in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("safe_ui_rect"), safe));
+                    let title = mobile_title(ctx, &"Длинное имя слоя ".repeat(30));
+                    assert!(title.ends_with('…'));
+                    rect = egui::Window::new(title).id(egui::Id::new("oversize_test"))
+                        .default_size([980.0, 970.0]).resizable(false)
+                        .show_fitted(ctx, |ui| {
+                            ui.allocate_space(Vec2::splat(1000.0));
+                            let _ = ui.button("OK");
+                        }).unwrap().response.rect;
+                });
+            }
+            assert!(rect.is_positive() && safe.contains_rect(rect), "{rect:?} {safe:?}");
+        }
+    }
+
+    #[test]
+    fn mobile_rotation_preserves_manual_center_or_refits() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let doc = Vec2::new(app.doc.width as f32, app.doc.height as f32);
+        let next = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 300.0));
+        app.view = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 720.0));
+        app.fit_pending = false;
+        app.zoom = 0.95 * app.view.width() / doc.x;
+        app.reset_view_position();
+        app.resize_mobile_view(next);
+        assert!(app.fit_pending);
+        app.fit_pending = false;
+        app.zoom = 2.0;
+        app.offset = Vec2::new(25.0, 42.0);
+        let center = app.offset + app.view.size() * 0.25;
+        app.resize_mobile_view(next);
+        assert!(!app.fit_pending);
+        assert_eq!(app.zoom, 2.0);
+        assert_eq!(center, app.offset + next.size() * 0.25);
+    }
+
+    #[test]
+    fn brush_grid_edit_tracks_shortcuts_and_properties() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let last = app.brushes.len() - 1;
+        app.brush = last;
+        app.tab_brush = last;
+        app.line_tool_brush = last;
+        app.prev_tool = (Tool::Brush, last);
+        app.mobile_brush = Some(last);
+        app.spring = Some((egui::Key::B, Instant::now(), SpringUndo::Tool(Tool::Brush, last)));
+        app.grid_action(last, GridAction::Shortcut);
+        for (action, expected) in [(GridAction::Duplicate, last + 1), (GridAction::Delete, last)] {
+            app.grid_action(0, action);
+            assert_eq!(app.brush, expected);
+            assert_eq!(app.prev_tool.1, expected);
+            assert_eq!(app.mobile_brush, Some(expected));
+            assert_eq!(app.tool_props.as_ref().unwrap().0, expected);
+            assert_eq!(app.tab_brush, expected);
+            assert_eq!(app.line_tool_brush, expected);
+            assert!(matches!(app.spring, Some((_, _, SpringUndo::Tool(_, i))) if i == expected));
+        }
+        app.grid_action(last, GridAction::Delete);
+        assert!(app.prev_tool.1 < app.brushes.len());
+        assert!(app.mobile_brush.is_none() && app.tool_props.is_none() && !app.tool_key_capture);
+        assert!(!matches!(app.spring, Some((_, _, SpringUndo::Tool(_, i))) if i >= app.brushes.len()));
+    }
+
+    #[test]
+    fn brush_grid_group_removal_keeps_tab_and_rename_target() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.tool_groups = vec!["A".into(), "B".into(), "C".into()];
+        app.tool_group = 1;
+        app.group_rename = Some((2, "new C".into()));
+        app.brushes[0].group = 2;
+        app.remove_tool_group(0);
+        assert_eq!(app.tool_groups[app.tool_group], "B");
+        assert_eq!(app.group_rename.as_ref().unwrap().0, 1);
+        assert_eq!(app.brushes[0].group, 1);
+        app.tool_group = 1;
+        app.remove_tool_group(1);
+        assert_eq!(app.tool_group, 0);
+        assert_eq!(app.brushes[0].group, 0);
+        assert!(app.group_rename.is_none());
+        app.remove_tool_group(0);
+        assert_eq!(app.tool_groups, ["B"]);
+    }
+
+    #[test]
+    fn mobile_brush_eraser_and_sheets() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.brush = app.brushes.iter().position(|b| b.kind == ToolKind::Water).unwrap();
+        app.mobile_draw(true, false);
+        assert!(app.kind() == ToolKind::Eraser);
+        app.mobile_draw(false, false);
+        assert!(app.kind() == ToolKind::Water);
+        app.mobile_draw(true, true);
+        assert!(app.line_tool == LineTool::Eraser && app.kind() == ToolKind::Water);
+        app.mobile_draw(false, true);
+        assert!(app.line_tool == LineTool::Pen);
+        app.mobile_more = true;
+        app.win.show[..4].fill(false);
+        app.mobile_sheet(1);
+        app.mobile_sheet(2);
+        assert_eq!(&app.win.show[..4], &[false, false, true, false]);
+        assert!(!app.mobile_more);
+        app.mobile_sheet(2);
+        assert!(!app.win.show[..4].contains(&true));
+    }
+
+    #[test]
+    fn mobile_dock_fits_and_accepts_taps() {
+        for (w, h) in [(320.0, 640.0), (384.0, 800.0), (800.0, 360.0)] {
+            let ctx = egui::Context::default();
+            let mut app = PaintApp::new(None, pen::new_feed());
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let side = w > h;
+            let mut dock = screen;
+            let mut frame = |events| {
+                let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    let top = egui::TopBottomPanel::top("menu").show(ctx, |ui| app.menu_bar(ui));
+                    assert!(top.response.rect.height() < 60.0, "{:?}", top.response.rect);
+                    dock = if side {
+                        egui::SidePanel::right("dock").exact_width(64.0).show(ctx, |ui| app.mobile_tool_dock(ui, true)).response.rect
+                    } else {
+                        egui::TopBottomPanel::bottom("dock").show(ctx, |ui| app.mobile_tool_dock(ui, false)).response.rect
+                    };
+                });
+                dock
+            };
+            frame(vec![]);
+            let rect = frame(vec![]);
+            assert!(if side { rect.width() <= 66.0 } else { rect.height() <= 60.0 }, "{rect:?}");
+            let pos = rect.center() - if side { Vec2::new(0.0, 76.0) } else { Vec2::new(76.0, 0.0) };
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            assert!(app.kind() == ToolKind::Eraser, "{w}x{h} {rect:?} {pos:?}");
+        }
+    }
+
+    #[test]
     fn size_drag_changes_brush_size_exponentially_and_clamps() {
         // Нулевое смещение — размер не меняется.
         assert!((size_drag_value(10.0, 0.0) - 10.0).abs() < 1e-4);
@@ -17768,6 +19237,68 @@ mod input_tests {
     }
 
     #[test]
+    fn filter_cancel_keeps_pending_line_as_one_undo_step() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.straight = true;
+        app.brushes[app.brush].params.size = 6.0;
+        let start = InputPoint { x: 12.0, y: 20.0, pressure: 1.0 };
+        app.begin_stroke(start, false);
+        app.continue_stroke(InputPoint { x: 60.0, ..start });
+        app.open_filter(FilterKind::Blur);
+        assert_ne!(app.filter.as_ref().unwrap().original.get(30, 20)[3], 0);
+        app.finish_filter(false);
+        assert_ne!(app.doc.layers[0].pixels.get(30, 20)[3], 0);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.undo();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn changed_filter_marks_document_dirty_and_undo_restores_pixels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 4, red);
+        app.open_filter(FilterKind::Blur);
+        app.finish_filter(true);
+        assert!(app.dirty && app.doc.can_undo());
+        assert_ne!(app.doc.layers[0].pixels.get(4, 4), red);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(4, 4), red);
+    }
+
+    #[test]
+    fn unchanged_filter_preserves_dirty_flag_and_redo() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.doc.insert_layer(&[1], Layer::new("redo"));
+        app.doc.undo().unwrap();
+        for dirty in [false, true] {
+            app.dirty = dirty;
+            app.open_filter(FilterKind::Blur);
+            assert!(app.filter.is_some());
+            app.finish_filter(true);
+            assert_eq!(app.dirty, dirty);
+            assert!(app.doc.can_redo() && !app.doc.can_undo());
+        }
+    }
+
+    #[test]
+    fn filter_does_not_target_layer_under_empty_caption() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        app.open_filter(FilterKind::Blur);
+        assert!(app.text_edit.is_none() && app.filter.is_none());
+        assert!(!app.doc.can_undo());
+    }
+
+    #[test]
     fn old_filter_worker_cannot_publish_to_the_next_dialog() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(32, 32);
@@ -17802,6 +19333,74 @@ mod input_tests {
         app.open_filter(FilterKind::Blur);
         app.finish_filter(true);
         assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
+    }
+
+    #[test]
+    fn transform_captures_pending_stroke_and_cancel_keeps_it() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.straight = true;
+        app.brushes[app.brush].params.size = 6.0;
+        let start = InputPoint { x: 10.0, y: 20.0, pressure: 1.0 };
+        app.begin_stroke(start, false);
+        app.continue_stroke(InputPoint { x: 60.0, ..start });
+        app.begin_transform();
+        let t = app.transform.as_mut().unwrap();
+        assert_ne!(t.source.pixels.get(30, 20)[3], 0);
+        t.shift = [0.0, 15.0];
+        t.dirty = true;
+        app.update_transform(false);
+        assert_ne!(app.doc.layers[0].pixels.get(30, 35)[3], 0);
+        app.finish_transform(false);
+        assert_ne!(app.doc.layers[0].pixels.get(30, 20)[3], 0);
+        assert_eq!(app.doc.layers[0].pixels.get(30, 35)[3], 0);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.undo();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn transform_return_to_origin_preserves_feathered_pixels() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 4, red);
+        app.doc.selection.mask.set(4, 4, 16384);
+        app.begin_transform();
+        for dx in [8.0, 0.0] {
+            let t = app.transform.as_mut().unwrap();
+            t.shift = [dx, 0.0];
+            t.dirty = true;
+            app.update_transform(false);
+        }
+        assert_eq!(app.doc.layers[0].pixels.get(4, 4), red);
+        app.finish_transform(true);
+        assert_eq!(app.doc.selection.mask.get(4, 4), 16384);
+        assert!(!app.dirty && !app.doc.can_undo());
+    }
+
+    #[test]
+    fn transform_return_to_origin_preserves_clean_state_and_redo() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 4, red);
+        app.doc.insert_layer(&[1], Layer::new("redo"));
+        app.doc.undo().unwrap();
+        app.begin_transform();
+        for dx in [8.0, 0.0] {
+            let t = app.transform.as_mut().unwrap();
+            t.shift = [dx, 0.0];
+            t.dirty = true;
+            app.update_transform(false);
+        }
+        app.finish_transform(true);
+        assert_eq!(app.doc.layers[0].pixels.get(4, 4), red);
+        assert!(app.doc.can_redo() && !app.doc.can_undo());
+        assert!(!app.dirty);
     }
 
     #[test]
@@ -17957,6 +19556,31 @@ mod input_tests {
     }
 
     #[test]
+    fn mixed_size_lines_keep_caret_and_pixels_below_the_tallest_run() {
+        use paint_formats::sai2_text::{self, TextLayer, TextRun, FLAG_VERTICAL};
+        let first = TextRun { font: "sans-serif".into(), size: 64.0, color: [255,0,0], style: 0, text: "i".into() };
+        let mut t = TextLayer::new(100.0, 10.0, first.clone());
+        t.runs.push(TextRun { text: "i\nA\nB".into(), size: 12.0, color: [0,0,255], ..first });
+        for vertical in [false, true] {
+            t.flags[0] = if vertical { FLAG_VERTICAL } else { 0 };
+            let c = sai2_text::caret_positions(&t);
+            assert_eq!(c.len(), 7);
+            assert_eq!(text_hit(&t, 100.0, 10.0), Some(0));
+            let distance = |p: [f64; 2]| if vertical { 100.0 - p[0] } else { p[1] - 10.0 };
+            let tall = distance(c[0][1]);
+            assert!(tall > 40.0);
+            assert_eq!(distance(c[3][0]), tall);
+            assert!((distance(c[5][0]) - tall - distance(c[1][1])).abs() < 0.001);
+            let mut pixels = paint_core::tile::ColorMap::new();
+            sai2_text::render(&t, &mut pixels);
+            assert!((0..120).any(|x| (0..120).any(|y| {
+                let px = pixels.get(x,y);
+                px[2] > 0 && distance([x as f64, y as f64]) >= tall
+            })));
+        }
+    }
+
+    #[test]
     fn text_hit_respects_layer_locks() {
         for lock_all in [false, true] {
             let mut app = PaintApp::new(None, pen::new_feed());
@@ -17971,6 +19595,54 @@ mod input_tests {
             assert!(app.text_edit.is_none());
             assert_eq!(app.doc.layers.len(), 2);
         }
+    }
+
+    #[test]
+    fn text_obeys_ancestor_lock_before_and_during_edit() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 128);
+        app.doc.layers = vec![Layer::folder("outer", vec![Layer::folder("inner", vec![Layer::new("base")])])];
+        app.selected = vec![0, 0, 0];
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().text = "Original".into();
+        app.finish_text(true);
+        let path = [0, 0, 1];
+        let content = |app: &PaintApp| {
+            let vector = app.doc.layer(&path).unwrap().vector.as_ref().unwrap();
+            paint_formats::sai2_text::parse(&vector.raw).unwrap().text()
+        };
+        app.doc.layers[0].lock_all = true;
+        app.dirty = false;
+        app.begin_text(3.0, 3.0);
+        assert!(app.text_edit.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.selected, path);
+        app.doc.layers[0].lock_all = false;
+        app.begin_text(3.0, 3.0);
+        app.doc.layers[0].lock_all = true;
+        app.text_edit.as_mut().unwrap().text.clear();
+        app.text_changed();
+        assert!(app.text_edit.is_none() && !app.dirty);
+        assert_eq!(content(&app), "Original");
+        app.doc.layers[0].lock_all = false;
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().text = "Visible".into();
+        app.text_changed();
+        assert_eq!(content(&app), "Visible");
+        app.doc.layers[0].lock_all = true;
+        app.text_edit.as_mut().unwrap().text = "Blocked".into();
+        app.text_changed();
+        assert_eq!(content(&app), "Visible");
+        app.finish_text(true);
+        assert_eq!(content(&app), "Visible");
+        app.doc.undo();
+        assert_eq!(content(&app), "Original");
+        app.doc.redo();
+        assert_eq!(content(&app), "Visible");
+        app.begin_text(240., 110.);
+        assert_eq!(app.selected, [1]);
+        app.finish_text(false);
+        assert_eq!(app.doc.layers.len(), 1);
     }
 
     #[test]
@@ -18011,6 +19683,138 @@ mod input_tests {
         app.canvas.clear();
         std::fs::remove_file(dir.join("recovery.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn multiline_paste_and_ime_keep_caret_and_stop_at_escape() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 256);
+        app.selected = vec![0];
+        app.begin_text(2.0, 2.0);
+        let ctx = egui::Context::default();
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let events = vec![
+            egui::Event::Paste("Я\r\nБ\rВ\tГ".into()),
+            key(egui::Key::Home),
+            egui::Event::Ime(egui::ImeEvent::Commit("字\r\n\0".into())),
+            key(egui::Key::ArrowUp),
+            egui::Event::Text("!".into()),
+            key(egui::Key::Escape),
+            egui::Event::Text("late".into()),
+        ];
+        ctx.begin_pass(egui::RawInput { events, ..Default::default() });
+        app.text_keys(&ctx);
+        let _ = ctx.end_pass();
+        assert!(app.text_edit.is_none());
+        let raw = &app.doc.layers[1].vector.as_ref().unwrap().raw;
+        assert_eq!(paint_formats::sai2_text::parse(raw).unwrap().text(), "Я\nБ\n!字\nВ Г");
+    }
+
+    #[test]
+    fn text_round_trip_keeps_redo_and_empty_recovery_matches_commit() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().edit_character(0, Some("Я"));
+        app.finish_text(true);
+        let original = app.doc.layers[1].vector.as_ref().unwrap().raw.clone();
+        app.doc.insert_layer(&[2], Layer::new("next"));
+        app.doc.undo();
+        app.dirty = false;
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().edit_character(0, Some("!"));
+        app.text_changed();
+        assert!(app.active_dirty());
+        app.text_edit.as_mut().unwrap().edit_character(0, None);
+        app.text_changed();
+        assert!(!app.active_dirty());
+        app.finish_text(true);
+        assert!(app.doc.can_redo() && !app.dirty);
+
+        app.dirty = true;
+        app.begin_text(3.0, 3.0);
+        app.text_edit.as_mut().unwrap().edit_character(0, None);
+        app.text_changed();
+        let dir = std::env::temp_dir().join(format!("gs-empty-edit-{}", std::process::id()));
+        app.autosave_to(&dir, Duration::from_secs(1));
+        assert!(app.recovery_job.take().unwrap().join().unwrap().is_empty());
+        let saved = paint_formats::sai2_doc::load(&app.canvas.slot.as_ref().unwrap().file).unwrap().document;
+        let raw = &saved.layers[1].vector.as_ref().unwrap().raw;
+        assert_eq!(paint_formats::sai2_text::parse(raw).unwrap().text(), "Я");
+        app.doc.layers[1].lock_all = true;
+        app.finish_text(true);
+        assert_eq!(app.doc.layers[1].vector.as_ref().unwrap().raw, original);
+        assert_eq!(paint_formats::sai2_text::parse(raw), paint_formats::sai2_text::parse(&original));
+        app.finish_recovery();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_text_delete_never_removes_the_underlying_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        let uid = app.selected_uid();
+        app.begin_text(1.0, 1.0);
+        app.layer_action(LayerAction::Delete);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.selected_uid(), uid);
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.doc.can_undo() && !app.dirty);
+        app.layer_action(LayerAction::Clear);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn live_text_and_merge_undo_separately() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().edit_character(0, Some("Draft"));
+        app.text_changed();
+        app.merge_visible_layers();
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.layers.len(), 1);
+        app.undo();
+        let raw = &app.doc.layers[1].vector.as_ref().unwrap().raw;
+        assert_eq!(paint_formats::sai2_text::parse(raw).unwrap().text(), "Draft");
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn mixed_text_survives_unicode_edits_undo_and_redo() {
+        use paint_formats::sai2_text::{self, TextLayer, TextRun, STYLE_BOLD, STYLE_ITALIC};
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 128);
+        app.selected = vec![0];
+        let first = TextRun { font: app.text_font.clone(), size: 20.0, color: [255,0,0], style: 0, text: "Я".into() };
+        let mut layer = TextLayer::new(3.0, 3.0, first.clone());
+        layer.runs.push(TextRun { text: "БВ".into(), color: [0,0,255], style: STYLE_BOLD, size: 30.0, ..first });
+        let raw = sai2_text::to_bytes(&layer);
+        app.doc.layers[0].vector = Some(paint_core::layer::VectorData { kind: *b"text", raw: raw.clone() });
+        app.begin_text(3.0, 3.0);
+        let e = app.text_edit.as_mut().unwrap();
+        assert!(!e.created);
+        e.edit_character("Я".len(), None);
+        e.edit_character("ЯВ".len(), Some("é"));
+        e.edit_character("Я".len(), Some("!"));
+        app.text_italic = true;
+        app.text_changed();
+        app.finish_text(true);
+        let saved = app.doc.layers[0].vector.as_ref().unwrap().raw.clone();
+        let parsed = sai2_text::parse(&saved).unwrap();
+        assert_eq!(parsed.text(), "Я!Вé");
+        assert_eq!(parsed.runs[0].text, "Я!");
+        assert_eq!(parsed.runs[1].color, [0,0,255]);
+        assert_eq!(parsed.runs[1].style, STYLE_BOLD | STYLE_ITALIC);
+        assert_eq!(parsed.runs[1].size, 30.0);
+        app.undo();
+        assert_eq!(app.doc.layers[0].vector.as_ref().unwrap().raw, raw);
+        app.redo();
+        assert_eq!(app.doc.layers[0].vector.as_ref().unwrap().raw, saved);
     }
 
     #[test]
@@ -18068,6 +19872,164 @@ mod input_tests {
         assert_eq!(app.close_ask, Some(app.active_tab));
         assert!(app.any_dirty());
         assert!(app.gradient.is_some());
+    }
+
+    fn open_test_outline(app: &mut PaintApp) {
+        app.outline_dialog = Some(OutlineDialog {
+            uid: app.doc.layers[0].uid, path: vec![0], shown: None, color: app.color(),
+            mark: app.doc.history_mark(), width: 2, position: 2, canvas_edges: true, preview: true, dirty: true,
+        });
+        app.preview_outline();
+    }
+
+    #[test]
+    fn outline_preview_renders_without_mutating_or_overwriting_the_document() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.set_background(0, [0; 3]);
+        app.doc.layers[0].pixels.set(8, 8, [16384; 4]);
+        let original = app.doc.layers[0].pixels.clone();
+        open_test_outline(&mut app);
+        assert!(app.doc.layers[0].pixels == original);
+        assert!(app.render_pending(Duration::from_millis(50)));
+        assert!(app.display[&(0, 0)].pixels[8 * DT as usize + 9].a() > 0);
+        assert!(app.doc.layers[0].pixels == original);
+        app.doc.insert_layer(&[0], Layer::new("replacement"));
+        app.doc.layers[1].pixels.set(20, 20, [16384; 4]);
+        app.undo();
+        assert!(app.outline_dialog.is_none());
+        assert_eq!(app.doc.layers.len(), 2);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert_eq!(app.doc.layers[1].pixels.get(20, 20), [16384; 4]);
+        assert_eq!(app.doc.undo_depth(), 1);
+    }
+
+    #[test]
+    fn outline_write_commits_once_and_follows_the_moved_layer() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers[0].pixels.set(8, 8, [16384; 4]);
+        let original = app.doc.layers[0].pixels.clone();
+        open_test_outline(&mut app);
+        app.doc.insert_layer(&[0], Layer::new("replacement"));
+        app.finish_drawing_for_write();
+        app.finish_drawing_for_write();
+        assert_eq!(app.doc.undo_depth(), 2);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert!(app.doc.layers[1].pixels != original);
+        app.undo();
+        assert!(app.doc.layers[1].pixels == original);
+        open_test_outline(&mut app);
+        assert!(!app.can_redo_edit());
+        app.redo();
+        assert!(app.doc.can_redo());
+        app.finish_outline(false);
+        assert!(app.can_redo_edit());
+    }
+
+    #[test]
+    fn grow_preview_does_not_replace_a_later_selection() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.selection.mask.set(8, 8, 16384);
+        app.grow_dialog = Some(GrowDialog { grow: true, n: 2, preview: true, dirty: true, shown: None, mark: 0 });
+        app.preview_grow();
+        assert_eq!(app.doc.selection.mask.get(9, 8), 0);
+        assert!(app.grow_dialog.as_ref().unwrap().shown.as_ref().unwrap().mask.get(9, 8) > 0);
+        app.doc.selection.mask.set(20, 20, 16384);
+        app.settle();
+        assert_eq!(app.doc.selection.mask.get(20, 20), 16384);
+        assert!(!app.doc.can_undo());
+    }
+
+    #[test]
+    fn bucket_on_locked_layer_uses_destination_tiles_with_marked_source() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(100_000, 100_000);
+        app.selected = vec![0];
+        app.hsv = [0.0, 1.0, 1.0];
+        app.doc.layers[0].preserve_opacity = true;
+        app.doc.layers[0].pixels.set(99_999, 99_999, [0, 0, 16384, 16384]);
+        let mut source = Layer::new("reference");
+        source.selection_source = true;
+        source.pixels.set(100, 100, [32768; 4]);
+        app.doc.layers.push(source);
+        app.fill_at(0.0, 0.0);
+        assert_eq!(app.doc.layers[0].pixels.get(99_999, 99_999), [16384, 0, 0, 16384]);
+        assert_eq!(app.doc.layers[0].pixels.tiles.len(), 1);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(99_999, 99_999), [0, 0, 16384, 16384]);
+    }
+
+    #[test]
+    fn bucket_on_huge_empty_layer_respects_sparse_selection() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(100_000, 100_000);
+        app.selected = vec![0];
+        app.doc.selection.mask.set(99_999, 99_999, 16384);
+        app.doc.selection.mask.set(0, 0, 32768);
+        app.fill_at(0.0, 0.0);
+        assert_eq!(app.doc.layers[0].pixels.tiles.len(), 2);
+        assert_eq!(app.doc.layers[0].pixels.get(99_999, 99_999)[3], 16384);
+        assert_eq!(app.doc.layers[0].pixels.get(0, 0)[3], 32768);
+        assert_eq!(app.doc.layers[0].pixels.get(1, 0)[3], 0);
+        app.undo();
+        let selection = app.doc.selection.clone();
+        for x in [-0.1, 100_000.0, f32::NAN, 10.0] {
+            app.wand_at(x, 1.0, Combine::Replace);
+            assert_eq!(app.doc.selection, selection);
+            assert!(app.doc.can_redo());
+        }
+    }
+
+    #[test]
+    fn sparse_fill_on_huge_canvas_only_visits_selected_or_locked_tiles() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(100_000, 100_000);
+        app.selected = vec![0];
+        app.doc.selection.mask.set(99_999, 99_999, 32768);
+        app.fill_selection();
+        assert_eq!(app.doc.layers[0].pixels.tiles.len(), 1);
+        assert_eq!(app.doc.layers[0].pixels.get(99_999, 99_999)[3], 32768);
+        app.dirty = false;
+        app.fill_selection();
+        assert!(!app.dirty);
+        app.doc.selection = Default::default();
+        app.doc.layers[0].preserve_opacity = true;
+        app.fill_selection();
+        assert!(!app.dirty);
+        assert_eq!(app.doc.undo_depth(), 1);
+        app.doc.layers[0].preserve_opacity = false;
+        app.fill_selection();
+        assert!(!app.dirty);
+        assert_eq!(app.doc.layers[0].pixels.tiles.len(), 1);
+    }
+
+    #[test]
+    fn canvas_dialogs_do_not_cross_documents() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.bg_color_edit = Some([9, 8, 7]);
+        app.open_canvas_dialog(false);
+        app.new_canvas(64, 64);
+        assert!(app.bg_color_edit.is_none() && app.canvas_dialog.is_none());
+        assert!(app.doc.edit_background(0x21, [10, 20, 30]));
+        app.dirty = true;
+        app.new_canvas(48, 48);
+        app.bg_color_edit = Some([1, 2, 3]);
+        app.open_canvas_dialog(true);
+        app.switch_tab(0);
+        assert!(app.bg_color_edit.is_none() && app.canvas_dialog.is_none());
+        assert_eq!(app.doc.background, Some([10, 20, 30]));
+        app.undo();
+        assert_eq!(app.doc.background, Some([255; 3]));
+        app.redo();
+        assert_eq!(app.doc.background, Some([10, 20, 30]));
+        app.bg_color_edit = Some([4, 5, 6]);
+        app.open_canvas_dialog(false);
+        app.close_tab(0);
+        assert!(app.bg_color_edit.is_none() && app.canvas_dialog.is_none());
+        assert_eq!(app.doc.width, 48);
     }
 
     #[test]
@@ -18193,6 +20155,35 @@ mod input_tests {
     }
 
     #[test]
+    fn layer_properties_follow_moved_cel_and_undo_keys_together() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.layers.clear();
+        app.selected.clear();
+        app.new_anim_folder();
+        app.doc.timeline.frame = 1;
+        app.new_cel();
+        let uid = app.doc.layer(&[0, 1]).unwrap().uid;
+        app.layer_props = Some((uid, vec![0, 1], " 1 ".into()));
+        app.doc.insert_layer(&[0], paint_core::layer::Layer::new("other"));
+        app.dirty = false;
+        app.finish_layer_props(true);
+        assert!(app.dirty);
+        assert_eq!(app.doc.layer(&[1, 1]).unwrap().name, "1-2");
+        assert_eq!(app.doc.layers[1].anim.as_ref().unwrap().cel_at(1), Some("1-2"));
+        app.undo();
+        assert_eq!(app.doc.layer(&[1, 1]).unwrap().name, "2");
+        assert_eq!(app.doc.layers[1].anim.as_ref().unwrap().cel_at(1), Some("2"));
+        app.dirty = false;
+        app.layer_props = Some((uid, vec![1, 1], "2".into()));
+        app.finish_layer_props(true);
+        assert!(!app.dirty);
+        app.redo();
+        assert_eq!(app.doc.layers[1].anim.as_ref().unwrap().cel_at(1), Some("1-2"));
+        assert_eq!(app.doc.layer(&[1, 1]).unwrap().name, "1-2");
+    }
+
+    #[test]
     fn duplicating_an_animation_cel_twice_keeps_unique_names() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(32, 32);
@@ -18208,6 +20199,65 @@ mod input_tests {
         app.doc.redo().unwrap();
         let children = app.doc.layers[0].children.as_ref().unwrap();
         assert_ne!(children[1].name, children[2].name);
+    }
+
+    #[test]
+    fn nudge_rejects_hidden_layer_and_keeps_selection_movable() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(10, 10, red);
+        app.doc.layers[0].visible = false;
+        app.nudge(1, 0, false);
+        assert!(!app.doc.can_undo() && !app.dirty);
+        app.doc.selection.mask = paint_core::selection::rect(9.0, 9.0, 12.0, 12.0);
+        app.nudge(1, 0, true);
+        assert!(!app.doc.can_undo() && !app.dirty);
+        app.nudge(5, 0, false);
+        assert_eq!(app.doc.selection.bounds(), Some((14, 9, 17, 12)));
+        assert_eq!(app.doc.layers[0].pixels.get(10, 10), red);
+    }
+
+    #[test]
+    fn nudge_finishes_pending_line_before_moving() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.straight = true;
+        app.brushes[app.brush].params.size = 6.0;
+        let start = InputPoint { x: 12.0, y: 20.0, pressure: 1.0 };
+        app.begin_stroke(start, false);
+        app.continue_stroke(InputPoint { x: 60.0, ..start });
+        app.nudge(0, 10, false);
+        assert_ne!(app.doc.layers[0].pixels.get(30, 30)[3], 0);
+        assert_eq!(app.doc.layers[0].pixels.get(30, 20)[3], 0);
+        app.undo();
+        assert_ne!(app.doc.layers[0].pixels.get(30, 20)[3], 0);
+        app.undo();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn nudge_preserves_editable_text_and_undo() {
+        use paint_formats::sai2_text::{self, TextLayer, TextRun};
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        let raw = sai2_text::to_bytes(&TextLayer::new(8.5, 16.25, TextRun {
+            font: "Arial".into(), size: 12.0, color: [0; 3], style: 0, text: "A".into(),
+        }));
+        app.doc.layers[0].vector = Some(paint_core::layer::VectorData { kind: *b"text", raw: raw.clone() });
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(10, 10, red);
+        app.nudge(1, -1, false);
+        let text = sai2_text::parse(&app.doc.layers[0].vector.as_ref().unwrap().raw).unwrap();
+        assert_eq!((text.x, text.y), (9.5, 15.25));
+        assert_eq!(app.doc.layers[0].pixels.get(11, 9), red);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.undo();
+        assert_eq!(app.doc.layers[0].vector.as_ref().unwrap().raw, raw);
+        assert_eq!(app.doc.layers[0].pixels.get(10, 10), red);
     }
 
     #[test]
@@ -18500,6 +20550,40 @@ mod input_tests {
     }
 
     #[test]
+    fn independent_layers_stay_outside_locked_folder() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        let mut locked = Layer::folder("Locked", vec![Layer::new("Ink")]);
+        locked.lock_all = true;
+        app.doc.layers = vec![Layer::folder("Outer", vec![locked])];
+        app.selected = vec![0, 0, 0];
+        let uid = app.selected_uid();
+        let mark = app.doc.history_mark();
+        assert!(!app.layer_action(LayerAction::Duplicate));
+        assert_eq!(app.selected_uid(), uid);
+        assert_eq!(app.doc.history_mark(), mark);
+        assert!(!app.dirty);
+
+        app.paste_image(clip::Image { width: 1, height: 1, rgba: vec![255; 4] });
+        assert_eq!(app.selected, [0, 1]);
+        assert!(app.can_paint());
+        let pasted = app.selected_uid();
+        assert_eq!(app.doc.layer(&[0, 0]).unwrap().children.as_ref().unwrap().len(), 1);
+        app.undo();
+        assert!(app.doc.layer(&[0, 1]).is_none());
+        app.redo();
+        assert_eq!(app.doc.layer(&[0, 1]).map(|l| l.uid), pasted);
+        app.selected = vec![0, 0, 0];
+        app.add_layer(false);
+        assert_eq!(app.selected, [0, 1]);
+        assert!(app.can_paint());
+        app.selected = vec![0, 0, 0];
+        app.doc.layer_mut(&[0, 0]).unwrap().lock_all = false;
+        assert!(app.layer_action(LayerAction::Duplicate));
+        assert_eq!(app.selected, [0, 0, 1]);
+    }
+
+    #[test]
     fn paste_and_text_stay_visible_above_animation_cels() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(32, 32);
@@ -18548,6 +20632,49 @@ mod input_tests {
     }
 
     #[test]
+    fn restored_copy_prompts_before_replacing_a_newer_original() {
+        let dir = std::env::temp_dir().join(format!("gs-recovered-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawing.sai2");
+        {
+            let mut canvas = recovery::Canvas::default();
+            let (slot, doc) = recovery::snapshot(&dir, &mut canvas, Some(&path), &Document::new(32, 32)).unwrap();
+            paint_formats::sai2_write::save(&doc, &slot.file).unwrap();
+        }
+        paint_formats::sai2_write::save(&Document::new(64, 64), &path).unwrap();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.always_viewer = true;
+        app.recovery_found = recovery::pending(&dir);
+        app.answer_recovery(true);
+        assert_eq!(app.doc.width, 32);
+        app.save();
+        let width = paint_formats::sai2_doc::load(&path).unwrap().document.width;
+        let prompted = app.viewer.take().is_some();
+        let protected = app.dirty && dir.join("recovery.sai2").exists();
+        app.exit_saving = true;
+        let ctx = egui::Context::default();
+        app.check_exit(&ctx);
+        assert!(app.viewer.take().is_some());
+        app.check_exit(&ctx);
+        assert!(!app.exit_ok && !app.exit_saving && app.dirty);
+        app.save_to(dir.join("recovery.sai2"));
+        assert!(app.dirty && app.canvas.restored && dir.join("recovery.sai2").exists());
+        let copy = dir.join("drawing_001.sai2");
+        app.save_to(copy.clone());
+        assert!(!app.canvas.restored && !dir.join("recovery.sai2").exists());
+        app.doc = Document::new(48, 48);
+        app.dirty = true;
+        app.save();
+        assert_eq!(paint_formats::sai2_doc::load(&copy).unwrap().document.width, 48);
+        assert_eq!(paint_formats::sai2_doc::load(&path).unwrap().document.width, 64);
+        app.finish_recovery();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(width, 64);
+        assert!(prompted && protected);
+        assert!(app.save_path.ends_with("drawing_001.sai2"));
+    }
+
+    #[test]
     fn exit_save_does_not_overwrite_another_copy_of_the_same_file() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.always_viewer = true;
@@ -18563,6 +20690,9 @@ mod input_tests {
         app.doc = Document::new(32, 32);
         app.dirty = true;
         assert_eq!(app.tabs.len(), 2);
+        app.save();
+        assert!(app.viewer.take().is_some());
+        assert!(app.dirty);
         app.exit_saving = true;
         let ctx = egui::Context::default();
         app.check_exit(&ctx);
@@ -18601,6 +20731,43 @@ mod input_tests {
     }
 
     #[test]
+    fn layer_turn_keeps_empty_hidden_and_locked_layers_clean() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.layer_turn(Some(true), None);
+        assert!(!app.dirty && !app.doc.can_undo());
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(3, 4, red);
+        for (visible, locked) in [(false, false), (true, true)] {
+            app.doc.layers[0].visible = visible;
+            app.doc.layers[0].lock_move = locked;
+            app.layer_turn(None, Some(true));
+            assert_eq!(app.doc.layers[0].pixels.get(3, 4), red);
+            assert!(!app.dirty && !app.doc.can_undo());
+        }
+    }
+
+    #[test]
+    fn layer_turn_flips_the_finished_line_and_undo_restores_it() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.straight = true;
+        app.brushes[app.brush].params.size = 8.0;
+        let a = InputPoint { x: 10.0, y: 30.0, pressure: 1.0 };
+        app.begin_stroke(a, false);
+        app.continue_stroke(InputPoint { x: 40.0, ..a });
+        app.layer_turn(None, Some(true));
+        assert_ne!(app.doc.layers[0].pixels.get(107, 30)[3], 0);
+        assert_eq!(app.doc.layers[0].pixels.get(20, 30)[3], 0);
+        app.undo();
+        assert_ne!(app.doc.layers[0].pixels.get(20, 30)[3], 0);
+        app.undo();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
     fn straight_drag_only_commits_final_endpoint() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(512, 256);
@@ -18632,6 +20799,225 @@ mod input_tests {
         assert!(app.doc.layers[0].pixels.tiles.is_empty());
         app.doc.redo().unwrap();
         assert!(result == app.doc.layers[0].pixels.read_rect(0, 0, 512, 256));
+    }
+
+    #[test]
+    fn clipboard_cut_includes_unfinished_straight_line() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.straight = true;
+        app.brushes[app.brush].params.size = 12.0;
+        let a = InputPoint { x: 30.0, y: 30.0, pressure: 1.0 };
+        app.begin_stroke(a, false);
+        app.continue_stroke(InputPoint { x: 100.0, ..a });
+        assert!(app.copy_to(true, false, |_, img| img.width >= 60));
+        assert_eq!(app.doc.layers[0].pixels.get(60, 30)[3], 0);
+        app.undo();
+        assert_ne!(app.doc.layers[0].pixels.get(60, 30)[3], 0);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(60, 30)[3], 0);
+    }
+
+    #[test]
+    fn clipboard_cut_never_falls_through_an_empty_caption() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(3, 4, red);
+        app.begin_text(1.0, 1.0);
+        assert!(!app.copy_to(true, false, |_, _| panic!("unexpected write")));
+        assert!(app.text_edit.is_none());
+        app.doc.layers[0].lock_paint = true;
+        assert!(!app.copy_to(true, false, |_, _| panic!("locked layer")));
+        assert_eq!(app.doc.layers[0].pixels.get(3, 4), red);
+        assert!(!app.doc.can_undo());
+    }
+
+    #[test]
+    fn clipboard_paste_finishes_caption_first() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(128, 64);
+        app.selected = vec![0];
+        app.begin_text(1.0, 1.0);
+        app.text_edit.as_mut().unwrap().edit_character(0, Some("Draft"));
+        app.text_changed();
+        app.paste_image(clip::Image { width: 1, height: 1, rgba: vec![255; 4] });
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.layers.len(), 3);
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 2);
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn parent_lock_protects_nested_raster_edits() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        let mut ink = Layer::new("Ink");
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        ink.pixels.set(4, 4, red);
+        app.doc.layers = vec![Layer::folder("Outer", vec![Layer::folder("Inner", vec![ink])])];
+        app.selected = vec![0, 0, 0];
+        app.doc.layers[0].lock_all = true;
+        app.doc.selection.mask = paint_core::selection::rect(3., 3., 6., 6.);
+        let mark = app.doc.history_mark();
+        assert!(app.copy_to(false, false, |_, _| true));
+        assert!(!app.copy_to(true, false, |_, _| panic!("cut replaced clipboard")));
+        assert!(!app.fill_selection());
+        app.layer_action(LayerAction::Clear);
+        app.open_filter(FilterKind::Blur);
+        assert!(app.filter.is_none());
+        app.begin_transform();
+        assert!(app.transform.is_none());
+        app.nudge(1, 0, true);
+        app.begin_move(Vec2::ZERO);
+        assert!(app.move_drag.is_none());
+        assert_eq!(app.doc.history_mark(), mark);
+        assert_eq!(app.doc.layer(&app.selected).unwrap().pixels.get(4, 4), red);
+        assert!(!app.dirty);
+        app.doc.layers[0].lock_all = false;
+        assert!(app.copy_to(true, false, |_, _| true));
+        assert_eq!(app.doc.layer(&app.selected).unwrap().pixels.get(4, 4), [0; 4]);
+        app.undo();
+        assert_eq!(app.doc.layer(&app.selected).unwrap().pixels.get(4, 4), red);
+        app.redo();
+        assert_eq!(app.doc.layer(&app.selected).unwrap().pixels.get(4, 4), [0; 4]);
+    }
+
+    fn plugin_fixture(source: &str) -> PaintApp {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8, 8);
+        app.selected = vec![0];
+        let manifest = "id=test.edit\nname=Test\napi=1\ncommand.0.menu=Edit\ncommand.0.function=edit\n";
+        let plugin = paint_plugin::parse(manifest, source).unwrap();
+        app.plugins = vec![plugins::Installed { plugin, path: Default::default(), dev: false }];
+        app
+    }
+
+    #[test]
+    fn plugin_prompt_expires_on_reload_or_target_change() {
+        let mut app = plugin_fixture("function edit() end");
+        let ctx = egui::Context::default();
+        let ask = (0, 0, Vec::new());
+        app.plugin_ask = Some((app.selected_uid().unwrap(), ask.clone()));
+        let _ = ctx.run(Default::default(), |ctx| app.plugin_windows(ctx));
+        assert!(app.plugin_ask.is_some());
+        app.doc.layers[0] = Layer::new("replacement");
+        let _ = ctx.run(Default::default(), |ctx| app.plugin_windows(ctx));
+        assert!(app.plugin_ask.is_none());
+        app.plugin_ask = Some((app.selected_uid().unwrap(), ask.clone()));
+        app.dirty = true;
+        assert!(app.new_canvas(16, 16));
+        assert!(app.plugin_ask.is_none());
+        app.plugin_ask = Some((app.selected_uid().unwrap(), ask.clone()));
+        app.switch_tab(0);
+        assert!(app.plugin_ask.is_none());
+        app.plugin_ask = Some((app.selected_uid().unwrap(), ask));
+        app.reload_plugins();
+        assert!(app.plugin_ask.is_none());
+    }
+
+    #[test]
+    fn plugin_rejects_protected_pixel_writes_but_allows_reads() {
+        let mut app = plugin_fixture("function edit() canvas.set(1,1,255,0,0,255) color.set(1,2,3) canvas.new_layer('extra') end");
+        app.doc.layers = vec![Layer::folder("Group", vec![Layer::new("Ink")])];
+        app.selected = vec![0, 0];
+        let mark = app.doc.history_mark();
+        let color = app.color();
+        for mode in 0..4 {
+            app.doc.layers[0].lock_all = mode == 0;
+            let layer = app.doc.layer_mut(&[0, 0]).unwrap();
+            layer.lock_paint = mode == 1;
+            layer.lock_all = mode == 2;
+            layer.adjust = (mode == 3).then_some(paint_core::adjust::Adjust::Invert);
+            app.run_plugin(0, 0, &[]);
+            assert!(app.show_plugins);
+            assert_eq!(app.doc.layers.len(), 1);
+            assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+            assert!(app.doc.layer(&[0, 0]).unwrap().pixels.tiles.is_empty());
+            assert_eq!(app.doc.history_mark(), mark);
+            assert_eq!(app.color(), color);
+            assert!(!app.dirty);
+        }
+
+        let mut app = plugin_fixture("function edit() local r,g,b = canvas.get(1,1) color.set(r,g,b) end");
+        app.doc.layers[0].pixels.set(1, 1, paint_core::pixel::from_rgba8([255, 0, 0, 255]));
+        app.doc.layers[0].lock_all = true;
+        app.run_plugin(0, 0, &[]);
+        assert_eq!(app.color(), Color32::RED);
+        assert!(!app.dirty && !app.doc.can_undo());
+    }
+
+    #[test]
+    fn plugin_failure_discards_edits_and_keeps_redo() {
+        let mut app = plugin_fixture("function edit() canvas.set(1,1,255,0,0,255) color.set(1,2,3) assert(canvas.new_layer('extra')) canvas.set(2,2,0,255,0,255) error('stop') end");
+        app.doc.insert_layer(&[1], Layer::new("redo"));
+        app.doc.undo().unwrap();
+        let mark = app.doc.history_mark();
+        let color = app.color();
+        app.run_plugin(0, 0, &[]);
+        assert!(app.plugin_log.last().unwrap().contains("stop"));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+        assert_eq!(app.selected, [0]);
+        assert_eq!(app.color(), color);
+        assert!(!app.dirty);
+        assert_eq!(app.doc.history_mark(), mark);
+        app.doc.redo().unwrap();
+        assert_eq!(app.doc.layers[1].name, "redo");
+    }
+
+    #[test]
+    fn plugin_success_is_one_undo_and_read_only_stays_clean() {
+        let mut app = plugin_fixture("function edit() canvas.get(1,1) end");
+        app.run_plugin(0, 0, &[]);
+        assert!(!app.dirty && !app.doc.can_undo());
+        let mut app = plugin_fixture("function edit() canvas.set(1,1,255,0,0,255) assert(canvas.new_layer('extra')) canvas.set(2,2,0,255,0,255) local r,g=canvas.get(2,2) assert(g==255) end");
+        app.run_plugin(0, 0, &[]);
+        assert!(app.dirty);
+        assert_eq!(app.selected, [1]);
+        assert_eq!(app.doc.undo_steps(), 1);
+        let result = app.doc.flatten();
+        app.undo();
+        assert_eq!(app.doc.layers.len(), 1);
+        assert_eq!(app.doc.layers[0].pixels.get(1, 1), [0; 4]);
+        app.redo();
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!(app.doc.flatten(), result);
+    }
+
+    #[test]
+    fn clipboard_uses_only_selection_on_canvas() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(17, 13);
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(4, 5, red);
+        app.doc.selection.mask.set(-1, 4, 0x4000);
+        app.doc.selection.mask.set(17, 6, 0x4000);
+        let mark = app.doc.history_mark();
+        app.clip_own = Some((1, 2, 3, 4));
+        for (cut, bounds) in [(false, false), (false, true), (true, false)] {
+            assert!(!app.copy_to(cut, bounds, |_, _| panic!("replaced clipboard")));
+            assert_eq!(app.clip_own, Some((1, 2, 3, 4)));
+            assert_eq!(app.doc.history_mark(), mark);
+            assert!(!app.dirty);
+        }
+        app.doc.selection.mask.set(4, 5, paint_core::pixel::ONE as u16);
+        assert!(app.copy_to(true, false, |_, img| {
+            assert_eq!((img.width, img.height), (1, 1));
+            assert_eq!(img.rgba, [255, 0, 0, 255]);
+            true
+        }));
+        assert_eq!(app.clip_own, Some((4, 5, 1, 1)));
+        assert_eq!(app.doc.layers[0].pixels.get(4, 5), [0; 4]);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(4, 5), red);
+        app.redo();
+        assert_eq!(app.doc.layers[0].pixels.get(4, 5), [0; 4]);
     }
 
     #[test]
@@ -18813,6 +21199,54 @@ mod input_tests {
     }
 
     #[test]
+    fn transform_sparse_turn_with_feathered_mask() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let last = 99_998;
+        let mid = last / 2;
+        app.doc = Document::new(last as u32 + 1, last as u32 + 1);
+        app.selected = vec![0];
+        let p = [12345, 5432, 0, 32768];
+        let mut hide = paint_core::tile::MaskMap::new();
+        for i in [0, mid, last] {
+            app.doc.layers[0].pixels.set(i, i, p);
+            app.doc.selection.mask.set(i, i, if i == mid { 16384 } else { 32768 });
+            hide.set(i, i, 16384);
+        }
+        app.doc.layers[0].mask = Some(paint_core::layer::LayerMask { hide, flags: [1; 4] });
+        for mode in (0..5).map(|i| paint_core::resample::Mode::from_index(i).unwrap()) {
+            for apply in [false, true] {
+                app.begin_transform();
+                let t = app.transform.as_mut().unwrap();
+                t.angle = std::f64::consts::FRAC_PI_2;
+                t.mode = mode;
+                t.dirty = true;
+                app.update_transform(true);
+                app.update_transform(false);
+                let check = |doc: &Document, x| {
+                    assert_eq!(doc.layers[0].pixels.get(mid, mid), p);
+                    let mask = &doc.layers[0].mask.as_ref().unwrap().hide;
+                    assert_eq!(mask.get(mid, mid), 16384);
+                    assert_eq!(mask.get(x, 0), 16384);
+                    assert_eq!(doc.layers[0].pixels.get(x, 0), p);
+                    assert_eq!(doc.selection.mask.get(x, 0), 32768);
+                    assert_eq!(doc.selection.mask.get(mid, mid), 16384);
+                };
+                check(&app.doc, last);
+                app.finish_transform(apply);
+                if apply {
+                    check(&app.doc, last);
+                    app.doc.undo().unwrap();
+                    check(&app.doc, 0);
+                    app.doc.redo().unwrap();
+                    check(&app.doc, last);
+                    app.doc.undo().unwrap();
+                }
+                check(&app.doc, 0);
+            }
+        }
+    }
+
+    #[test]
     fn transform_pending_job_uses_latest_position_and_can_cancel() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(512, 512);
@@ -18839,6 +21273,51 @@ mod input_tests {
             }
             assert!(app.doc.layers[0].pixels == original);
         }
+    }
+
+    #[test]
+    fn locked_folder_protects_mask_commands_and_history() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        let mut ink = Layer::new("Ink");
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        ink.pixels.set(3, 4, red);
+        app.doc.layers = vec![Layer::folder("Outer", vec![Layer::folder("Inner", vec![ink])])];
+        let path = [0, 0, 0];
+        app.selected = path.to_vec();
+        app.doc.layers[0].lock_all = true;
+        let mark = app.doc.history_mark();
+        app.mask_command(0);
+        app.doc.new_mask(&path);
+        assert!(app.doc.layer(&path).unwrap().mask.is_none());
+        assert!(!app.mask_edit && !app.dirty);
+
+        let mut hide = paint_core::tile::MaskMap::new();
+        hide.set(3, 4, 0x4000);
+        app.doc.layer_mut(&path).unwrap().mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+        app.mask_edit = true;
+        for command in [1, 2] {
+            assert!(!app.can_mask_command(command));
+            app.mask_command(command);
+        }
+        app.doc.apply_mask(&path);
+        app.doc.set_mask(&path, None);
+        assert_eq!(app.doc.history_mark(), mark);
+        assert!(app.mask_edit && !app.dirty);
+        let layer = app.doc.layer(&path).unwrap();
+        assert_eq!(layer.pixels.get(3, 4), red);
+        assert_eq!(layer.mask.as_ref().unwrap().hide.get(3, 4), 0x4000);
+
+        app.doc.layers[0].lock_all = false;
+        app.mask_command(1);
+        assert!(app.doc.layer(&path).unwrap().mask.is_none());
+        assert_eq!(app.doc.layer(&path).unwrap().pixels.get(3, 4), [0; 4]);
+        app.undo();
+        assert_eq!(app.doc.layer(&path).unwrap().pixels.get(3, 4), red);
+        assert!(app.doc.layer(&path).unwrap().mask.is_some());
+        app.redo();
+        assert!(app.doc.layer(&path).unwrap().mask.is_none());
+        assert_eq!(app.doc.layer(&path).unwrap().pixels.get(3, 4), [0; 4]);
     }
 
     #[test]
@@ -19064,9 +21543,18 @@ mod input_tests {
     #[test]
     #[ignore = "manual straight line drag benchmark"]
     fn straight_drag_probe() {
-        for (length, size) in [(200, 32), (6000, 32), (6000, 128)] {
+        let original = [(7680, 200, 32, false), (7680, 6000, 32, false), (7680, 6000, 128, false)];
+        let sparse = [2048, 8192, 16384].into_iter().flat_map(|side| {
+            [false, true].into_iter().flat_map(move |wrap| {
+                [200, side - 200].map(|length| (side, length, 32, wrap))
+            })
+        });
+        for (side, length, size, wrap) in original.into_iter().chain(sparse) {
             let mut app = PaintApp::new(None, pen::new_feed());
-            app.doc = Document::new(7680, 4320);
+            app.doc = Document::new(side, if side == 7680 { 4320 } else { side });
+            app.wrap_around = wrap;
+            app.symmetry = 0;
+            app.zoom = 1.0;
             app.selected = vec![0];
             app.straight = true;
             app.brushes[app.brush].params.size = size as f32;
@@ -19089,8 +21577,17 @@ mod input_tests {
             times.sort();
             let t = Instant::now();
             app.end_stroke();
-            println!("length {length} width {size} median {:?} release {:?}", times[4], t.elapsed());
+            println!("side {side} wrap {wrap} length {length} width {size} median {:?} release {:?}", times[4], t.elapsed());
             assert_eq!(app.doc.undo_steps(), 1);
+            let layer = &app.doc.layers[0].pixels;
+            let sample = layer.get(110, 101);
+            assert_ne!(sample[3], 0);
+            let tiles = layer.tiles.len();
+            app.doc.undo().unwrap();
+            assert!(app.doc.layers[0].pixels.tiles.is_empty());
+            app.doc.redo().unwrap();
+            assert_eq!(app.doc.layers[0].pixels.tiles.len(), tiles);
+            assert_eq!(app.doc.layers[0].pixels.get(110, 101), sample);
         }
     }
 
@@ -19148,6 +21645,57 @@ mod input_tests {
         assert_eq!(app.picked_layers.len(), 2);
         app.layer_action(LayerAction::Down);
         assert_eq!(app.doc.layers[2].uid, top);
+    }
+
+    #[test]
+    fn picked_cut_nudge_moves_selection_once_and_respects_group_locks() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.selected = vec![0];
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        for layer in &mut app.doc.layers {
+            app.picked_layers.insert(layer.uid);
+            layer.pixels.set(3, 4, red);
+            layer.pixels.set(20, 20, red);
+        }
+        app.doc.selection.mask = paint_core::selection::rect(2., 3., 5., 6.);
+        let steps = app.doc.undo_steps();
+        app.doc.layers[1].lock_move = true;
+        app.nudge(5, 2, true);
+        assert_eq!(app.doc.undo_steps(), steps);
+        assert_eq!(app.doc.selection.bounds(), Some((2, 3, 5, 6)));
+        app.doc.layers[1].lock_move = false;
+        app.nudge(5, 2, true);
+        assert_eq!(app.doc.undo_steps(), steps + 1);
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(8, 6) == red && l.pixels.get(20, 20) == red));
+        assert_eq!(app.doc.selection.bounds(), Some((7, 5, 10, 8)));
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(3, 4) == red));
+        assert_eq!(app.doc.selection.bounds(), Some((2, 3, 5, 6)));
+        app.doc.redo().unwrap();
+        assert_eq!(app.doc.selection.bounds(), Some((7, 5, 10, 8)));
+        assert!(app.doc.layers.iter().all(|l| l.pixels.get(8, 6) == red));
+    }
+
+    #[test]
+    fn picked_cut_nudge_checks_content_across_all_layers() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(32, 32);
+        app.doc.add_layer("B");
+        app.selected = vec![0];
+        app.picked_layers = app.doc.layers.iter().map(|l| l.uid).collect();
+        app.doc.selection.mask = paint_core::selection::rect(2., 3., 5., 6.);
+        let steps = app.doc.undo_steps();
+        app.nudge(1, 0, true);
+        assert_eq!(app.doc.undo_steps(), steps);
+        let red = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[1].pixels.set(3, 4, red);
+        app.nudge(1, 0, true);
+        assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
+        app.nudge(1, 0, false);
+        assert_eq!(app.doc.layers[1].pixels.get(4, 4), red);
+        assert_eq!(app.doc.selection.bounds(), Some((4, 3, 7, 6)));
     }
 
     #[test]
@@ -19302,6 +21850,43 @@ mod input_tests {
         app.mask_edit = true;
         app.undo();
         assert!(!app.mask_edit);
+    }
+
+    #[test]
+    fn non_fast_move_returning_to_origin_is_not_an_edit() {
+        let mut a=PaintApp::new(None,pen::new_feed());
+        a.doc=Document::new(128,128);a.selected=vec![0];a.dirty=false;
+        a.doc.layers.push(Layer::new("other"));
+        a.doc.layers[0].pixels.set(8,8,[32768;4]);
+        a.doc.selection.mask.set(8,8,16384);
+        let original=a.doc.layers[0].pixels.clone();
+        a.begin_move(Vec2::ZERO);a.update_move(Vec2::splat(12.));a.update_move(Vec2::ZERO);a.end_move();
+        assert!(a.doc.layers[0].pixels==original);assert!(!a.doc.can_undo());assert!(!a.dirty);
+    }
+
+    #[test]
+    fn move_follows_original_layer_on_insert() {
+        let mut a=PaintApp::new(None,pen::new_feed());
+        a.doc=Document::new(128,128);a.selected=vec![0];
+        a.doc.layers[0].pixels.set(8,8,[32768;4]);
+        a.begin_move(Vec2::ZERO);
+        a.doc.layers.insert(0,Layer::new("other"));
+        a.update_move(Vec2::splat(12.));a.end_move();
+        assert_eq!(a.doc.layers[1].pixels.get(20,20),[32768;4]);
+        assert!(a.doc.layers[0].pixels.tiles.is_empty());
+        a.undo();assert_eq!(a.doc.layers[1].pixels.get(8,8),[32768;4]);
+    }
+
+    #[test]
+    fn undo_move_preview_preserves_previous_step() {
+        let mut a=PaintApp::new(None,pen::new_feed());
+        a.doc=Document::new(128,128);a.selected=vec![0];
+        a.doc.insert_layer(&[1],Layer::new("other"));
+        a.doc.layers[0].pixels.set(8,8,[32768;4]);
+        a.begin_move(Vec2::ZERO);a.update_move(Vec2::splat(12.));a.undo();
+        assert_eq!(a.doc.layers.len(),2);assert!(a.move_drag.is_none());
+        assert_eq!(a.doc.layers[0].pixels.get(8,8),[32768;4]);
+        assert_eq!(a.doc.undo_steps(),1);
     }
 
     #[test]
@@ -19717,6 +22302,52 @@ mod android_touch_filter_tests {
             SYNTHETIC_PEN_DEVICE,
             |device, _, _| device == PEN_DEVICE,
         )
+    }
+
+    #[test]
+    fn secondary_touch_preserves_independent_mouse_release() {
+        use egui::{Event, TouchPhase};
+        let mut primary = Some((PEN_DEVICE, 0));
+        // Both APK build scripts use vendor/egui-winit. A different
+        // device's End generates no mouse packet, even for the same ID.
+        let events = vec![
+            touch(FINGER_DEVICE, 0, TouchPhase::End),
+            Event::PointerButton {
+                pos: egui::pos2(45.0, 60.0), button: egui::PointerButton::Primary,
+                pressed: false, modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerGone,
+        ];
+        let (out, cancelled) = filter(&mut primary, events.clone());
+        assert!(!cancelled);
+        assert_eq!(primary, Some((PEN_DEVICE, 0)));
+        assert_eq!(out, events);
+    }
+
+    #[test]
+    fn lift_without_cached_position_releases_once() {
+        let mut primary = Some((PEN_DEVICE, 0));
+        let (out, _) = filter(&mut primary, vec![
+            touch(PEN_DEVICE, 0, egui::TouchPhase::End), egui::Event::PointerGone,
+        ]);
+        assert_eq!(primary, None);
+        assert!(matches!(out.as_slice(), [egui::Event::Touch { .. },
+            egui::Event::PointerButton { pos, pressed: false, .. }] if *pos == egui::pos2(10.0, 20.0)));
+    }
+
+    #[test]
+    fn pen_lifting_first_releases_at_its_own_position() {
+        let mut primary = Some((PEN_DEVICE, 0));
+        let (out, _) = filter(&mut primary, vec![
+            touch(PEN_DEVICE, 0, egui::TouchPhase::End),
+            egui::Event::PointerButton {
+                pos: egui::pos2(200.0, 300.0), button: egui::PointerButton::Primary,
+                pressed: false, modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerGone,
+        ]);
+        assert!(matches!(out.as_slice(), [egui::Event::Touch { .. },
+            egui::Event::PointerButton { pos, pressed: false, .. }] if *pos == egui::pos2(10.0, 20.0)));
     }
 
     #[test]

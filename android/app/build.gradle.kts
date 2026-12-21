@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.grazyping.grazysai"
         minSdk = 29
         targetSdk = 36
-        versionCode = 16843787
-        versionName = "1.5.1"
+        versionCode = 16843788
+        versionName = "1.5.2"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -47,3 +47,19 @@ configurations.all {
         force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.20")
     }
 }
+
+// Generate the same offline manuals as desktop packages. Never copy the whole docs tree.
+val helpAssets = layout.buildDirectory.dir("generated/grazysaiHelp")
+val packageHelp by tasks.registering(Exec::class) {
+    val repo = rootProject.projectDir.parentFile
+    workingDir(repo)
+    inputs.files(fileTree(repo.resolve("docs")), repo.resolve("README.md"),
+        repo.resolve("LICENSE"), repo.resolve("tools/package-docs.py"))
+    outputs.dir(helpAssets)
+    val dest = helpAssets.get().dir("Documentation").asFile
+    doFirst { dest.deleteRecursively() }
+    commandLine(if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3",
+        "tools/package-docs.py", dest.absolutePath)
+}
+android.sourceSets["main"].assets.srcDir(helpAssets)
+tasks.named("preBuild") { dependsOn(packageHelp) }

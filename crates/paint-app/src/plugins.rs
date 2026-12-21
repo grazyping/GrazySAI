@@ -52,28 +52,21 @@ pub fn install(src: &Path) -> Result<paint_plugin::Plugin, String> {
     Ok(plugin)
 }
 
-/// Холст для плагина: текущий слой документа (и новые слои, которые плагин создаст). Прежние
-/// пиксели тронутых слоёв запоминаются — после запуска они уходят в историю одной записью на слой.
+/// Команда читает документ, а все записи остаются локальными до успешного завершения.
 pub struct DocCanvas<'a> {
-    pub doc: &'a mut Document,
-    pub path: Vec<usize>,
+    pub doc: &'a Document,
+    pub path: &'a [usize],
     pub color: [u8; 3],
-    /// Тронутые слои и их пиксели до плагина.
-    pub touched: Vec<(Vec<usize>, ColorMap)>,
-    /// Новые слои — для перерисовки и выбора после запуска.
-    pub created: usize,
+    pub edited: Option<ColorMap>,
+    pub write_denied: bool,
+    pub created: Vec<Layer>,
 }
 
 impl DocCanvas<'_> {
-    fn layer(&self) -> Option<&Layer> {
-        self.doc.layer(&self.path).filter(|l| l.children.is_none())
-    }
-
-    fn touch(&mut self) {
-        if !self.touched.iter().any(|(p, _)| *p == self.path) {
-            let orig = self.layer().map(|l| l.pixels.clone()).unwrap_or_default();
-            self.touched.push((self.path.clone(), orig));
-        }
+    fn pixels(&self) -> Option<&ColorMap> {
+        self.created.last().map(|l| &l.pixels)
+            .or(self.edited.as_ref())
+            .or_else(|| self.doc.layer(self.path).map(|l| &l.pixels))
     }
 }
 
@@ -86,17 +79,28 @@ impl paint_plugin::Canvas for DocCanvas<'_> {
         if x < 0 || y < 0 || x >= self.doc.width as i32 || y >= self.doc.height as i32 {
             return [0; 4];
         }
-        self.layer().map_or([0; 4], |l| to_rgba8(l.pixels.get(x, y)))
+        self.pixels().map_or([0; 4], |pixels| to_rgba8(pixels.get(x, y)))
     }
 
     fn set(&mut self, x: i32, y: i32, c: [u8; 4]) {
-        if x < 0 || y < 0 || x >= self.doc.width as i32 || y >= self.doc.height as i32 || self.layer().is_none() {
+        if x < 0 || y < 0 || x >= self.doc.width as i32 || y >= self.doc.height as i32 {
             return;
         }
-        self.touch();
-        let path = self.path.clone();
-        if let Some(l) = self.doc.layer_mut(&path) {
-            l.pixels.set(x, y, from_rgba8(c));
+        if self.write_denied { return; }
+        let pixels = if let Some(layer) = self.created.last_mut() {
+            &mut layer.pixels
+        } else {
+            let Some(layer) = self.doc.layer(self.path) else { return };
+            if self.edited.is_none() && (self.doc.parent_locked(self.path) || !layer.paintable()
+                || layer.adjust.is_some() || layer.puppet.is_some()) {
+                self.write_denied = true;
+                return;
+            }
+            self.edited.get_or_insert_with(|| layer.pixels.clone())
+        };
+        let value = from_rgba8(c);
+        if pixels.get(x, y) != value {
+            pixels.set(x, y, value);
         }
     }
 
@@ -109,7 +113,7 @@ impl paint_plugin::Canvas for DocCanvas<'_> {
     }
 
     fn bounds(&self) -> Option<[i32; 4]> {
-        self.layer().and_then(|l| paint_core::selection::content_bounds(&l.pixels)).map(|(a, b, c, d)| [a, b, c, d])
+        self.pixels().and_then(paint_core::selection::content_bounds).map(|(a, b, c, d)| [a, b, c, d])
     }
 
     fn color(&self) -> [u8; 3] {
@@ -121,17 +125,11 @@ impl paint_plugin::Canvas for DocCanvas<'_> {
     }
 
     fn new_layer(&mut self, name: &str) -> bool {
-        if self.created >= 64 {
+        if self.write_denied || self.created.len() >= 64 || self.path.is_empty() {
             return false;
         }
-        let mut path = self.path.clone();
-        let Some(last) = path.last_mut() else { return false };
-        *last += 1;
         let name = if name.trim().is_empty() { crate::i18n::tr("Слой плагина") } else { name };
-        self.doc.insert_layer(&path, Layer::new(name));
-        self.path = path;
-        self.touched.push((self.path.clone(), ColorMap::new()));
-        self.created += 1;
+        self.created.push(Layer::new(name));
         true
     }
 }

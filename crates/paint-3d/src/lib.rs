@@ -3,6 +3,8 @@
 
 pub mod collada;
 pub mod export;
+mod mesh_io;
+mod mesh_export;
 pub mod fbx;
 pub mod pmx;
 pub mod model;
@@ -19,24 +21,31 @@ use paint_core::layer::{Asset3d, Scene3dData};
 use paint_core::tile::ColorMap;
 use std::sync::{Arc, Mutex};
 
-/// Разобранные модели по номеру (разбор большой модели — секунды, делается один раз).
-fn cache() -> &'static Mutex<Vec<(u64, Arc<Model>)>> {
-    static C: Mutex<Vec<(u64, Arc<Model>)>> = Mutex::new(Vec::new());
-    &C
-}
-
-/// Модель по файлу слоя (из кэша или разобрать).
-pub fn model_of(a: &Asset3d) -> Result<Arc<Model>, Error> {
-    if let Some(m) = cache().lock().unwrap().iter().find(|(id, _)| *id == a.id).map(|(_, m)| m.clone()) {
-        return Ok(m);
+/// Номер модели уникален только внутри проекта. Слабая ссылка различает
+/// документы и не удерживает исходные файлы после закрытия слоя.
+pub fn model_of(a: &Arc<Asset3d>) -> Result<Arc<Model>, Error> {
+    type Entry = (std::sync::Weak<Asset3d>, Arc<Model>);
+    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let key = Arc::downgrade(a);
+    let lookup = |entries: &mut Vec<Entry>| {
+        entries.retain(|(asset, _)| asset.strong_count() != 0);
+        let idx = entries.iter().position(|(asset, _)| asset.ptr_eq(&key))?;
+        let entry = entries.remove(idx);
+        let model = entry.1.clone();
+        entries.push(entry);
+        Some(model)
+    };
+    if let Some(model) = lookup(&mut CACHE.lock().unwrap()) {
+        return Ok(model);
     }
     let m = Arc::new(model::load(&a.files)?);
-    let mut c = cache().lock().unwrap();
-    c.retain(|(id, _)| *id != a.id);
-    c.push((a.id, m.clone()));
-    // в памяти — последние 8 моделей
-    if c.len() > 8 {
-        c.remove(0);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some(existing) = lookup(&mut cache) {
+        return Ok(existing);
+    }
+    cache.push((key, m.clone()));
+    if cache.len() > 8 {
+        cache.remove(0);
     }
     Ok(m)
 }
@@ -67,16 +76,21 @@ pub fn render_layer(data: &Scene3dData, w: u32, h: u32, ss: u32) -> Result<Color
 
 /// RGBA без предумножения → плитки слоя (пустые плитки не создаются).
 pub fn to_colormap(rgba: &[u8], w: u32, h: u32) -> ColorMap {
-    let mut m = ColorMap::new();
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let o = (y as usize * w as usize + x as usize) * 4;
-            if rgba[o + 3] != 0 {
-                m.set(x, y, paint_core::pixel::from_rgba8([rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]));
-            }
-        }
-    }
-    m
+    ColorMap::from_rgba_fn(w, h, |x, y| {
+        let i = (y * w as usize + x) * 4;
+        rgba[i..i + 4].try_into().unwrap()
+    })
+}
+
+/// Nearest-neighbour preview directly into layer tiles, without a full-size RGBA copy.
+pub fn preview_colormap(rgba: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> ColorMap {
+    if (sw, sh) == (w, h) { return to_colormap(rgba, w, h); }
+    let xs: Vec<_> = (0..w).map(|x| (x as u64 * sw as u64 / w as u64) as usize).collect();
+    let ys: Vec<_> = (0..h).map(|y| (y as u64 * sh as u64 / h as u64) as usize * sw as usize).collect();
+    ColorMap::from_rgba_fn(w, h, |x, y| {
+        let i = (ys[y] + xs[x]) * 4;
+        rgba[i..i + 4].try_into().unwrap()
+    })
 }
 
 /// Поставить камеру так, чтобы все предметы были видны целиком (вид чуть сбоку и сверху).
@@ -107,80 +121,37 @@ pub fn frame(scene: &mut Scene, models: &[Arc<Model>]) {
 /// Слой 3D из файла модели: главный файл и соседние (буферы, текстуры).
 pub fn new_layer_data(files: Vec<(String, Vec<u8>)>) -> Result<(Scene3dData, String), Error> {
     let name = files.first().map(|f| f.0.clone()).unwrap_or_default();
-    let asset = Asset3d { id: new_asset_id(), name: name.clone(), files };
+    let asset = Arc::new(Asset3d { id: new_asset_id(), name: name.clone(), files });
     let m = model_of(&asset)?;
     let mut scene = Scene::default();
     scene.objects.push(Object::new(asset.id));
     frame(&mut scene, std::slice::from_ref(&m));
-    Ok((Scene3dData { assets: vec![Arc::new(asset)], state: scene.to_text() }, name))
+    Ok((Scene3dData { assets: vec![asset], state: scene.to_text() }, name))
 }
 
 /// Расширения файлов моделей.
-pub const MODEL_EXTS: [&str; 7] = ["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"];
+pub const MODEL_EXTS: [&str; 9] = ["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae", "stl", "ply"];
 
-/// Прочитать модель с диска вместе с соседними файлами, на которые она ссылается (буферы и
-/// текстуры glTF, материалы и текстуры OBJ, текстуры FBX). Берутся только файлы из той же папки
-/// (у FBX — ещё из `<имя>.fbm` рядом, у PMX и COLLADA — и из подпапок по пути из файла), по имени.
-pub fn gather(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    const MAX: u64 = 2 << 30;
-    let read = |p: &std::path::Path| -> Option<Vec<u8>> {
-        let m = std::fs::metadata(p).ok()?;
-        (m.is_file() && m.len() <= MAX).then(|| std::fs::read(p).ok()).flatten()
-    };
-    let main = read(path).ok_or_else(|| Error(format!("не удалось прочитать {}", path.display())))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
-    let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let mut wanted: Vec<String> = Vec::new();
-    let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).trim().to_string();
-    if ext == "gltf" {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&main) {
-            for key in ["buffers", "images"] {
-                for item in v.get(key).and_then(|x| x.as_array()).into_iter().flatten() {
-                    if let Some(u) = item.get("uri").and_then(|u| u.as_str()).filter(|u| !u.starts_with("data:")) {
-                        wanted.push(base(u));
-                    }
-                }
+mod resources;
+pub use resources::gather;
+
+pub const MODEL_OUT: [&str; 8] = ["glb","obj","gltf","fbx","dae","pmx","ply","stl"];
+
+#[test]
+fn tiled_preview_matches_nearest_neighbour_at_odd_dimensions() {
+    let (sw, sh) = (411, 355);
+    let rgba: Vec<u8> = (0..sw * sh).flat_map(|i| {
+        let alpha = if i % sw < 130 { 0 } else { (i % 256) as u8 };
+        [i as u8, 8, 250, alpha]
+    }).collect();
+    for (w, h) in [(sw, sh), (823, 711)] {
+        let pixels = render::upscale(&rgba, sw, sh, w, h);
+        let mut reference = ColorMap::new();
+        for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] != 0 {
+                reference.set((i as u32 % w) as i32, (i as u32 / w) as i32, paint_core::pixel::from_rgba8(*p));
             }
         }
-    } else if ext == "dae" {
-        wanted.extend(collada::texture_files(&main).into_iter().filter(|p| !p.split('/').any(|c| c == "..") && !p.starts_with('/') && !p.contains(':')));
-    } else if ext == "pmx" {
-        // у PMX текстуры обычно в подпапках (`tex/кожа.png`): путь берётся целиком
-        wanted.extend(pmx::texture_files(&main).into_iter().filter(|p| !p.split('/').any(|c| c == "..") && !p.starts_with('/') && !p.contains(':')));
-    } else if ext == "fbx" {
-        wanted.extend(fbx::texture_files(&main).iter().map(|s| base(s)));
-    } else if ext == "obj" {
-        let text = String::from_utf8_lossy(&main);
-        for line in text.lines() {
-            if let Some(rest) = line.trim().strip_prefix("mtllib") {
-                wanted.extend(rest.split_whitespace().map(base));
-            }
-        }
+        assert!(preview_colormap(&rgba, sw, sh, w, h) == reference);
     }
-    let mut files = vec![(name, main)];
-    let mut i = 0;
-    while i < wanted.len() && files.len() < 200 {
-        let w = wanted[i].clone();
-        i += 1;
-        if w.is_empty() || files.iter().any(|(n, _)| n.eq_ignore_ascii_case(&w)) {
-            continue;
-        }
-        let fbm = dir.join(format!("{}.fbm", path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())).join(&w);
-        let Some(data) = read(&dir.join(&w)).or_else(|| (ext == "fbx").then(|| read(&fbm)).flatten()) else { continue };
-        // у модели файл ищется по имени без папок
-        let w = base(&w);
-        if w.to_lowercase().ends_with(".mtl") {
-            for line in String::from_utf8_lossy(&data).lines() {
-                let t = line.trim();
-                if t.starts_with("map_") || t.starts_with("bump") || t.starts_with("disp") {
-                    if let Some(last) = t.split_whitespace().last() {
-                        wanted.push(base(last));
-                    }
-                }
-            }
-        }
-        files.push((w, data));
-    }
-    Ok(files)
 }

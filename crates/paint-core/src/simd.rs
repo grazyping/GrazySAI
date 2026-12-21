@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn avx2_matches_scalar_bit_exact() {
+    fn normal_dispatch_matches_scalar_bit_exact() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         for case in 0..200 {
             let len = if case % 4 == 0 { 4096 } else { (rng.next() % 100) as usize + 1 };
@@ -271,18 +271,10 @@ mod tests {
                 v
             };
             let mut scalar_dst = mk();
-            let mut avx_dst = scalar_dst.clone();
+            let mut actual = scalar_dst.clone();
             composite_normal_scalar(&mut scalar_dst, &src, op);
-            #[cfg(target_arch = "x86_64")]
-            {
-                if is_x86_feature_detected!("avx2") {
-                    // SAFETY: буферы независимы, AVX2 проверен
-                    unsafe {
-                        composite_normal_avx2(&mut avx_dst, &src, op);
-                    }
-                }
-            }
-            assert_eq!(scalar_dst, avx_dst, "расхождение на кейсе {case} (len {len}, op {op})");
+            composite_normal(&mut actual, &src, op);
+            assert_eq!(scalar_dst, actual, "расхождение на кейсе {case} (len {len}, op {op})");
         }
     }
 
@@ -355,22 +347,15 @@ mod tests {
         }
         let dt_scalar = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         let mut dst2 = mk();
-        #[cfg(target_arch = "x86_64")]
-        let dt_avx2 = if is_x86_feature_detected!("avx2") {
-            let t0 = Instant::now();
-            for _ in 0..iters {
-                composite_mul_screen(&mut dst2, &src, 0.85, mode);
-            }
-            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
-        } else {
-            f64::NAN
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let dt_avx2 = f64::NAN;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            composite_mul_screen(&mut dst2, &src, 0.85, mode);
+        }
+        let dt_dispatch = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         assert_eq!(dst, dst2);
         println!(
-            "ядро Multiply 4096 px: скаляр {dt_scalar:.3} мс, avx2 {dt_avx2:.3} мс, ускорение {:.1}×",
-            dt_scalar / dt_avx2
+            "ядро Multiply 4096 px: скаляр {dt_scalar:.3} мс, выбранное ядро {dt_dispatch:.3} мс, ускорение {:.1}×",
+            dt_scalar / dt_dispatch
         );
     }
 
@@ -407,25 +392,15 @@ mod tests {
         }
         let dt_scalar = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         let mut dst2 = mk();
-        #[cfg(target_arch = "x86_64")]
-        let dt_avx2 = if is_x86_feature_detected!("avx2") {
-            let t0 = Instant::now();
-            for _ in 0..iters {
-                // SAFETY: буферы независимы, AVX2 проверен
-                unsafe {
-                    composite_normal_avx2(&mut dst2, &src, 0.85);
-                }
-            }
-            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
-        } else {
-            f64::NAN
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let dt_avx2 = f64::NAN;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            composite_normal(&mut dst2, &src, 0.85);
+        }
+        let dt_dispatch = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         assert_eq!(dst, dst2);
         println!(
-            "ядро Normal 4096 px: скаляр {dt_scalar:.3} мс, avx2 {dt_avx2:.3} мс, ускорение {:.1}×",
-            dt_scalar / dt_avx2
+            "ядро Normal 4096 px: скаляр {dt_scalar:.3} мс, выбранное ядро {dt_dispatch:.3} мс, ускорение {:.1}×",
+            dt_scalar / dt_dispatch
         );
     }
 }

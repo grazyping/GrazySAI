@@ -222,3 +222,197 @@ fn psd_exact_look_keeps_sai_modes() {
     assert!(plain > 4, "без точного вида разница должна быть видна: {plain}");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn folder_mask_survives_resave() {
+    use paint_formats::psd::{load, save_with, SaveOptions};
+    let dir = std::env::temp_dir().join(format!("grazysai-folder-mask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for big in [false, true] {
+        for deep in [false, true] {
+            let path = dir.join(if big { "group.psb" } else { "group.psd" });
+            let mut doc = Document::new(17, 11);
+            let mut ink = Layer::new("Ink");
+            ink.pixels.set(16, 10, from_rgba8([255, 0, 0, 255]));
+            let mut folder = Layer::folder("Group", vec![ink]);
+            folder.pass_through = big;
+            let mut hide = paint_core::tile::MaskMap::new();
+            hide.set(16, 10, 0x4000);
+            folder.mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+            doc.layers.push(folder);
+            for expected in [0x4000, 0x2000] {
+                doc.layers[1].mask.as_mut().unwrap().hide.set(16, 10, expected);
+                let before = doc.flatten();
+                save_with(&doc, &path, SaveOptions { big, deep, exact: false }).unwrap();
+                doc = load(&path).unwrap();
+                let group = &doc.layers[1];
+                assert_eq!(group.pass_through, big);
+                assert!(group.children.as_ref().unwrap()[0].mask.is_none());
+                let mask = &group.mask.as_ref().expect("missing group mask").hide;
+                assert!(mask.get(16, 10).abs_diff(expected) <= 65);
+                assert_eq!(mask.get(0, 0), 0);
+                assert!(before.iter().zip(doc.flatten()).all(|(a, b)| a.abs_diff(b) <= 1));
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resolution_survives_psd_and_psb_resave() {
+    use paint_formats::psd::{load, save_with, SaveOptions};
+    let dir = std::env::temp_dir().join(format!("grazysai-psd-dpi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for big in [false, true] {
+        for deep in [false, true] {
+            let path = dir.join(if big { "dpi.psb" } else { "dpi.psd" });
+            let mut doc = Document::new(17, 11);
+            for dpi in [300.0_f64, 150.5] {
+                let resolution = (dpi / 2.54 * 65536.0).round() as u32;
+                doc.resolution = resolution;
+                save_with(&doc, &path, SaveOptions { big, deep, exact: false }).unwrap();
+                doc = load(&path).unwrap();
+                assert_eq!(doc.resolution, resolution);
+                let raw = std::fs::read(&path).unwrap();
+                let pos = raw.windows(6).position(|w| w == b"8BIM\x03\xed").unwrap();
+                for offset in [12, 20] {
+                    let fixed = u32::from_be_bytes(raw[pos + offset..pos + offset + 4].try_into().unwrap());
+                    assert!(fixed.abs_diff((dpi * 65536.0) as u32) <= 1);
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exact_export_applies_ancestor_masks_once() {
+    use paint_formats::psd::{load, save_with, SaveOptions};
+    let mut doc = Document::new(4, 1);
+    let mut light = Layer::new("Glow");
+    light.mode = BlendMode::Shine;
+    for x in 0..4 {
+        doc.layers[0].pixels.set(x, 0, from_rgba8([40, 60, 80, 255]));
+        light.pixels.set(x, 0, from_rgba8([160, 120, 100, 255]));
+    }
+    let mut own_mask = paint_core::tile::MaskMap::new();
+    own_mask.set(0, 0, 0x2000);
+    light.mask = Some(paint_core::layer::LayerMask { hide: own_mask, flags: [1, 1, 1, 0] });
+    for x in [1, 2] {
+        let mut hide = paint_core::tile::MaskMap::new();
+        hide.set(x, 0, 0x2000);
+        hide.set(3, 0, 0x2000);
+        light = Layer::folder("Through", vec![light]);
+        light.mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+        light.pass_through = true;
+    }
+    doc.layers.push(light);
+    let before = doc.flatten();
+    assert_eq!([before[0], before[4], before[8], before[12]], [120, 120, 120, 80]);
+    let dir = std::env::temp_dir().join(format!("gs-exact-mask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sai = dir.join("source.sai2");
+    paint_formats::sai2_write::save(&doc, &sai).unwrap();
+    let source = paint_formats::sai2_doc::load(&sai).unwrap().document;
+    assert_eq!(source.flatten(), before);
+    for big in [false, true] {
+        for deep in [false, true] {
+            let path = dir.join(if big { "out.psb" } else { "out.psd" });
+            save_with(&doc, &path, SaveOptions { big, deep, exact: true }).unwrap();
+            let back = load(&path).unwrap();
+            let after = back.flatten();
+            assert!(before.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "big={big} deep={deep}: {before:?} -> {after:?}");
+            for group in [&back.layers[1], back.layer(&[1, 0]).unwrap()] {
+                assert!(group.pass_through && group.mask.is_some());
+            }
+        }
+    }
+    assert_eq!(doc.flatten(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exact_export_does_not_composite_translucent_backdrop_twice() {
+    use paint_formats::psd::{load, save_with, SaveOptions};
+    let mut doc = Document::new(5, 1);
+    let mut light = Layer::new("Light");
+    light.mode = BlendMode::Shine;
+    light.opacity = 0.5;
+    let mut hide = paint_core::tile::MaskMap::new();
+    hide.set(2, 0, 0x2000);
+    hide.set(3, 0, 0x4000);
+    light.mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+    for x in 0..5 {
+        doc.layers[0].pixels.set(x, 0, from_rgba8([60, 80, 100, if x == 0 { 0 } else { 128 }]));
+        light.pixels.set(x, 0, from_rgba8([90, 60, 30, 128]));
+    }
+    light.pixels.set(4, 0, from_rgba8([255, 255, 255, 128]));
+    doc.layers.push(light);
+    let dir = std::env::temp_dir().join(format!("gs-alpha-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for opacity in [0.5, 0.0] {
+        doc.layers[1].opacity = opacity;
+        let before = doc.flatten_clear();
+        for big in [false, true] {
+            for deep in [false, true] {
+                let path = dir.join(if big { "out.psb" } else { "out.psd" });
+                save_with(&doc, &path, SaveOptions { big, deep, exact: true }).unwrap();
+                let back = load(&path).unwrap();
+                let after = back.flatten_clear();
+                assert_eq!(back.layers.len(), 2);
+                for i in 0..5 {
+                    let a = i * 4 + 3;
+                    assert!(before[a].abs_diff(after[a]) <= 1, "alpha at {i}: {before:?} -> {after:?}");
+                }
+                assert!(before[..16].iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1));
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exact_export_preserves_clipping_chain_on_translucent_base() {
+    use paint_formats::psd::{load, save_with, SaveOptions};
+    let mut doc = Document::new(4, 1);
+    let mut base = Layer::new("Base");
+    base.opacity = 0.8;
+    base.mode = BlendMode::Multiply;
+    let mut tint = Layer::new("Tint");
+    tint.clipping = true;
+    let mut light = Layer::new("Light");
+    light.clipping = true;
+    light.mode = BlendMode::Shine;
+    light.opacity = 0.5;
+    let mut hide = paint_core::tile::MaskMap::new();
+    hide.set(2, 0, 0x2000);
+    base.mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+    for x in 0..4 {
+        doc.layers[0].pixels.set(x, 0, from_rgba8([110, 80, 200, 100]));
+        if x != 3 { base.pixels.set(x, 0, from_rgba8([100, 40, 120, 128])); }
+        tint.pixels.set(x, 0, from_rgba8([20, 120, 220, 64]));
+        light.pixels.set(x, 0, from_rgba8([255, 100, 60, 180]));
+    }
+    doc.layers.extend([base, tint, light]);
+    let before = doc.flatten_clear();
+    let dir = std::env::temp_dir().join(format!("gs-exact-clip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for big in [false, true] {
+        for deep in [false, true] {
+            let path = dir.join(if big { "out.psb" } else { "out.psd" });
+            save_with(&doc, &path, SaveOptions { big, deep, exact: true }).unwrap();
+            let mut back = load(&path).unwrap();
+            let after = back.flatten_clear();
+            assert!(before.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 1), "{before:?} -> {after:?}");
+            assert!(back.layers[2].clipping && back.layers[3].clipping);
+            assert!(back.layers[3].pixels.get(3, 0)[3] > 0);
+            let moved = back.layers[1].pixels.get(0, 0);
+            back.layers[1].pixels = Default::default();
+            assert_eq!(back.flatten_clear(), [110, 80, 200, 100].repeat(4));
+            back.layers[1].pixels.set(3, 0, moved);
+            assert_ne!(&back.flatten_clear()[12..], &[110, 80, 200, 100]);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

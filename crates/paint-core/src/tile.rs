@@ -134,6 +134,44 @@ impl<T: Copy + Default + Send + Sync> TileMap<T> {
 }
 
 pub type ColorMap = TileMap<Px>;
+impl TileMap<Px> {
+    /// Convert straight RGBA in independent tile rows. Transparent tiles stay sparse.
+    pub fn from_rgba_fn(w: u32, h: u32, pixel: impl Fn(usize, usize) -> [u8; 4] + Sync) -> Self {
+        let (w, h, side) = (w as usize, h as usize, TILE as usize);
+        let rows = h.div_ceil(side);
+        let jobs = crate::threads().min(12).min(rows).min((w * h).div_ceil(262144)).max(1);
+        let convert = |job: usize| {
+            let mut tiles = Vec::new();
+            for ty in (job..rows).step_by(jobs) {
+                let y0 = ty * side;
+                for x0 in (0..w).step_by(side) {
+                    let mut tile = None;
+                    for y in y0..(y0 + side).min(h) {
+                        for x in x0..(x0 + side).min(w) {
+                            let rgba = pixel(x, y);
+                            if rgba[3] != 0 {
+                                let dst = tile.get_or_insert_with(|| Tile::filled(CLEAR));
+                                dst.0[(y - y0) * side + x - x0] = crate::pixel::from_rgba8(rgba);
+                            }
+                        }
+                    }
+                    if let Some(tile) = tile {
+                        tiles.push((((x0 / side) as i32, ty as i32), tile));
+                    }
+                }
+            }
+            tiles
+        };
+        if jobs == 1 {
+            return Self { tiles: convert(0).into_iter().collect() };
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..jobs).map(|job| scope.spawn(move || convert(job))).collect();
+            Self { tiles: handles.into_iter().flat_map(|t| t.join().unwrap()).collect() }
+        })
+    }
+}
+
 pub type MaskMap = TileMap<u16>;
 
 pub const EMPTY_PX: Px = CLEAR;

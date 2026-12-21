@@ -9,6 +9,7 @@ paint-core = { path = "../paint-core" }
 paint-3d = { path = "../paint-3d" }
 glam = "0.34"
 ab_glyph = "0.2.32"
+base64 = "0.22"
 ttf-parser = "0.25.1"
 miniz_oxide = "0.8.9"
 rusqlite = { version = "0.39", features = ["bundled"] }
@@ -16,12 +17,13 @@ clipfile = { version = "1.2", features = ["raster"] }
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
 png = "0.17"
 gif = "0.14"
+roxmltree = "0.21.3"
 resvg = { version = "0.45.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
 fontdb = "0.24"
 
 [lints]

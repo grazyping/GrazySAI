@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Бумага слоя: имя текстуры и параметры, как в файле.
 #[derive(Clone, Debug)]
@@ -64,7 +64,7 @@ impl PaperTexture {
         if b.get(0..2)? != b"BM" || le32(b, 30)? != 0 && le32(b, 30)? != 3 {
             return None;
         }
-        let off = le32(b, 10)? as usize;
+        let off = usize::try_from(le32(b, 10)?).ok()?;
         let width = le32(b, 18)?;
         let h = le32(b, 22)?;
         let bits = le16(b, 28)?;
@@ -73,7 +73,9 @@ impl PaperTexture {
             return None;
         }
         let width = width as usize;
+        if !matches!(bits, 8 | 24 | 32) || off < 54 { return None; }
         let row = (width * bits as usize).div_ceil(32) * 4;
+        b.get(off..off.checked_add(row.checked_mul(height)?)?)?;
         let mut gray = vec![0u8; width * height];
         let lum = |r: u8, g: u8, bl: u8| ((r as u32 * 77 + g as u32 * 150 + bl as u32 * 29 + 128) >> 8) as u8;
         for y in 0..height {
@@ -319,12 +321,44 @@ pub fn apply(buf: &mut [[f32; 4]], vals: &[u8], strength: u16, fx: u8) {
     }
 }
 
+type Hairs = Arc<Vec<(f32, f32)>>;
+
+#[derive(Default)]
+struct Resources {
+    revision: u64,
+    textures: HashMap<String, ResolvedTexture>,
+    sets: HashMap<String, Vec<Arc<crate::stroke::Stamp>>>,
+    hairs: HashMap<String, Hairs>,
+}
+
+static CACHE: LazyLock<Mutex<Resources>> = LazyLock::new(Default::default);
+
+// Не держим блокировку при чтении с диска. Запоздалые результаты не попадают в новый кеш.
+fn reset_resources() {
+    let mut cache = CACHE.lock().unwrap();
+    *cache = Resources { revision: cache.revision.wrapping_add(1), ..Default::default() };
+}
+
+/// Сброс после изменения файлов в менеджере ресурсов.
+pub fn invalidate_resource(kind: &str, name: &str) {
+    let mut cache = CACHE.lock().unwrap();
+    cache.revision = cache.revision.wrapping_add(1);
+    match kind {
+        "tips" => {
+            cache.sets.remove(name);
+        }
+        "bristle" => { cache.hairs.remove(name); }
+        _ => { cache.textures.remove(&format!("{kind}/{name}")); }
+    }
+}
+
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 static USER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Своя папка программы (рядом с настройками): там лежат текстуры, взятые из кистей CSP.
 pub fn set_user_dir(dir: Option<PathBuf>) {
     *USER.lock().unwrap() = dir;
+    reset_resources();
 }
 
 /// Папка вида `kind` в своей папке программы, если она задана.
@@ -335,6 +369,7 @@ pub fn user_dir(kind: &str) -> Option<PathBuf> {
 /// Папка с текстурами, выбранная в программе (ищется первой).
 pub fn set_folder(dir: Option<PathBuf>) {
     *FOLDER.lock().unwrap() = dir;
+    reset_resources();
 }
 
 /// Папки, где искать текстуры вида `kind` (`papertex`, `brushtex`, `blotmap`). Выбранная в
@@ -374,31 +409,128 @@ fn dirs(kind: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Имена текстур бумаги (файлы `.bmp`) в первой найденной папке, по алфавиту.
+/// Ищем только варианты расширения, сохраняя регистр имени и приоритет каталога.
+pub fn bmp_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    image_path(dir, name, ["bmp", "BMP", "Bmp", "bMp", "bmP", "BMp", "BmP", "bMP"])
+}
+
+pub fn png_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    image_path(dir, name, ["png", "PNG", "Png", "pNg", "pnG", "PNg", "PnG", "pNG"])
+}
+
+fn image_path(dir: &Path, name: &str, extensions: [&str; 8]) -> Option<PathBuf> {
+    let mut path = dir.join(format!("{name}.{}", extensions[0]));
+    if path.is_file() { return Some(path); }
+    if !dir.is_dir() { return None; }
+    for ext in &extensions[1..] {
+        path.set_extension(ext);
+        if path.is_file() { return Some(path); }
+    }
+    None
+}
+
+/// Файлы, созданные при разборе одного набора. Совпавшие ресурсы сюда не попадают.
+#[derive(Default)]
+pub struct BrushImport {
+    created: Vec<PathBuf>,
+}
+
+impl BrushImport {
+    pub fn save_texture(&mut self, base: &str, bmp: &[u8]) -> std::io::Result<String> {
+        write_brush_texture(base, bmp, &mut self.created)
+    }
+
+    pub fn save_tips(&mut self, name: &str, cells: &[crate::stroke::Stamp]) -> Result<String, Box<dyn std::error::Error>> {
+        let dir = user_dir("tips").ok_or("нет папки настроек")?;
+        save_tips_in(&dir, name, cells, &mut self.created)
+    }
+
+    pub fn commit(mut self) {
+        self.created.clear();
+    }
+}
+
+impl Drop for BrushImport {
+    fn drop(&mut self) {
+        if self.created.is_empty() { return; }
+        for path in self.created.drain(..).rev() {
+            let _ = std::fs::remove_file(path);
+        }
+        reset_resources();
+    }
+}
+
+/// Сохраняет проверенный BMP под очищенным именем, не затеняя другие текстуры.
+pub fn save_brush_texture(base: &str, bmp: &[u8]) -> std::io::Result<String> {
+    write_brush_texture(base, bmp, &mut Vec::new())
+}
+
+fn write_brush_texture(base: &str, bmp: &[u8], created: &mut Vec<PathBuf>) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Write};
+    if base.is_empty() || base.contains(['/', '\\', ':']) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // Оставляем место для « (10000).bmp» даже при четырёхбайтных символах.
+    let mut base = base.replace("..", "__");
+    while base.len() > 243 {
+        base.pop();
+    }
+    let dir = user_dir("brushtex").ok_or(ErrorKind::NotFound)?;
+    std::fs::create_dir_all(&dir)?;
+    let earlier: Vec<_> = dirs("brushtex").into_iter().take_while(|d| d != &dir).collect();
+    for index in 1..=10000 {
+        let name = if index == 1 { base.to_owned() } else { format!("{base} ({index})") };
+        let file = format!("{name}.bmp");
+        if earlier.iter().any(|d| bmp_path(d, &name).is_some()) {
+            continue;
+        }
+        let path = dir.join(file);
+        if let Some(existing) = bmp_path(&dir, &name) {
+            if existing.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == bmp.len() as u64)
+                && std::fs::read(existing).is_ok_and(|data| data == bmp)
+            {
+                return Ok(name);
+            }
+            continue;
+        }
+        match std::fs::File::create_new(&path) {
+            Ok(mut out) => {
+                if let Err(err) = out.write_all(bmp).and_then(|_| out.flush()) {
+                    drop(out);
+                    let _ = std::fs::remove_file(path);
+                    return Err(err);
+                }
+                created.push(path);
+                return Ok(name);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Имена доступных текстур бумаги по алфавиту.
 pub fn names() -> Vec<String> {
     names_of("papertex")
 }
 
-/// Имена текстур вида `kind`: из первой найденной папки SAI и из своей папки программы, по алфавиту.
+/// Используем те же папки, что и при чтении, без повторов одного имени.
 pub fn names_of(kind: &str) -> Vec<String> {
-    let list = |d: &Path| -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
-        rd.flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let bmp = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp"));
-                bmp.then(|| p.file_stem()?.to_str().map(str::to_string)).flatten()
-            })
-            .collect()
-    };
-    let own = user_dir(kind);
-    let mut out = dirs(kind).iter().filter(|d| Some(*d) != own.as_ref()).map(|d| list(d)).find(|v| !v.is_empty()).unwrap_or_default();
-    for n in own.as_deref().map(list).unwrap_or_default() {
-        if !out.contains(&n) {
-            out.push(n);
+    let mut names = std::collections::BTreeSet::new();
+    for dir in dirs(kind) {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp")) && path.is_file() {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.insert(stem.to_owned());
+                }
+            }
         }
     }
-    out.sort_by_key(|n| n.to_lowercase());
+    let mut out: Vec<_> = names.into_iter().collect();
+    out.sort_by_cached_key(|n| n.to_lowercase());
     out
 }
 
@@ -407,67 +539,101 @@ pub fn texture(name: &str) -> Option<Arc<PaperTexture>> {
     texture_of("papertex", name)
 }
 
+#[derive(Clone)]
+struct ResolvedTexture {
+    texture: Arc<PaperTexture>,
+    user_file: bool,
+}
+
+/// Включаем в архив только пользовательскую текстуру, реально выбранную для мазка.
+pub fn brush_texture_for_export(name: &str) -> Option<Vec<u8>> {
+    let resolved = resolve_texture("brushtex", name)?;
+    resolved.user_file.then(|| resolved.texture.to_bmp())
+}
+
 /// Текстура вида `kind` по имени; прочитанные держатся в памяти, ненайденные ищутся снова в
 /// следующий раз (папку могли указать позже).
 pub fn texture_of(kind: &str, name: &str) -> Option<Arc<PaperTexture>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<PaperTexture>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    resolve_texture(kind, name).map(|resolved| resolved.texture)
+}
+
+fn resolve_texture(kind: &str, name: &str) -> Option<ResolvedTexture> {
     let key = format!("{kind}/{name}");
-    if let Some(t) = cache.lock().unwrap().get(&key) {
-        return Some(t.clone());
-    }
+    let revision = {
+        let cache = CACHE.lock().unwrap();
+        if let Some(t) = cache.textures.get(&key) {
+            return Some(t.clone());
+        }
+        cache.revision
+    };
+    let own = user_dir(kind);
     let found = dirs(kind).into_iter().find_map(|d| {
-        let bytes = std::fs::read(d.join(format!("{name}.bmp"))).ok()?;
-        PaperTexture::from_bmp(&bytes).map(Arc::new)
+        let bytes = std::fs::read(bmp_path(&d, name)?).ok()?;
+        let texture = Arc::new(PaperTexture::from_bmp(&bytes)?);
+        Some(ResolvedTexture { texture, user_file: own.as_ref() == Some(&d) })
     });
     if let Some(t) = &found {
-        cache.lock().unwrap().insert(key, t.clone());
+        let mut cache = CACHE.lock().unwrap();
+        if cache.revision == revision {
+            cache.textures.insert(key, t.clone());
+        }
     }
     found
 }
 
 /// Отпечаток-картинка по имени: `tips/<имя>.png` в своей папке программы (или рядом с SAI).
 pub fn stamp_of(name: &str) -> Option<Arc<crate::stroke::Stamp>> {
-    type Stamps = HashMap<String, Arc<crate::stroke::Stamp>>;
-    static CACHE: OnceLock<Mutex<Stamps>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(s) = cache.lock().unwrap().get(name) {
-        return Some(s.clone());
+    let (set, frame) = name.rsplit_once('.')
+        .and_then(|(b, k)| Some((b, k.parse::<usize>().ok()?.checked_sub(1)?)))
+        .unwrap_or((name, 0));
+    if let Some(frames) = CACHE.lock().unwrap().sets.get(set) {
+        return frames.get(frame).cloned();
     }
-    let found = dirs("tips").into_iter().find_map(|d| {
-        let (w, h, rgba) = crate::io::decode_png(&std::fs::read(d.join(format!("{name}.png"))).ok()?).ok()?;
-        // цветной (ARGB) — только с меткой рядом: `<имя набора>.argb`
-        let set = name.rsplit_once('.').filter(|(_, k)| k.parse::<u32>().is_ok()).map_or(name, |(b, _)| b);
-        Some(Arc::new(if d.join(format!("{set}.argb")).exists() {
-            crate::stroke::Stamp::from_rgba_color(w as usize, h as usize, &rgba)
-        } else {
-            crate::stroke::Stamp::from_rgba(w as usize, h as usize, &rgba)
-        }))
+    let (dir, first) = first_stamp(set)?;
+    if frame == 0 { return Some(first); }
+    read_stamp(&dir, set, frame)
+}
+
+fn first_stamp(set: &str) -> Option<(PathBuf, Arc<crate::stroke::Stamp>)> {
+    dirs("tips").into_iter().find_map(|dir| {
+        let first = read_stamp(&dir, set, 0)?;
+        Some((dir, first))
+    })
+}
+
+fn read_stamp(dir: &Path, set: &str, frame: usize) -> Option<Arc<crate::stroke::Stamp>> {
+    let name = if frame == 0 { set.to_owned() } else { format!("{set}.{}", frame + 1) };
+    let data = std::fs::read(png_path(dir, &name)?).ok()?;
+    let (w, h, rgba) = crate::io::decode_png(&data).ok()?;
+    // Старые и полностью цветные серии используют пустую метку.
+    let color = std::fs::read(dir.join(format!("{set}.argb"))).is_ok_and(|data| {
+        data.strip_prefix(b"frames:").is_none_or(|flags| flags.get(frame) == Some(&b'1'))
     });
-    if let Some(s) = &found {
-        cache.lock().unwrap().insert(name.to_string(), s.clone());
-    }
-    found
+    Some(Arc::new(if color {
+        crate::stroke::Stamp::from_rgba_color(w as usize, h as usize, &rgba)
+    } else {
+        crate::stroke::Stamp::from_rgba(w as usize, h as usize, &rgba)
+    }))
 }
 
 /// Все картинки отпечатка: `<имя>.png`, затем `<имя>.2.png`, `<имя>.3.png`… (набор, меняется по
 /// ходу мазка).
 pub fn stamps_of(name: &str) -> Vec<Arc<crate::stroke::Stamp>> {
-    type Sets = HashMap<String, Vec<Arc<crate::stroke::Stamp>>>;
-    static CACHE: OnceLock<Mutex<Sets>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(name) {
-        return v.clone();
-    }
-    let mut out: Vec<Arc<crate::stroke::Stamp>> = stamp_of(name).into_iter().collect();
-    if !out.is_empty() {
-        for i in 2.. {
-            match stamp_of(&format!("{name}.{i}")) {
-                Some(s) => out.push(s),
-                None => break,
-            }
+    let revision = {
+        let cache = CACHE.lock().unwrap();
+        if let Some(v) = cache.sets.get(name) {
+            return v.clone();
         }
-        cache.lock().unwrap().insert(name.to_string(), out.clone());
+        cache.revision
+    };
+    let Some((dir, first)) = first_stamp(name) else { return Vec::new() };
+    let mut out = vec![first];
+    while let Some(next) = read_stamp(&dir, name, out.len()) {
+        out.push(next);
+    }
+    let mut cache = CACHE.lock().unwrap();
+    if cache.revision == revision {
+        cache.sets.insert(name.to_string(), out.clone());
     }
     out
 }
@@ -479,7 +645,7 @@ pub fn tip_names() -> Vec<String> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) && p.is_file() {
                 if let Some(n) = p.file_stem().and_then(|n| n.to_str()) {
                     // «имя.2», «имя.3» — следующие картинки набора, не отдельные отпечатки
                     let cell = n.rsplit_once('.').is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
@@ -496,57 +662,100 @@ pub fn tip_names() -> Vec<String> {
 
 /// Сохранить набор картинок отпечатка (первая — `<имя>.png`, следующие — `<имя>.2.png`…).
 pub fn save_tips(name: &str, cells: &[crate::stroke::Stamp]) -> Result<String, Box<dyn std::error::Error>> {
-    let first = cells.first().ok_or("нет картинок")?;
-    let n = save_tip(name, first)?;
     let dir = user_dir("tips").ok_or("нет папки настроек")?;
-    for (i, s) in cells.iter().enumerate().skip(1) {
-        let rgba: Vec<u8> = s.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
-        crate::io::save_image(&dir.join(format!("{n}.{}.png", i + 1)), s.width as u32, s.height as u32, &rgba)?;
-    }
-    // лишние картинки прежнего набора с тем же именем
-    for i in cells.len() + 1.. {
-        if std::fs::remove_file(dir.join(format!("{n}.{i}.png"))).is_err() {
-            break;
-        }
-    }
-    Ok(n)
+    save_tips_in(&dir, name, cells, &mut Vec::new())
 }
 
-/// Сохранить отпечаток в свою папку программы (`tips/<имя>.png`: чёрное с прозрачностью) под
-/// свободным именем; возвращает имя.
+/// Одиночный отпечаток не должен подхватывать продолжение другого набора.
 pub fn save_tip(name: &str, s: &crate::stroke::Stamp) -> Result<String, Box<dyn std::error::Error>> {
-    let dir = user_dir("tips").ok_or("нет папки настроек")?;
-    std::fs::create_dir_all(&dir)?;
+    save_tips(name, std::slice::from_ref(s))
+}
+
+fn save_tips_in(dir: &Path, name: &str, cells: &[crate::stroke::Stamp], saved: &mut Vec<PathBuf>) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    if cells.is_empty() { return Err("нет картинок".into()); }
+    std::fs::create_dir_all(dir)?;
     let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
-    let clean = if clean.trim().is_empty() { "tip".to_string() } else { clean.trim().to_string() };
-    let rgba: Vec<u8> = s.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
-    let mut n = clean.clone();
-    let mut i = 2;
-    while dir.join(format!("{n}.png")).exists() {
-        // тот же отпечаток уже есть (повторный импорт) — он и берётся
-        let same = std::fs::read(dir.join(format!("{n}.png"))).ok().and_then(|d| crate::io::decode_png(&d).ok()).is_some_and(|(w, h, px)| (w as usize, h as usize) == (s.width, s.height) && px == rgba);
-        if same {
-            return Ok(n);
-        }
-        n = format!("{clean} {i}");
-        i += 1;
+    let mut base = if clean.trim().is_empty() { "tip".to_string() } else { clean.trim().to_string() };
+    // A numeric suffix after a dot is reserved for frames of another tip.
+    if base.rsplit_once('.').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        base.push('_');
     }
-    crate::io::save_image(&dir.join(format!("{n}.png")), s.width as u32, s.height as u32, &rgba)?;
-    Ok(n)
+    let marker = cells.iter().any(|s| s.color.is_some()).then(|| {
+        if cells.iter().all(|s| s.color.is_some()) {
+            return Vec::new();
+        }
+        let mut flags = b"frames:".to_vec();
+        flags.extend(cells.iter().map(|s| if s.color.is_some() { b'1' } else { b'0' }));
+        flags
+    });
+    let earlier: Vec<_> = dirs("tips").into_iter().take_while(|d| d != dir).collect();
+    for i in 1..=u32::MAX {
+        let n = if i == 1 { base.clone() } else { format!("{base} {i}") };
+        if earlier.iter().any(|d| png_path(d, &n).is_some()) { continue; }
+        let path = |k: usize| {
+            let stem = if k == 0 { n.clone() } else { format!("{n}.{}", k + 1) };
+            png_path(dir, &stem).unwrap_or_else(|| dir.join(format!("{stem}.png")))
+        };
+        let meta = dir.join(format!("{n}.argb"));
+        if path(cells.len()).try_exists()? { continue; }
+        if meta.try_exists()? {
+            if !path(0).try_exists()? || marker.is_none() || std::fs::read(&meta).ok() != marker { continue; }
+        } else if marker.is_some() && path(0).try_exists()? {
+            continue;
+        }
+        if path(0).try_exists()? {
+            let same = cells.iter().enumerate().all(|(k, s)| {
+                std::fs::read(path(k)).ok().and_then(|d| crate::io::decode_png(&d).ok())
+                    .is_some_and(|(w, h, px)| (w as usize, h as usize) == (s.width, s.height) && px == s.to_rgba())
+            });
+            if same { return Ok(n); }
+            continue;
+        }
+        // Never replace an orphaned frame. Publish the first image last.
+        if (1..cells.len()).any(|k| path(k).exists()) { continue; }
+        let mut created = Vec::new();
+        let save = || -> Result<(), Box<dyn std::error::Error>> {
+            if let Some(flags) = &marker {
+                let mut output = std::fs::File::create_new(&meta)?;
+                created.push(meta);
+                output.write_all(flags)?;
+            }
+            for (k, s) in cells.iter().enumerate().rev() {
+                let png = crate::io::encode_png(s.width as u32, s.height as u32, &s.to_rgba())?;
+                let file = path(k);
+                let mut output = std::fs::File::create_new(&file)?;
+                created.push(file);
+                output.write_all(&png)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = save() {
+            for file in created { let _ = std::fs::remove_file(file); }
+            return Err(error);
+        }
+        saved.extend(created);
+        return Ok(n);
+    }
+    Err("нет свободного имени".into())
 }
 
 /// Волоски щетины из папки `bristle` (BMP 63×63, 24 или 32 бита, как проверяет SAI 2017):
 /// каждый чёрный пиксель — волосок, не больше 63. Координаты — (x − 31, y − 31) / 31, y вниз.
 pub fn bristle_of(name: &str) -> Option<Arc<Vec<(f32, f32)>>> {
-    type Hairs = Arc<Vec<(f32, f32)>>;
-    static CACHE: OnceLock<Mutex<HashMap<String, Hairs>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(h) = cache.lock().unwrap().get(name) {
-        return Some(h.clone());
-    }
-    let found = dirs("bristle").into_iter().find_map(|d| hairs_from_bmp(&std::fs::read(d.join(format!("{name}.bmp"))).ok()?)).map(Arc::new);
+    let revision = {
+        let cache = CACHE.lock().unwrap();
+        if let Some(h) = cache.hairs.get(name) {
+            return Some(h.clone());
+        }
+        cache.revision
+    };
+    let found = dirs("bristle").into_iter().find_map(|d| hairs_from_bmp(&std::fs::read(bmp_path(&d, name)?).ok()?)).map(Arc::new);
     if let Some(h) = &found {
-        cache.lock().unwrap().insert(name.to_string(), h.clone());
+        let mut cache = CACHE.lock().unwrap();
+        if cache.revision == revision {
+            cache.hairs.insert(name.to_string(), h.clone());
+        }
     }
     found
 }
@@ -583,6 +792,55 @@ pub fn hairs_from_bmp(d: &[u8]) -> Option<Vec<(f32, f32)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tip_sequences_compare_every_frame_and_keep_older_files() {
+        let root = std::env::temp_dir().join(format!("gs-tip-sequences-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("tips");
+        let save = |name: &str, alpha: &[u8]| {
+            let cells: Vec<_> = alpha.iter().map(|&a| crate::stroke::Stamp {
+                width: 1, height: 1, alpha: vec![a], color: None,
+            }).collect();
+            save_tips_in(&dir, name, &cells, &mut Vec::new()).unwrap()
+        };
+        let first = save("Ink", &[50, 100, 150]);
+        let second = save("Ink", &[50, 200]);
+        let single = save("Ink", &[50]);
+        assert_eq!(save("Ink", &[50, 100, 150]), first);
+        assert_eq!(save("Ink", &[50, 200]), second);
+        assert_eq!(save("Ink", &[50]), single);
+        assert_ne!(save("Ink.2", &[100]), "Ink.2");
+        std::fs::write(dir.join("Orphan.2.png"), b"keep").unwrap();
+        assert_ne!(save("Orphan", &[50, 200]), "Orphan");
+        assert_eq!(std::fs::read(dir.join("Orphan.2.png")).unwrap(), b"keep");
+        std::fs::write(dir.join("Color.argb"), b"").unwrap();
+        assert_ne!(save("Color", &[50]), "Color");
+        assert_ne!(first, second);
+        assert_ne!(first, single);
+        assert_ne!(single, second);
+        let read = |file: &str| crate::io::decode_png(&std::fs::read(dir.join(file)).unwrap()).unwrap().2[3];
+        assert_eq!(read(&format!("{first}.2.png")), 100);
+        assert_eq!(read(&format!("{first}.3.png")), 150);
+        assert_eq!(read(&format!("{second}.2.png")), 200);
+        assert!(!dir.join(format!("{single}.2.png")).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_tip_sequence_removes_only_its_own_frames() {
+        let dir = std::env::temp_dir().join(format!("gs-tip-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Ink.png"), b"old").unwrap();
+        let cells = [
+            crate::stroke::Stamp { width: 0, height: 1, alpha: vec![], color: None },
+            crate::stroke::Stamp { width: 1, height: 1, alpha: vec![128], color: Some(vec![[1, 2, 3]]) },
+        ];
+        assert!(save_tips_in(&dir, "Ink", &cells, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.join("Ink.png")).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn gray_bmp_round_trip() {
         let t = super::PaperTexture { width: 3, height: 2, gray: vec![0, 10, 20, 200, 254, 255] };
@@ -649,4 +907,34 @@ mod tests {
         // прозрачное не трогается
         assert_eq!(apply_q14([0; 4], 0, 100), [0; 4]);
     }
+}
+
+#[test]
+fn texture_listing_matches_search_order_and_extension_case() {
+    let root = std::env::temp_dir().join(format!("gs-bmp-case-{}", std::process::id()));
+    let folder = root.join("SAI");
+    let nested = folder.join("papertex");
+    let user = root.join("user");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(user.join("papertex")).unwrap();
+    let write = |dir: &Path, name: &str, value| {
+        let tex = PaperTexture { width: 1, height: 1, gray: vec![value] };
+        std::fs::write(dir.join(name), tex.to_bmp()).unwrap();
+    };
+    write(&folder, "TestLinen.BMP", 42);
+    write(&nested, "TestLinen.bmp", 66);
+    write(&nested, "TestSilk.BmP", 77);
+    write(&user.join("papertex"), "TestCanvas.bmp", 99);
+    std::fs::create_dir(folder.join("TestDirectory.bmp")).unwrap();
+    set_folder(Some(folder));
+    set_user_dir(Some(user));
+    let list = names();
+    let values = ["TestLinen", "TestSilk", "TestCanvas"].map(|n| texture(n).map(|t| t.gray[0]));
+    set_folder(None);
+    set_user_dir(None);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(values, [Some(42), Some(77), Some(99)]);
+    assert_eq!(list.iter().filter(|n| *n == "TestLinen").count(), 1);
+    assert!(list.iter().any(|n| n == "TestSilk"));
+    assert!(!list.iter().any(|n| n == "TestDirectory"));
 }

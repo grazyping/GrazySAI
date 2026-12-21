@@ -138,9 +138,11 @@ impl AnimTrack {
     /// Соседние cel для Onion skin: `n` предыдущих и `m` следующих меток с cel (ближние
     /// первыми), без cel текущего кадра.
     pub fn neighbours(&self, f: u32, n: usize, m: usize) -> (Vec<&str>, Vec<&str>) {
-        let cur = self.key_at(f).map(|(k, _)| k);
-        let before = self.keys.range(..cur.unwrap_or(0)).rev().filter(|(_, v)| !v.is_empty()).map(|(_, v)| v.as_str()).take(if cur.is_some() { n } else { 0 }).collect();
-        let after = self.keys.range(f + 1..).filter(|(_, v)| !v.is_empty()).map(|(_, v)| v.as_str()).take(m).collect();
+        use std::ops::Bound::{Excluded, Unbounded};
+        let current = self.cel_at(f);
+        let other = |v: &&String| !v.is_empty() && Some(v.as_str()) != current;
+        let before = self.keys.range(..f).rev().map(|(_, v)| v).filter(other).take(n).map(String::as_str).collect();
+        let after = self.keys.range((Excluded(f), Unbounded)).map(|(_, v)| v).filter(other).take(m).map(String::as_str).collect();
         (before, after)
     }
 
@@ -175,6 +177,13 @@ impl AnimTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onion_skin_skips_repeated_current_cel_and_handles_last_frame() {
+        let t = AnimTrack::from_text("key 0 A\nkey 1 B\nkey 3 B\nkey 5 B\nkey 6 C\n");
+        assert_eq!(t.neighbours(4, 1, 1), (vec!["A"], vec!["C"]));
+        assert_eq!(t.neighbours(u32::MAX, 1, 1), (vec!["B"], vec![]));
+    }
 
     #[test]
     fn cels_hold_until_next_key() {

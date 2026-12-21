@@ -1,6 +1,7 @@
 //! Запись процесса рисования: включение, перенос рядом с файлом при сохранении, окно выгрузки
 //! (без выбранных слоёв, с водяным знаком и паролем). Устройство записи — `paint_formats::record`.
 
+use crate::FittedWindow as _;
 use crate::i18n::{tr, trf};
 use crate::{files, settings, MenuScrollExt, PaintApp};
 use eframe::egui;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 /// Окно «Выгрузить запись».
 pub struct ExportDialog {
+    owner: u64,
     rec: PathBuf,
     info: record::Info,
     exclude: HashSet<u64>,
@@ -198,7 +200,11 @@ impl PaintApp {
                     self.status = trf("Не удалось выгрузить запись: {0}", &[&e]);
                     self.rec_job = None;
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.rec_job = None;
+                    self.status = trf("Не удалось выгрузить запись: {0}", &[&std::io::ErrorKind::BrokenPipe]);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
                     let p = job.progress.load(Ordering::Relaxed) as f32 / 10.0;
                     self.status = trf("Выгрузка записи: {0} %", &[&format!("{p:.0}")]);
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -234,13 +240,20 @@ impl PaintApp {
         });
     }
 
+    fn record_picker_pending(&self) -> bool {
+        self.file_dialog.as_ref().is_some_and(|r| matches!(r.pending.ask, files::Ask::RecordExport(_)))
+            || matches!(self.confirm_write, Some((crate::ConfirmWrite::Canvas(_, files::Ask::RecordExport(_)), _)))
+    }
+
     fn open_record_export(&mut self, rec: PathBuf) {
+        if self.record_picker_pending() || self.rec_job.is_some() { return; }
         if let Some(r) = self.rec.as_mut() {
             r.capture(&mut self.doc);
         }
         match record::info(&rec) {
             Ok(info) => {
                 self.rec_export = Some(ExportDialog {
+                    owner: self.canvas.id,
                     rec,
                     info,
                     exclude: HashSet::new(),
@@ -258,10 +271,16 @@ impl PaintApp {
     }
 
     pub(crate) fn record_export_window(&mut self, ctx: &egui::Context) {
+        if self.rec_export.is_none() || self.record_picker_pending() { return; }
+        if self.rec_export.as_ref().is_some_and(|d| d.owner != self.canvas.id) {
+            self.rec_export = None;
+            self.status = tr("Отмена").to_string();
+            return;
+        }
         let Some(d) = self.rec_export.as_mut() else { return };
         let mut open = true;
         let mut go = false;
-        egui::Window::new(tr("Выгрузить запись процесса")).open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new(tr("Выгрузить запись процесса")).open(&mut open).resizable(false).show_fitted(ctx, |ui| {
             let secs = d.info.last_ms.saturating_sub(d.info.first_ms) / 1000;
             ui.label(trf("Шагов: {0}, время записи: {1}, файл: {2}", &[&d.info.frames, &format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), &size_text(d.info.bytes)]));
             ui.separator();
@@ -303,7 +322,7 @@ impl PaintApp {
         if !open {
             self.rec_export = None;
         }
-        if go {
+        if go && open {
             let zip = self.rec_export.as_ref().is_some_and(|d| !d.password.is_empty());
             let path = self.record_export_default(zip);
             if !self.native_dialog(files::Ask::RecordExport(zip), &path) {
@@ -320,8 +339,19 @@ impl PaintApp {
         }
     }
 
+    fn record_export_matches(&self) -> bool {
+        self.rec_export.as_ref().is_some_and(|d|
+            d.owner == self.canvas.id && self.record_file().as_ref() == Some(&d.rec))
+    }
+
     /// Выгрузить в `out` в своём потоке; окно закрывается.
-    pub(crate) fn run_record_export(&mut self, out: PathBuf) {
+    pub(crate) fn run_record_export(&mut self, out: PathBuf, zip: bool) {
+        if self.rec_job.is_some() || !self.record_export_matches()
+            || self.rec_export.as_ref().is_some_and(|d| zip == d.password.is_empty())
+        {
+            self.status = tr("Отмена").to_string();
+            return;
+        }
         let Some(d) = self.rec_export.take() else { return };
         let opts = record::Export {
             exclude: d.exclude,
@@ -355,6 +385,59 @@ impl PaintApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_settings_do_not_follow_another_canvas() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.new_canvas(32, 32);
+        let dir = std::env::temp_dir().join(format!("gs-owner-rec-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        app.file = Some(dir.join("first.sai2"));
+        app.start_recording();
+        app.stop_recording_by(true);
+        let rec = app.record_file().unwrap();
+        app.open_record_export(rec.clone());
+        assert!(app.rec_export.is_some());
+        app.new_canvas(24, 24);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| app.record_export_window(ctx));
+        let stale = app.rec_export.is_some();
+        app.switch_view(0);
+        app.open_record_export(rec);
+        let out = dir.join("unexpected.zip");
+        app.complete_write(app.canvas.id, files::Ask::RecordExport(true), out.clone());
+        assert!(app.rec_job.is_none() && !out.exists());
+        app.track_dialog(files::test_reply(files::Ask::RecordExport(false), None));
+        app.poll_file_dialog();
+        assert!(app.rec_job.is_none() && app.rec_export.is_some());
+        let owner = app.canvas.id;
+        let png = dir.join("first.png");
+        app.track_dialog(files::test_reply(files::Ask::RecordExport(false), Some(png.clone())));
+        app.switch_view(1);
+        let _ = ctx.run(Default::default(), |ctx| app.record_export_window(ctx));
+        app.poll_file_dialog();
+        assert_eq!(app.canvas.id, owner);
+        let job = app.rec_job.take().unwrap();
+        job.done.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+        assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!stale);
+    }
+
+    #[test]
+    fn disconnected_export_does_not_keep_editor_busy() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        let (tx, done) = channel();
+        app.rec_job = Some(Job { progress: Arc::new(AtomicU32::new(0)), done, saf_path: None });
+        let ctx = egui::Context::default();
+        app.recording_tick(&ctx);
+        assert!(app.rec_job.is_some());
+        drop(tx);
+        app.recording_tick(&ctx);
+        assert!(app.rec_job.is_none());
+        assert!(!app.status.is_empty());
+    }
 
     #[test]
     fn unsaved_drawings_have_distinct_recordings() {

@@ -11,24 +11,32 @@ use std::path::PathBuf;
 /// Настройки — тот же текст `ключ=значение`, что у файла кисти (`paint_brush::Kv`).
 pub type Settings = paint_brush::Kv;
 
-/// Чтение и запись файла настроек.
+/// Чтение файла настроек.
 pub trait SettingsFile: Sized {
     fn load() -> Self;
-    fn save(&self);
 }
 
 impl SettingsFile for Settings {
     fn load() -> Self {
         file().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Self::default, |t| Self::from_text(&t))
     }
+}
 
-    fn save(&self) {
-        let Some(path) = file() else { return };
+/// Merge only with a readable file. A transient read error must never reset unrelated keys.
+pub fn update(edit: impl FnOnce(Settings) -> Settings) -> Result<(), String> {
+    let Some(path) = file() else { return Ok(()) };
+    let write = || -> std::io::Result<()> {
+        let previous = match std::fs::read_to_string(&path) {
+            Ok(text) => Settings::from_text(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e),
+        };
         if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
+            std::fs::create_dir_all(d)?;
         }
-        let _ = paint_core::io::write_atomic(&path, self.to_text().as_bytes());
-    }
+        paint_core::io::write_atomic(&path, edit(previous).to_text().as_bytes())
+    };
+    write().map_err(|e| super::trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]))
 }
 
 /// Папка настроек и восстановления (`None` — настройки выключены).
@@ -44,7 +52,9 @@ pub fn dir() -> Option<PathBuf> {
     if std::env::var_os("PAINT_VIRTUAL_PEN").is_some() {
         return None;
     }
-    let base = if cfg!(windows) {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
@@ -62,10 +72,18 @@ pub fn dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub static TEST_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 fn file() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
+    TEST_FILE.with(|p| p.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn file() -> Option<PathBuf> {
     match std::env::var("PAINT_SETTINGS") {
         Ok(v) if v == "off" => None,
         Ok(v) => Some(PathBuf::from(v)),

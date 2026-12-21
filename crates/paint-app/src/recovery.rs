@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 pub struct Canvas {
     pub id: u64,
+    pub deferred: bool,
+    pub restored: bool,
     pub slot: Option<Arc<Slot>>,
 }
 
@@ -19,6 +21,8 @@ impl Default for Canvas {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             slot: None,
+            deferred: false,
+            restored: false,
         }
     }
 }
@@ -26,6 +30,8 @@ impl Default for Canvas {
 impl Canvas {
     // Только после сохранения, явного закрытия или штатного выхода.
     pub fn clear(&mut self) {
+        self.deferred = false;
+        self.restored = false;
         if let Some(slot) = self.slot.take() {
             slot.discard();
         }

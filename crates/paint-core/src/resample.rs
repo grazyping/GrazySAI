@@ -67,7 +67,7 @@ impl Mode {
     }
 
     /// Таблица, как у образца: 512 значений с шагом 1/64, `table[i]` — ядро в (i − 256)/64.
-    fn table(self) -> Vec<f32> {
+    pub(crate) fn table(self) -> Vec<f32> {
         (0..512).map(|i| self.kernel((i as f64 - 256.0) / 64.0) as f32).collect()
     }
 }
@@ -112,6 +112,195 @@ fn taps(mode: Mode, table: &[f32], i: usize, src: usize, dst: usize) -> Vec<(usi
         .collect()
 }
 
+type Tap = (usize, f64, bool);
+
+fn filtered(tx: &[Tap], ty: &[Tap], cross: bool, get: impl Fn(usize, usize) -> [f32; 4]) -> [f32; 4] {
+    let mut acc = [0f64; 4];
+    let mut total = 0f64;
+    for &(sy, wy, ny) in ty {
+        for &(sx, wx, nx) in tx {
+            if cross && !(nx || ny) {
+                continue; // угол окна образец не берёт
+            }
+            let w = wx * wy;
+            let p = get(sx, sy);
+            for c in 0..4 {
+                acc[c] += p[c] as f64 * w;
+            }
+            total += w;
+        }
+    }
+    normalized(acc, total)
+}
+
+fn normalized(acc: [f64; 4], total: f64) -> [f32; 4] {
+    let k = if total != 0.0 { 1.0 / total } else { 0.0 };
+    let a = (acc[3] * k).clamp(0.0, 1.0) as f32;
+    [
+        ((acc[0] * k) as f32).clamp(0.0, a),
+        ((acc[1] * k) as f32).clamp(0.0, a),
+        ((acc[2] * k) as f32).clamp(0.0, a),
+        a,
+    ]
+}
+
+use crate::tile::{TILE, TileMap};
+const SIDE: usize = TILE as usize;
+
+struct Axis {
+    weights: Vec<Vec<Tap>>,
+    // Для каждой исходной плитки — затронутые выходные плитки.
+    targets: Vec<Vec<usize>>,
+}
+
+impl Axis {
+    fn new(src: usize, dst: usize, mode: Mode, table: &[f32]) -> Self {
+        let mut targets = vec![Vec::new(); src.div_ceil(SIDE)];
+        let weights = (0..dst).map(|i| {
+            let row = taps(mode, table, i, src, dst);
+            for &(j, _, _) in &row {
+                let list = &mut targets[j / SIDE];
+                if list.last() != Some(&(i / SIDE)) {
+                    list.push(i / SIDE);
+                }
+            }
+            row
+        }).collect();
+        Self { weights, targets }
+    }
+
+    fn window(&self, tile: usize) -> (&[Vec<Tap>], usize, usize) {
+        let start = tile * SIDE;
+        let rows = &self.weights[start..(start + SIDE).min(self.weights.len())];
+        let lo = rows[0][0].0;
+        let hi = rows.last().unwrap().last().unwrap().0;
+        (rows, lo, hi - lo + 1)
+    }
+}
+
+// Окно сильного уменьшения. Вес пустых плиток участвует в нормировке,
+// но их пиксели не нужно читать. Повторения крайнего пикселя суммируем
+// отдельно для ближней и дальней частей ядра.
+struct Footprint {
+    blocks: Vec<(i32, Vec<Tap>)>,
+    near: f64,
+    far: f64,
+}
+
+impl Footprint {
+    fn new(row: &[Tap]) -> Self {
+        let mut near = 0.;
+        let mut far = 0.;
+        let mut blocks = Vec::new();
+        for chunk in row.chunk_by(|a, b| a.0 / SIDE == b.0 / SIDE) {
+            let mut taps: Vec<Tap> = Vec::new();
+            for &(index, weight, close) in chunk {
+                if close { near += weight; } else { far += weight; }
+                let i = index % SIDE;
+                if let Some(last) = taps.last_mut().filter(|v| v.0 == i && v.2 == close) {
+                    last.1 += weight;
+                } else {
+                    taps.push((i, weight, close));
+                }
+            }
+            blocks.push(((chunk[0].0 / SIDE) as i32, taps));
+        }
+        Self { blocks, near, far }
+    }
+
+    fn sample<T: Copy + Default>(&self, y: &Self, cross: bool, src: &TileMap<T>,
+        decode: &impl Fn(T) -> [f32; 4]) -> [f32; 4] {
+        let mut acc = [0.; 4];
+        for (ty, ys) in &y.blocks {
+            for (tx, xs) in &self.blocks {
+                let Some(tile) = src.tiles.get(&(*tx, *ty)) else { continue };
+                for &(sy, wy, ny) in ys {
+                    for &(sx, wx, nx) in xs {
+                        if cross && !(nx || ny) { continue; }
+                        let p = decode(tile.0[sy * SIDE + sx]);
+                        let w = wx * wy;
+                        for c in 0..4 {
+                            acc[c] += p[c] as f64 * w;
+                        }
+                    }
+                }
+            }
+        }
+        let total = if cross {
+            self.near * (y.near + y.far) + self.far * y.near
+        } else {
+            (self.near + self.far) * (y.near + y.far)
+        };
+        normalized(acc, total)
+    }
+}
+
+pub(crate) struct TileResize {
+    x: Axis,
+    y: Axis,
+    cross: bool,
+}
+
+impl TileResize {
+    pub(crate) fn new(w: u32, h: u32, nw: u32, nh: u32, mode: Mode) -> Self {
+        let table = mode.table();
+        Self {
+            x: Axis::new(w as usize, nw as usize, mode, &table),
+            y: Axis::new(h as usize, nh as usize, mode, &table),
+            cross: matches!(mode, Mode::Bicubic | Mode::Lanczos2),
+        }
+    }
+
+    pub(crate) fn apply<T: Copy + Default + PartialEq>(&self, src: &TileMap<T>,
+        decode: impl Fn(T) -> [f32; 4], encode: impl Fn([f32; 4]) -> T) -> TileMap<T> {
+        let mut active = std::collections::HashSet::new();
+        for &(x, y) in src.tiles.keys() {
+            let Some(xs) = self.x.targets.get(x as usize) else { continue };
+            let Some(ys) = self.y.targets.get(y as usize) else { continue };
+            for &ty in ys {
+                for &tx in xs {
+                    active.insert((tx, ty));
+                }
+            }
+        }
+        let mut out = TileMap::new();
+        let mut buf = Vec::new();
+        let mut decoded = Vec::new();
+        for (tx, ty) in active {
+            let (xs, x0, w) = self.x.window(tx);
+            let (ys, y0, h) = self.y.window(ty);
+            // При сильном уменьшении даже одна выходная плитка может охватить весь холст.
+            let cached = w.saturating_mul(h) <= 256 * 256;
+            if cached {
+                buf.resize(w * h, T::default());
+                src.read_rect_into(x0 as i32, y0 as i32, w, h, &mut buf);
+                decoded.clear();
+                decoded.extend(buf.iter().copied().map(&decode));
+            }
+            let footprints = |rows: &[Vec<Tap>]| rows.iter().map(|r| Footprint::new(r)).collect::<Vec<_>>();
+            let sparse = (!cached).then(|| (footprints(xs), footprints(ys)));
+            let mut tile = None;
+            for (y, wy) in ys.iter().enumerate() {
+                for (x, wx) in xs.iter().enumerate() {
+                    let value = encode(if let Some((fx, fy)) = &sparse {
+                        fx[x].sample(&fy[y], self.cross, src, &decode)
+                    } else {
+                        filtered(wx, wy, self.cross, |sx, sy| decoded[(sy - y0) * w + sx - x0])
+                    });
+                    if value != T::default() {
+                        let t = tile.get_or_insert_with(|| crate::tile::Tile::filled(T::default()));
+                        t.0[y * SIDE + x] = value;
+                    }
+                }
+            }
+            if let Some(t) = tile {
+                out.tiles.insert((tx as i32, ty as i32), t);
+            }
+        }
+        out
+    }
+}
+
 /// Изменить размер изображения (RGBA, предумноженный, 0..=1).
 pub fn resize(src: &[[f32; 4]], sw: usize, sh: usize, dw: usize, dh: usize, mode: Mode) -> Vec<[f32; 4]> {
     let table = mode.table();
@@ -121,29 +310,7 @@ pub fn resize(src: &[[f32; 4]], sw: usize, sh: usize, dw: usize, dh: usize, mode
     let mut out = vec![[0f32; 4]; dw * dh];
     for (y, ty) in yt.iter().enumerate() {
         for (x, tx) in xt.iter().enumerate() {
-            let mut acc = [0f64; 4];
-            let mut total = 0f64;
-            for &(sy, wy, ny) in ty {
-                for &(sx, wx, nx) in tx {
-                    if cross && !(nx || ny) {
-                        continue; // угол окна образец не берёт
-                    }
-                    let w = wx * wy;
-                    let p = src[sy * sw + sx];
-                    for c in 0..4 {
-                        acc[c] += p[c] as f64 * w;
-                    }
-                    total += w;
-                }
-            }
-            let k = if total != 0.0 { 1.0 / total } else { 0.0 };
-            let a = (acc[3] * k).clamp(0.0, 1.0) as f32;
-            out[y * dw + x] = [
-                ((acc[0] * k) as f32).clamp(0.0, a),
-                ((acc[1] * k) as f32).clamp(0.0, a),
-                ((acc[2] * k) as f32).clamp(0.0, a),
-                a,
-            ];
+            out[y * dw + x] = filtered(tx, ty, cross, |sx, sy| src[sy * sw + sx]);
         }
     }
     out
@@ -189,7 +356,7 @@ pub fn sample_map(src: &[[f32; 4]], sw: usize, sh: usize, ox: i32, oy: i32, dw: 
 /// Одна точка `sample_map`.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
 #[inline]
-fn sample_one(o: &mut [f32; 4], px: i32, py: i32, sw: usize, sh: usize, mode: Mode, cross: bool, table: &[f32], map: &impl Fn(f64, f64) -> Option<(f64, f64)>, get: &impl Fn(isize, isize) -> [f32; 4]) {
+pub(crate) fn sample_one(o: &mut [f32; 4], px: i32, py: i32, sw: usize, sh: usize, mode: Mode, cross: bool, table: &[f32], map: &impl Fn(f64, f64) -> Option<(f64, f64)>, get: &impl Fn(isize, isize) -> [f32; 4]) {
     {
         {
             let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);

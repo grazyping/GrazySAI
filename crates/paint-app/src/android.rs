@@ -21,6 +21,7 @@ thread_local! {
     static CORNERS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
     static CORNER_TRIES: Cell<u8> = const { Cell::new(0) };
     static INSETS: Cell<Option<[u32; 4]>> = const { Cell::new(None) };
+    static INSET_CHECK: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static INSET_TRIES: Cell<u8> = const { Cell::new(0) };
     static TOUCH_DEVICES: RefCell<Option<HashMap<u64, TouchSource>>> = const { RefCell::new(None) };
 }
@@ -97,16 +98,23 @@ pub fn corner_radii() -> [u32; 4] {
 /// для edge-to-edge (windowFullscreen + shortEdges): панели не должны уходить под системные
 /// бары. Кэшируется как `corner_radii`; при смене ориентации кэш сбрасывает `update_safe_corners`.
 pub fn system_insets() -> [u32; 4] {
-    if let Some(r) = INSETS.with(|c| c.get()) {
-        return r;
+    // При развороте на 180° размеры окна не меняются, а навигация
+    // переходит на другой край. Проверяем только при отрисовке, без таймера.
+    let cached = INSETS.with(|c| c.get());
+    if let Some(r) = cached {
+        if INSET_CHECK.with(|c| c.get().is_some_and(|t| t.elapsed().as_millis() < 400)) {
+            return r;
+        }
     }
+    INSET_CHECK.with(|c| c.set(Some(std::time::Instant::now())));
     let Some(app) = APP.with(|a| a.borrow().clone()) else { return [0; 4] };
     match read_system_insets(&app) {
         Ok(Some(r)) => {
             INSETS.with(|c| c.set(Some(r)));
-            note(&format!("insets_px={r:?}"));
+            if cached != Some(r) { note(&format!("insets_px={r:?}")); }
             r
         }
+        Ok(None) if cached.is_some() => cached.unwrap_or_default(),
         Ok(None) => {
             // WindowInsets ещё не готовы: окно появляется после android_main. Пробуем
             // ограниченное число кадров, потом считаем, что баров нет.
@@ -121,9 +129,10 @@ pub fn system_insets() -> [u32; 4] {
             [0; 4]
         }
         Err(e) => {
-            note(&format!("insets: {e}"));
-            INSETS.with(|c| c.set(Some([0; 4])));
-            [0; 4]
+            if cached.is_none() { note(&format!("insets: {e}")); }
+            let last = cached.unwrap_or_default();
+            INSETS.with(|c| c.set(Some(last)));
+            last
         }
     }
 }

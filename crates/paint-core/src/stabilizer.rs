@@ -39,7 +39,7 @@ impl Level {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Avg {
     x: f32,
     y: f32,
@@ -62,18 +62,19 @@ impl Ring {
     }
 
     fn push(&mut self, v: Avg) -> Avg {
-        self.buf.push_back(v);
-        while self.buf.len() > self.len {
+        if self.buf.len() == self.len {
             self.buf.pop_front();
         }
-        let n = self.buf.len() as f32;
-        let mut s = Avg::default();
+        self.buf.push_back(v);
+        // Суммирование в f32 сдвигало даже неподвижное перо у края большого холста.
+        let n = self.buf.len() as f64;
+        let (mut x, mut y, mut pressure) = (0.0, 0.0, 0.0);
         for a in &self.buf {
-            s.x += a.x;
-            s.y += a.y;
-            s.p += a.p;
+            x += f64::from(a.x);
+            y += f64::from(a.y);
+            pressure += f64::from(a.p);
         }
-        Avg { x: s.x / n, y: s.y / n, p: s.p / n }
+        Avg { x: (x / n) as f32, y: (y / n) as f32, p: (pressure / n) as f32 }
     }
 }
 
@@ -133,5 +134,28 @@ impl Stabilizer {
             out.push(InputPoint { x: a.x, y: a.y, pressure: a.p });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_canvas_preserves_first_and_last_pen_sample() {
+        for level in Level::all() {
+            let mut s = Stabilizer::with_level(level);
+            for side in [2048., 8192., 16384., 30000.] {
+                let a = InputPoint { x: side - 0.03, y: side - 0.1, pressure: 0.73 };
+                let b = InputPoint { x: -0.1, y: side - 0.03, pressure: 0.31 };
+                assert_eq!(s.push(a), a, "{level:?}");
+                for _ in 0..128 {
+                    assert_eq!(s.push(a), a, "{level:?}");
+                }
+                let p = s.push(b);
+                assert_eq!(s.finish().last().copied().unwrap_or(p), b, "{level:?}");
+                assert!(s.finish().is_empty());
+            }
+        }
     }
 }

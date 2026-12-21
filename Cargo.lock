@@ -199,8 +199,6 @@ dependencies = [
 [[package]]
 name = "block"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
 
 [[package]]
 name = "block-buffer"
@@ -2357,8 +2355,9 @@ dependencies = [
 
 [[package]]
 name = "paint-3d"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
+ "base64 0.22.1",
  "glam",
  "gltf",
  "paint-core",
@@ -2370,15 +2369,18 @@ dependencies = [
 
 [[package]]
 name = "paint-app"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "eframe",
  "egui-phosphor",
  "egui_dock",
  "fontdb",
  "glam",
  "jni",
+ "kurbo",
+ "objc2-app-kit 0.3.2",
  "paint-3d",
  "paint-brush",
  "paint-core",
@@ -2397,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "paint-brush"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "paint-core",
  "paint-formats",
@@ -2405,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "paint-cli"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "paint-core",
  "paint-formats",
@@ -2413,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "paint-convert"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2425,12 +2427,13 @@ dependencies = [
 
 [[package]]
 name = "paint-core"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
+ "image",
  "image-webp",
  "jpeg-encoder",
  "paint-formats",
- "png 0.17.16",
+ "png 0.18.1",
  "tiff 0.9.1",
  "zune-core 0.4.12",
  "zune-jpeg 0.4.21",
@@ -2438,9 +2441,10 @@ dependencies = [
 
 [[package]]
 name = "paint-formats"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "ab_glyph",
+ "base64 0.22.1",
  "clipfile",
  "fontdb",
  "gif",
@@ -2450,6 +2454,7 @@ dependencies = [
  "paint-core",
  "png 0.17.16",
  "resvg",
+ "roxmltree 0.21.3",
  "rusqlite",
  "ttf-parser",
  "windows-sys 0.61.2",
@@ -2458,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "paint-plugin"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "mlua",
  "paint-brush",
@@ -2470,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "paint-studio"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2522,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "pen-test"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "paint-core",
  "windows-sys 0.59.0",
@@ -3570,7 +3575,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtual-tablet"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "libc",
 ]

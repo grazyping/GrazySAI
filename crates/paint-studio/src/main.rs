@@ -76,6 +76,44 @@ pub enum Want {
     AddWasm,
 }
 
+/// Имена разных кистей могут совпасть после удаления спецсимволов или обрезки.
+/// Читаем только метаданные, без установки ресурсов через from_files.
+fn studio_destination(dir: &std::path::Path, name: &str) -> std::io::Result<(PathBuf, bool)> {
+    std::fs::create_dir_all(dir)?;
+    let mut stem = paint_brush::safe_name(name);
+    while stem.len() > 220 { stem.pop(); }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(base) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(suffix) = base.strip_prefix(&stem) else { continue };
+        if !suffix.is_empty() && suffix.strip_prefix('-').and_then(|v| v.parse::<u32>().ok()).is_none() {
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "gsbrush") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(files) = paint_formats::pack::read(&path) else { continue };
+        let mut manifests = files.iter().filter(|(key, _)| key == "brush.txt" || key.ends_with("/brush.txt"));
+        let Some((key, bytes)) = manifests.next() else { continue };
+        if key != "brush.txt" || manifests.next().is_some() { continue; }
+        let Ok(text) = std::str::from_utf8(bytes) else { continue };
+        if paint_brush::Kv::from_text(text).str("name") == Some(name.trim()) {
+            return Ok((path, false));
+        }
+    }
+    for n in 1u32.. {
+        let file = if n == 1 { format!("{stem}.gsbrush") } else { format!("{stem}-{n}.gsbrush") };
+        let path = dir.join(file);
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok((path, true)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 impl Studio {
     fn new() -> Self {
         let mut brush = ToolKind::Pencil.new_brush();
@@ -197,7 +235,7 @@ impl Studio {
                 self.path = Some(path.clone());
                 trf("Сохранено: {0}", &[&path.display()])
             }
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &i18n::brush_error(e)]),
         };
     }
 
@@ -208,27 +246,40 @@ impl Studio {
             self.status = tr("Папка настроек GrazySAI не найдена").to_string();
             return;
         };
+        self.export_in(dir);
+    }
+
+    fn export_in(&mut self, dir: PathBuf) {
         let name = self.name();
-        let path = dir.join(format!("{}.gsbrush", paint_brush::safe_name(&name)));
-        let r = std::fs::create_dir_all(&dir).map_err(Into::into).and_then(|_| paint_brush::save(&path, &[(&self.brush, name.clone())]));
+        let (path, reserved) = match studio_destination(&dir, &name) {
+            Ok(target) => target,
+            Err(e) => {
+                self.status = trf("Не удалось сохранить {0}: {1}", &[&dir.display(), &e]);
+                return;
+            }
+        };
+        let r = paint_brush::save(&path, &[(&self.brush, name.clone())]).inspect_err(|_| {
+            if reserved { let _ = std::fs::remove_file(&path); }
+        });
         self.status = match r.and_then(|_| Ok(std::fs::write(dir.join(".changed"), format!("{:?}", std::time::SystemTime::now()))?)) {
             Ok(()) => trf("Кисть «{0}» отправлена в GrazySAI", &[&name]),
-            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
+            Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &i18n::brush_error(e)]),
         };
     }
 
     fn open(&mut self, path: PathBuf) {
-        let r = paint_formats::pack::read(&path).map(|f| paint_brush::from_files(&f, tr("Кисть")));
+        let r = paint_formats::pack::read(&path).and_then(|f| Ok(paint_brush::from_files(&f, tr("Кисть"))?));
         match r {
             Ok(mut list) if !list.is_empty() => {
+                // Studio edits one brush. Saving an extracted brush must ask for a new path.
+                self.path = (list.len() == 1 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gsbrush"))).then_some(path);
                 self.brush = list.remove(0);
-                self.path = Some(path);
                 self.tip_names = None;
                 self.redraw = true;
                 self.status = trf("Открыта кисть «{0}»", &[&self.name()]);
             }
             Ok(_) => self.status = tr("В файле нет кистей GrazySAI").to_string(),
-            Err(e) => self.status = trf("Кисть не открылась: {0}", &[&e]),
+            Err(e) => self.status = trf("Кисть не открылась: {0}", &[&i18n::brush_error(e)]),
         }
     }
 
@@ -747,4 +798,64 @@ fn main() -> eframe::Result {
             Ok(Box::new(s))
         }),
     )
+}
+
+#[test]
+fn extracted_brush_requires_a_save_dialog() {
+    let root = std::env::temp_dir().join(format!("studio-set-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut studio = Studio::new();
+    let path = root.join("sample.gsbrush");
+    studio.save_to(path.clone());
+    studio.open(path.clone());
+    assert_eq!(studio.path.as_ref(), Some(&path));
+    for ext in ["gsbrush", "gsbrushes"] {
+        let file = path.with_extension(ext);
+        paint_brush::save(&file, &[(&studio.brush, "A".into()), (&studio.brush, "B".into())]).unwrap();
+        studio.open(file);
+        assert_eq!(studio.name(), "A");
+        assert!(studio.path.is_none());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn studio_export_preserves_distinct_names_with_the_same_filename() {
+    let root = std::env::temp_dir().join(format!("studio-names-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut studio = Studio::new();
+    let export = |studio: &mut Studio, name: &str, size| {
+        studio.brush.custom = Some(name.into());
+        studio.brush.params.size = size;
+        studio.export_in(root.clone());
+    };
+    export(&mut studio, "A/B", 15.);
+    let original = root.join("A_B.gsbrush");
+    let bytes = std::fs::read(&original).unwrap();
+    let damaged = root.join("A_B-2.gsbrush");
+    std::fs::write(&damaged, b"broken").unwrap();
+    export(&mut studio, "A:B", 23.);
+    assert_eq!(std::fs::read(&damaged).unwrap(), b"broken");
+    std::fs::remove_file(damaged).unwrap();
+    export(&mut studio, "A:B", 37.);
+    assert!(std::fs::read(&original).unwrap() == bytes);
+    let mut brushes = Vec::new();
+    for item in std::fs::read_dir(&root).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().is_some_and(|x| x == "gsbrush") {
+            let files = paint_formats::pack::read(&path).unwrap();
+            for brush in paint_brush::from_files(&files, "Brush").unwrap() {
+                brushes.push((brush.custom.unwrap(), brush.params.size));
+            }
+        }
+    }
+    brushes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(brushes, [("A/B".into(), 15.), ("A:B".into(), 37.)]);
+    let long = "𐐀".repeat(64);
+    export(&mut studio, &long, 12.);
+    let (path, reserved) = studio_destination(&root, &long).unwrap();
+    assert!(!reserved);
+    assert!(paint_formats::pack::read(&path).is_ok());
+    assert!(root.join(".changed").is_file());
+    std::fs::remove_dir_all(root).unwrap();
 }

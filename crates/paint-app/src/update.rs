@@ -62,7 +62,9 @@ pub fn newer(candidate: &str, than: &str) -> bool {
 
 /// Конец имени архива своей сборки: Windows 10+, Windows 7/8 (цель `win7`), FreeBSD, Linux.
 fn suffix() -> &'static str {
-    if cfg!(target_vendor = "win7") {
+    if cfg!(target_os = "macos") {
+        "macos-universal.zip"
+    } else if cfg!(target_vendor = "win7") {
         "windows7-x86_64.zip"
     } else if cfg!(windows) {
         "windows-x86_64.zip"
@@ -124,7 +126,7 @@ pub fn open_url(url: &str) {
     };
     #[cfg(not(windows))]
     let c = {
-        let mut c = Command::new("xdg-open");
+        let mut c = Command::new(if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" });
         c.arg(url);
         c
     };
@@ -277,6 +279,7 @@ pub enum UpdateMode {
 
 /// Текущая упаковка: запуск из AppImage, из flatpak или обычная сборка.
 pub fn update_mode() -> UpdateMode {
+    if cfg!(target_os = "macos") { return UpdateMode::Package; }
     if std::env::var_os("APPIMAGE").is_some() {
         UpdateMode::AppImage
     } else if std::env::var_os("FLATPAK_ID").is_some() || std::path::Path::new("/.flatpak-info").exists() {

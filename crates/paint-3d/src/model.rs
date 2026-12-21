@@ -101,11 +101,8 @@ impl Model {
         (0..self.nodes.len()).filter(|&i| self.nodes[i].joint)
     }
 
-    /// Найти файл по имени из списка (без путей; регистр не важен).
     pub(crate) fn file<'a>(files: &'a [(String, Vec<u8>)], uri: &str) -> Option<&'a [u8]> {
-        let name = percent_decode(uri);
-        let base = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_lowercase();
-        files.iter().find(|(n, _)| n.to_lowercase() == base).map(|(_, d)| d.as_slice())
+        crate::resources::find(files, uri).map(|(_, data)| data.as_slice())
     }
 }
 
@@ -116,6 +113,8 @@ pub fn load(files: &[(String, Vec<u8>)]) -> Res<Model> {
     let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
     let m = match ext.as_str() {
         "obj" => load_obj(data, files)?,
+        "ply" => crate::mesh_io::ply(data)?,
+        "stl" => crate::mesh_io::stl(data)?,
         "fbx" => crate::fbx::load(data, files)?,
         "pmx" => crate::pmx::load(data, files)?,
         "dae" => crate::collada::load(data, files)?,
@@ -128,7 +127,7 @@ pub fn load(files: &[(String, Vec<u8>)]) -> Res<Model> {
     Ok(m)
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -516,10 +515,14 @@ fn load_obj(data: &[u8], files: &[(String, Vec<u8>)]) -> Res<Model> {
     let opts = tobj::LoadOptions { single_index: true, triangulate: true, ..Default::default() };
     let (models, mats) = tobj::load_obj_buf(&mut std::io::BufReader::new(data), &opts, |p| {
         let name = p.to_string_lossy();
-        match Model::file(files, &name) {
-            Some(d) => tobj::load_mtl_buf(&mut std::io::BufReader::new(d)),
-            None => Err(tobj::LoadError::OpenFileFailed),
+        let (path, data) = crate::resources::find(files, &name).ok_or(tobj::LoadError::OpenFileFailed)?;
+        let (mut materials, names) = tobj::load_mtl_buf(&mut std::io::BufReader::new(data.as_slice()))?;
+        for mat in &mut materials {
+            if let Some(t) = &mut mat.diffuse_texture {
+                *t = crate::resources::map_path(path, t);
+            }
         }
+        Ok((materials, names))
     })
     .map_err(|e| Error(format!("OBJ: {e}")))?;
     let mats = mats.unwrap_or_default();
@@ -541,6 +544,9 @@ fn load_obj(data: &[u8], files: &[(String, Vec<u8>)]) -> Res<Model> {
         let uv: Vec<Vec2> = me.texcoords.as_chunks::<2>().0.iter().map(|c| Vec2::new(c[0], 1.0 - c[1])).collect();
         let mat = me.material_id.and_then(|i| mats.get(i));
         let d = mat.and_then(|x| x.diffuse).unwrap_or([0.8, 0.8, 0.8]);
+        let opacity = mat.and_then(|m| m.dissolve.or_else(|| {
+            m.unknown_param.get("Tr")?.parse::<f32>().ok().map(|v| 1.0 - v)
+        })).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
         let mut tex = None;
         if let Some(t) = mat.and_then(|x| x.diffuse_texture.clone()) {
             tex = match tex_of.iter().find(|(n, _)| *n == t) {
@@ -552,7 +558,7 @@ fn load_obj(data: &[u8], files: &[(String, Vec<u8>)]) -> Res<Model> {
                 }),
             };
         }
-        let prim = Prim { nrm: if nrm.len() == n { nrm } else { Vec::new() }, uv: if uv.len() == n { uv } else { Vec::new() }, pos, idx: me.indices.clone(), color: [d[0], d[1], d[2], 1.0], tex, double: true, ..Default::default() };
+        let prim = Prim { nrm: if nrm.len() == n { nrm } else { Vec::new() }, uv: if uv.len() == n { uv } else { Vec::new() }, pos, idx: me.indices.clone(), color: [d[0], d[1], d[2], opacity], tex, double: true, ..Default::default() };
         m.meshes.push(Mesh { name: om.name.clone(), prims: vec![prim], ..Default::default() });
         m.nodes.push(Node { name: if om.name.is_empty() { format!("part{k}") } else { om.name }, parent: None, children: Vec::new(), t: Vec3::ZERO, r: Quat::IDENTITY, s: Vec3::ONE, mesh: Some(k), skin: None, joint: false });
         m.roots.push(k);

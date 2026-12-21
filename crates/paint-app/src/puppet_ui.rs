@@ -2,6 +2,7 @@
 //! выбранного вида, перетаскивание двигает её (метка в текущем кадре таймлайна), Ctrl +
 //! перетаскивание записывает движение по кадрам в реальном времени (как запись в AE).
 
+use crate::FittedWindow as _;
 use crate::i18n::tr;
 use crate::{PaintApp, ViewXf};
 use eframe::egui::{self, Color32, Vec2};
@@ -213,7 +214,7 @@ impl PaintApp {
         let mut changed = false;
         // как было до правки в окне (исходник окно не меняет — его не копируем каждый кадр)
         let mut before: Option<(f32, u8, Vec<Pin>)> = None;
-        egui::Window::new(tr("Марионетка (Puppet)")).id(egui::Id::new("puppet")).open(&mut open).default_width(300.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(tr("Марионетка (Puppet)")).id(egui::Id::new("puppet")).open(&mut open).default_width(300.0).resizable(true).show_fitted(ctx, |ui| {
             let Some(layer) = self.doc.layer_mut(&path) else { return };
             let Some(pp) = layer.puppet.as_mut() else {
                 let ok = layer.children.is_none() && layer.vector.is_none() && layer.scene3d.is_none() && layer.adjust.is_none() && !layer.pixels.tiles.is_empty();

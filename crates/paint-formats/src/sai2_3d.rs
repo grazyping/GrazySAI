@@ -9,15 +9,52 @@ use std::sync::Arc;
 pub const LAYER_TAG: [u8; 4] = *b"gs3d";
 pub const FILE_TAG: [u8; 4] = *b"gs3a";
 
-/// Блок слоя: версия, номера моделей, текст сцены.
-pub fn layer_block(s: &Scene3dData) -> Vec<u8> {
-    let mut d = 1u32.to_le_bytes().to_vec();
-    d.extend((s.assets.len() as u32).to_le_bytes());
-    for a in &s.assets {
-        d.extend(a.id.to_le_bytes());
+/// Layers copied between documents may refer to different assets with the same ID.
+/// Assign file-local IDs without mutating live scenes or copying texture data.
+#[derive(Default)]
+pub(crate) struct AssetTable {
+    ids: HashMap<*const Asset3d, u64>,
+    used: std::collections::HashSet<u64>,
+    pub blocks: Vec<([u8; 4], u32, Vec<u8>)>,
+}
+
+impl AssetTable {
+    pub fn layer_block(&mut self, s: &Scene3dData) -> Vec<u8> {
+        let mut d = 1u32.to_le_bytes().to_vec();
+        d.extend((s.assets.len() as u32).to_le_bytes());
+        let mut remap = HashMap::new();
+        for a in &s.assets {
+            let id = *self.ids.entry(Arc::as_ptr(a)).or_insert_with(|| {
+                let mut id = a.id;
+                while !self.used.insert(id) {
+                    id = paint_3d::new_asset_id();
+                }
+                let mut block = asset_block(a);
+                block[..8].copy_from_slice(&id.to_le_bytes());
+                self.blocks.push((FILE_TAG, self.blocks.len() as u32 + 1, block));
+                id
+            });
+            d.extend(id.to_le_bytes());
+            if id != a.id { remap.insert(a.id, id); }
+        }
+        if remap.is_empty() {
+            d.extend(s.state.as_bytes());
+        } else {
+            for line in s.state.split_inclusive('\n') {
+                let mut words = line.split_whitespace();
+                if let (Some("object"), Some(token)) = (words.next(), words.next()) {
+                    if let Ok(old) = token.parse::<u64>() {
+                        if let Some(id) = remap.get(&old) {
+                            d.extend(line.replacen(token, &id.to_string(), 1).as_bytes());
+                            continue;
+                        }
+                    }
+                }
+                d.extend(line.as_bytes());
+            }
+        }
+        d
     }
-    d.extend(s.state.as_bytes());
-    d
 }
 
 /// Блок файла с моделью.
@@ -61,29 +98,6 @@ pub fn parse_asset(d: &[u8]) -> Option<Asset3d> {
         files.push((fname, data));
     }
     Some(Asset3d { id, name, files })
-}
-
-/// Блоки моделей всех слоёв 3D (каждая модель — один раз).
-pub fn file_blocks(layers: &[Layer]) -> Vec<([u8; 4], u32, Vec<u8>)> {
-    let mut seen = Vec::new();
-    let mut out = Vec::new();
-    fn walk(layers: &[Layer], seen: &mut Vec<u64>, out: &mut Vec<([u8; 4], u32, Vec<u8>)>) {
-        for l in layers {
-            if let Some(s) = &l.scene3d {
-                for a in &s.assets {
-                    if !seen.contains(&a.id) {
-                        seen.push(a.id);
-                        out.push((FILE_TAG, out.len() as u32 + 1, asset_block(a)));
-                    }
-                }
-            }
-            if let Some(ch) = &l.children {
-                walk(ch, seen, out);
-            }
-        }
-    }
-    walk(layers, &mut seen, &mut out);
-    out
 }
 
 /// После чтения: блок `gs3d` из прочего описания слоя → сцена с моделями из `assets`.
@@ -198,6 +212,64 @@ mod tests {
         let again = crate::sai2_doc::load(&p).unwrap();
         assert_eq!(again.document.layers[1].scene3d, back.document.layers[1].scene3d);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn nested_buffers_survive_without_the_original_directory() {
+        let dir = std::env::temp_dir().join(format!("gs-nested-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("input");
+        std::fs::create_dir_all(source.join("parts")).unwrap();
+        let gltf = include_str!("../../paint-3d/tests/data/scene.gltf")
+            .replace("scene.bin", "parts/scene%20mesh.bin");
+        std::fs::write(source.join("scene.gltf"), gltf).unwrap();
+        std::fs::write(source.join("parts/scene mesh.bin"), include_bytes!("../../paint-3d/tests/data/scene.bin")).unwrap();
+        let files = paint_3d::gather(&source.join("scene.gltf")).unwrap();
+        let expected = paint_3d::model::load(&files).unwrap().triangles;
+        let (scene, _) = paint_3d::new_layer_data(files).unwrap();
+        let mut doc = paint_core::Document::new(64, 64);
+        doc.layers[0].scene3d = Some(Box::new(scene));
+        let path = dir.join("drawing.sai2");
+        crate::sai2_write::save(&doc, &path).unwrap();
+        std::fs::remove_dir_all(source).unwrap();
+        let back = crate::sai2_doc::load(&path).unwrap();
+        let asset = &back.document.layers[0].scene3d.as_ref().unwrap().assets[0];
+        assert_eq!(asset.files[1].0, "parts/scene mesh.bin");
+        // Parse embedded bytes directly, bypassing the live model cache.
+        assert_eq!(paint_3d::model::load(&asset.files).unwrap().triangles, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_id_different_models_survive_save() {
+        let mut doc = paint_core::Document::new(32, 32);
+        for bytes in [
+            include_bytes!("../../paint-3d/tests/data/figure.glb").as_slice(),
+            include_bytes!("../../paint-3d/tests/data/scene.glb").as_slice(),
+        ] {
+            let a = Arc::new(Asset3d { id: 17, name: "m.glb".into(), files: vec![("m.glb".into(), bytes.to_vec())] });
+            let mut scene = paint_3d::Scene::default();
+            scene.objects.push(paint_3d::Object::new(17));
+            let mut layer = Layer::new("3D");
+            layer.scene3d = Some(Box::new(Scene3dData { assets: vec![a], state: scene.to_text() }));
+            doc.layers.push(layer);
+        }
+        let path = std::env::temp_dir().join(format!("gs-collision-{}.sai2", std::process::id()));
+        crate::sai2_write::save(&doc, &path).unwrap();
+        let back = crate::sai2_doc::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut ids = Vec::new();
+        for i in [1, 2] {
+            let old = doc.layers[i].scene3d.as_ref().unwrap();
+            let saved = back.document.layers[i].scene3d.as_ref().unwrap();
+            assert_eq!(old.assets[0].id, 17);
+            assert_eq!(old.assets[0].files, saved.assets[0].files);
+            let scene = paint_3d::Scene::parse(&saved.state);
+            assert_eq!(scene.objects[0].asset, saved.assets[0].id);
+            assert!(paint_3d::models_for(&scene, saved).unwrap()[0].triangles > 0);
+            ids.push(saved.assets[0].id);
+        }
+        assert_ne!(ids[0], ids[1]);
     }
 
     #[test]

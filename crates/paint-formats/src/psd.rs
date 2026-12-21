@@ -215,7 +215,7 @@ fn records(layers: &[Layer], out: &mut Vec<Record>, big: bool, deep: bool, canva
             mask: None,
         };
         let empty = || [-1i16, 0, 1, 2].iter().map(|&id| (id, 0u16.to_be_bytes().to_vec())).collect::<Vec<_>>();
-        match &l.children {
+        let mut rec = match &l.children {
             Some(ch) => {
                 out.push(Record { name: "</Layer group>".into(), key: *b"norm", opacity: 255, clipping: false, visible: true, ..base([0; 4], empty(), 3) });
                 records(ch, out, big, deep, canvas);
@@ -223,7 +223,7 @@ fn records(layers: &[Layer], out: &mut Vec<Record>, big: bool, deep: bool, canva
                 if l.pass_through {
                     folder.key = *b"pass";
                 }
-                out.push(folder);
+                folder
             }
             None => {
                 let (x, y, w, h, planes) = if deep {
@@ -233,24 +233,23 @@ fn records(layers: &[Layer], out: &mut Vec<Record>, big: bool, deep: bool, canva
                     let (x, y, w, h, rgba) = layer_rgba(&l.pixels);
                     (x, y, w, h, encode_planes(&rgba, w, h, &[3, 0, 1, 2], big))
                 };
-                let mut channels: Vec<(i16, Vec<u8>)> = [-1i16, 0, 1, 2].into_iter().zip(planes).collect();
-                let mut rec = base([y, x, y + h as i32, x + w as i32], Vec::new(), 0);
-                if let Some(m) = &l.mask {
-                    // маска GrazySAI: 0x4000 — скрыто; в PSD 255 — видно
-                    let (cw, ch) = canvas;
-                    let seen = |x: usize, y: usize| 0x4000 - m.hide.get(x as i32, y as i32).min(0x4000) as u32;
-                    let plane = if deep {
-                        encode_plane16(cw, ch, |x, y| (seen(x, y) * 65535 / 0x4000) as u16)
-                    } else {
-                        encode_plane(cw, ch, |x, y| (seen(x, y) * 255 / 0x4000) as u8, big)
-                    };
-                    channels.push((-2, plane));
-                    rec.mask = Some([0, 0, ch as i32, cw as i32]);
-                }
-                rec.channels = channels;
-                out.push(rec);
+                let channels: Vec<(i16, Vec<u8>)> = [-1i16, 0, 1, 2].into_iter().zip(planes).collect();
+                base([y, x, y + h as i32, x + w as i32], channels, 0)
             }
+        };
+        if let Some(m) = &l.mask {
+            // маска GrazySAI: 0x4000 — скрыто; в PSD 255 — видно
+            let (cw, ch) = canvas;
+            let seen = |x: usize, y: usize| 0x4000 - m.hide.get(x as i32, y as i32).min(0x4000) as u32;
+            let plane = if deep {
+                encode_plane16(cw, ch, |x, y| (seen(x, y) * 65535 / 0x4000) as u16)
+            } else {
+                encode_plane(cw, ch, |x, y| (seen(x, y) * 255 / 0x4000) as u8, big)
+            };
+            rec.channels.push((-2, plane));
+            rec.mask = Some([0, 0, ch as i32, cw as i32]);
         }
+        out.push(rec);
     }
 }
 
@@ -388,8 +387,9 @@ fn sai_only(m: BlendMode) -> bool {
 }
 
 /// Слои для «Сохранить вид точно». Видимый слой с режимом SAI заменяется обычным слоем, в котором
-/// там, где у него были пиксели, лежит готовое сведение всего, что под ним, вместе с ним самим, —
-/// поверх нижних слоёв это даёт ровно тот же вид. Режим при этом не редактируется. Так делается
+/// из результата вычитается вклад полупрозрачной подложки. Нормальный режим не может
+/// передать цвета вне диапазона при заданной альфе (например, сильное сияние).
+/// Режим при этом не редактируется. Так делается
 /// только для слоёв верхнего уровня и внутри видимых «сквозных» папок с полной непрозрачностью
 /// (в других папках результат папки зависит от её собственного режима); остальные — как обычно.
 fn baked_layers(doc: &Document) -> Vec<Layer> {
@@ -398,17 +398,21 @@ fn baked_layers(doc: &Document) -> Vec<Layer> {
             let path = [prefix, &[i]].concat();
             match &l.children {
                 Some(ch) => collect(ch, &path, open && l.visible && l.pass_through && l.opacity >= 1.0, out),
-                None if open && l.visible && sai_only(l.mode) => out.push(path),
+                None if open && l.visible && l.opacity > 0.0 && sai_only(l.mode) => out.push(path),
                 None => {}
             }
         }
     }
-    fn hide_above(layers: &mut [Layer], path: &[usize]) {
+    fn prepare_probe(layers: &mut [Layer], path: &[usize]) {
         for l in layers.iter_mut().skip(path[0] + 1) {
             l.visible = false;
         }
-        if let (Some(ch), true) = (layers[path[0]].children.as_mut(), path.len() > 1) {
-            hide_above(ch, &path[1..]);
+        if path.len() > 1 {
+            // Маски сквозных папок останутся в PSD и сработают при сведении.
+            // Убираем их только у предков в пробной копии, сохраняя маску самого слоя.
+            let group = &mut layers[path[0]];
+            group.mask = None;
+            prepare_probe(group.children.as_mut().expect("путь ведёт в папку"), &path[1..]);
         }
     }
     fn at<'a>(layers: &'a mut [Layer], path: &[usize]) -> &'a mut Layer {
@@ -422,32 +426,77 @@ fn baked_layers(doc: &Document) -> Vec<Layer> {
     let mut paths = Vec::new();
     collect(&doc.layers, &[], true, &mut paths);
     let mut out = doc.layers.clone();
-    let w = doc.width as usize;
+    use paint_core::tile::{TILE, TILE_LEN};
+    if paths.is_empty() { return out; }
+    let mut result = vec![[0.0; 4]; TILE_LEN];
+    let mut below = vec![[0.0; 4]; TILE_LEN];
     for path in paths {
         let mut probe = Document::new(doc.width, doc.height);
         probe.effect_color = doc.effect_color;
-        probe.layers = doc.layers.clone();
-        hide_above(&mut probe.layers, &path);
-        let flat = probe.flatten_clear16();
-        let src = at(&mut probe.layers, &path);
+        let src = doc.layer(&path).expect("путь ведёт к слою");
+        if src.clipping {
+            // Обтравка меняет цвет основы до её наложения на фон. Сводим только
+            // основу и её обтравки по текущую включительно, без режима основы.
+            let (&index, parent) = path.split_last().expect("путь ведёт к слою");
+            let siblings = if parent.is_empty() {
+                &doc.layers
+            } else {
+                doc.layer(parent).and_then(|l| l.children.as_ref()).expect("путь ведёт в папку")
+            };
+            let Some(start) = siblings[..index].iter().rposition(|l| !l.clipping) else { continue };
+            let base = &siblings[start];
+            if !base.visible || base.opacity <= 0.0 || base.adjust.is_some() { continue; }
+            probe.layers = siblings[start..=index].to_vec();
+            probe.layers[0].mode = BlendMode::Normal;
+            probe.layers[0].opacity = 1.0;
+        } else {
+            probe.layers = doc.layers.clone();
+            prepare_probe(&mut probe.layers, &path);
+        }
         let mut px = ColorMap::new();
-        if let Some((x0, y0, x1, y1)) = paint_core::selection::content_bounds(&src.pixels) {
-            for y in y0.max(0)..y1.min(doc.height as i32) {
-                for x in x0.max(0)..x1.min(doc.width as i32) {
-                    let hidden = src.mask.as_ref().is_some_and(|m| m.hide.get(x, y) >= 0x4000);
-                    if src.pixels.get(x, y)[3] == 0 || hidden {
-                        continue;
+        for (&key, tile) in &src.pixels.tiles {
+            let (x0, y0) = (key.0 * TILE, key.1 * TILE);
+            if x0 < 0 || y0 < 0 || x0 >= doc.width as i32 || y0 >= doc.height as i32 { continue; }
+            probe.render_clear_tile_into(key, &mut result);
+            if !src.clipping {
+                at(&mut probe.layers, &path).visible = false;
+                probe.render_clear_tile_into(key, &mut below);
+                at(&mut probe.layers, &path).visible = true;
+            }
+            for (i, value) in tile.0.iter().enumerate() {
+                if value[3] == 0 { continue; }
+                let x = x0 + i as i32 % TILE;
+                let y = y0 + i as i32 / TILE;
+                if x >= doc.width as i32 || y >= doc.height as i32
+                    || src.mask.as_ref().is_some_and(|m| m.hide.get(x, y) >= 0x4000) { continue; }
+                let mut color = result[i];
+                let bg = below[i];
+                if src.clipping {
+                    // Альфу задаёт сама основа. Повторно умножать на неё нельзя.
+                    let alpha = color[3];
+                    if alpha > 0.0 {
+                        for channel in &mut color[..3] { *channel /= alpha; }
+                        color[3] = 1.0;
+                    } else {
+                        // За пределами основы оставляем рисунок для последующего сдвига.
+                        let hide = src.mask.as_ref().map_or(0, |m| m.hide.get(x, y).min(0x4000));
+                        let factor = src.opacity * (1.0 - f32::from(hide) / 16384.0);
+                        color = paint_core::pixel::to_f32(*value).map(|c| c * factor);
                     }
-                    let i = (y as usize * w + x as usize) * 4;
-                    px.set(x, y, from_rgba16([flat[i], flat[i + 1], flat[i + 2], flat[i + 3]]));
+                } else if bg[3] < 1.0 {
+                    // Normal: result = layer + below * (1 - layer.a).
+                    let alpha = ((color[3] - bg[3]) / (1.0 - bg[3])).clamp(0.0, 1.0);
+                    if alpha == 0.0 { continue; }
+                    for c in 0..3 { color[c] -= bg[c] * (1.0 - alpha); }
+                    color[3] = alpha;
                 }
+                px.set(x, y, paint_core::pixel::from_f32(color));
             }
         }
         let dst = at(&mut out, &path);
         dst.pixels = px;
         dst.mode = BlendMode::Normal;
         dst.opacity = 1.0;
-        dst.clipping = false;
         dst.mask = None;
         dst.paper = None;
         dst.effect = None;
@@ -541,10 +590,20 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
     out.extend((if deep { 16u16 } else { 8 }).to_be_bytes());
     out.extend(3u16.to_be_bytes()); // RGB
     out.extend(0u32.to_be_bytes()); // цветовой режим
+    // ResolutionInfo: пиксели на дюйм 16.16 по обеим осям, в документе — на сантиметр.
+    let dpi = (doc.resolution as f64 * 2.54).round() as u32;
+    let mut res = b"8BIM".to_vec();
+    res.extend(1005u16.to_be_bytes());
+    res.extend([0, 0]);
+    res.extend(16u32.to_be_bytes());
+    for _ in 0..2 {
+        res.extend(dpi.to_be_bytes());
+        res.extend([0, 1, 0, 1]); // пиксели/дюйм, дюймы
+    }
     if deep {
         // ресурс 1039 — профиль ICC: без имени (байт длины 0 и байт выравнивания)
         let icc = srgb_icc();
-        let mut res = b"8BIM".to_vec();
+        res.extend(b"8BIM");
         res.extend(1039u16.to_be_bytes());
         res.extend([0, 0]);
         res.extend((icc.len() as u32).to_be_bytes());
@@ -552,11 +611,9 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
         if !res.len().is_multiple_of(2) {
             res.push(0);
         }
-        out.extend((res.len() as u32).to_be_bytes());
-        out.extend(res);
-    } else {
-        out.extend(0u32.to_be_bytes()); // ресурсы
     }
+    out.extend((res.len() as u32).to_be_bytes());
+    out.extend(res);
     let mut lm = Vec::new();
     put_len(&mut lm, info.len(), big);
     lm.extend(info);
@@ -698,39 +755,43 @@ fn read_channel(data: &[u8], w: usize, h: usize, depth: u16, big: bool) -> Res<V
     Ok(samples(&unpack(comp, body, &counts, h, row_bytes, depth)?, depth))
 }
 
+fn resource(mut res: &[u8], wanted: u16) -> Option<&[u8]> {
+    while res.starts_with(b"8BIM") {
+        let id = u16::from_be_bytes(res.get(4..6)?.try_into().ok()?);
+        let name_len = *res.get(6)? as usize + 1;
+        res = res.get(6 + name_len.next_multiple_of(2)..)?;
+        let size = u32::from_be_bytes(res.get(..4)?.try_into().ok()?) as usize;
+        let payload = res.get(4..)?;
+        let data = payload.get(..size)?;
+        if id == wanted {
+            return Some(data);
+        }
+        res = payload.get(size + size % 2..)?;
+    }
+    None
+}
+
 /// Встроенный профиль цвета (ресурс 1039) линейный — гамма 1 (так Krita по умолчанию пишет
 /// 16 бит: «sRGB-elle-V2-g10»). Тогда цвета переводятся в sRGB, иначе берутся как есть.
-fn linear_profile(res: &[u8]) -> bool {
+fn linear_profile(data: &[u8]) -> bool {
     let be32 = |d: &[u8], o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let mut p = 0;
-    while p + 12 <= res.len() && &res[p..p + 4] == b"8BIM" {
-        let id = u16::from_be_bytes([res[p + 4], res[p + 5]]);
-        let nl = res[p + 6] as usize;
-        let q = p + 6 + (nl + 2) / 2 * 2; // имя: байт длины и текст, до чётного
-        let Some(size) = be32(res, q) else { return false };
-        let data = res.get(q + 4..q + 4 + size).unwrap_or(&[]);
-        if id == 1039 {
-            let Some(count) = be32(data, 128) else { return false };
-            for t in 0..count.min(64) {
-                let e = 132 + t * 12;
-                if data.get(e..e + 4) != Some(b"rTRC") {
-                    continue;
-                }
-                let Some(off) = be32(data, e + 4) else { return false };
-                let tag = data.get(off..).unwrap_or(&[]);
-                return match tag.get(..4) {
-                    Some(b"curv") => match be32(tag, 8) {
-                        Some(0) => true,
-                        Some(1) => tag.get(12..14) == Some(&[1, 0]),
-                        _ => false,
-                    },
-                    Some(b"para") => be32(tag, 12).is_some_and(|g| (g as i64 - 0x10000).abs() < 0x100) && tag.get(8..10) == Some(&[0, 0]),
-                    _ => false,
-                };
-            }
-            return false;
+    let Some(count) = be32(data, 128) else { return false };
+    for t in 0..count.min(64) {
+        let e = 132 + t * 12;
+        if data.get(e..e + 4) != Some(b"rTRC") {
+            continue;
         }
-        p = q + 4 + size.div_ceil(2) * 2;
+        let Some(off) = be32(data, e + 4) else { return false };
+        let tag = data.get(off..).unwrap_or(&[]);
+        return match tag.get(..4) {
+            Some(b"curv") => match be32(tag, 8) {
+                Some(0) => true,
+                Some(1) => tag.get(12..14) == Some(&[1, 0]),
+                _ => false,
+            },
+            Some(b"para") => be32(tag, 12).is_some_and(|g| (g as i64 - 0x10000).abs() < 0x100) && tag.get(8..10) == Some(&[0, 0]),
+            _ => false,
+        };
     }
     false
 }
@@ -794,10 +855,18 @@ pub fn load(path: &Path) -> Res<Document> {
     let n = r.u32()? as usize;
     r.take(n)?;
     let n = r.u32()? as usize;
-    let linear = linear_profile(r.take(n)?);
+    let resources = r.take(n)?;
+    let linear = resource(resources, 1039).is_some_and(linear_profile);
+    let mut doc = Document::new(w as u32, h as u32);
+    // У документа одно разрешение, как при импорте ORA используем горизонтальное.
+    if let Some(info) = resource(resources, 1005).filter(|v| v.len() >= 16) {
+        let dpi = u32::from_be_bytes(info[..4].try_into()?);
+        if dpi >= 65536 {
+            doc.resolution = (dpi as f64 / 2.54).round() as u32;
+        }
+    }
     let lm_len = r.len(big)?;
     let lm_end = r.p + lm_len;
-    let mut doc = Document::new(w as u32, h as u32);
     doc.layers.clear();
     // стопка открытых папок: (слои внутри), снизу вверх
     let mut stack: Vec<Vec<Layer>> = vec![Vec::new()];

@@ -8,7 +8,7 @@
 
 use crate::i18n::tr;
 use std::collections::HashMap;
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -67,19 +67,20 @@ pub enum Answer {
     Path(PathBuf),
     /// Несколько файлов (добавление кистей в библиотеку пачкой).
     Many(Vec<PathBuf>),
+    #[cfg(any(test, target_os = "android"))]
+    Failed(String),
     Cancelled,
     /// Системного окна нет — нужно встроенное.
     Unavailable,
 }
 
 /// Ответ Android SAF: URI выбранного/созданного документа.
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 #[derive(Clone, Debug)]
 pub(crate) struct SafResult {
     pub uri: String,
     pub name: String,
     pub location: String,
-    #[allow(dead_code, reason = "kept for future URI permission checks")]
     pub flags: i32,
 }
 
@@ -95,11 +96,15 @@ enum Reply {
 #[cfg(target_os = "android")]
 static SAF_NEXT: AtomicI32 = AtomicI32::new(1);
 #[cfg(target_os = "android")]
-static SAF_EXPORT_NEXT: AtomicI32 = AtomicI32::new(1);
-#[cfg(target_os = "android")]
 static SAF_WAITERS: OnceLock<Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>> = OnceLock::new();
-static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-#[cfg(target_os = "android")]
+#[derive(Clone)]
+struct SafTarget {
+    uri: String,
+    writable: bool,
+}
+
+static SAF_TARGETS: OnceLock<Mutex<HashMap<PathBuf, SafTarget>>> = OnceLock::new();
+#[cfg(any(test, target_os = "android"))]
 static SAF_LOCATIONS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
@@ -107,11 +112,11 @@ fn saf_waiters() -> &'static Mutex<HashMap<i32, std::sync::mpsc::Sender<Reply>>>
     SAF_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn saf_targets() -> &'static Mutex<HashMap<PathBuf, String>> {
+fn saf_targets() -> &'static Mutex<HashMap<PathBuf, SafTarget>> {
     SAF_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn saf_locations() -> &'static Mutex<HashMap<PathBuf, String>> {
     SAF_LOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -143,15 +148,24 @@ pub fn native() -> bool {
 
 /// Открыть системное окно; `suggested` — папка и имя по умолчанию.
 pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
+    ask_inner(ask, suggested, ctx, false)
+}
+
+pub fn ask_convert(ctx: &eframe::egui::Context) -> Pending {
+    ask_inner(Ask::Open, Path::new(""), ctx, true)
+}
+
+fn ask_inner(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context, convert: bool) -> Pending {
     let (tx, rx) = channel();
     let dir = suggested.parent().map(Path::to_path_buf).filter(|d| d.is_dir());
     let name = suggested.file_name().map(|n| n.to_string_lossy().into_owned());
     let (title, filters): (&str, Vec<(String, Vec<&'static str>)>) = match &ask {
+        Ask::Open if convert => (tr("Модель 3D"), vec![(tr("Модель 3D").into(), vec!["glb","gltf","vrm","obj","fbx","pmx","dae","ply","stl","clip"])]),
         Ask::Open => (
             tr("Открыть"),
             vec![
-                (tr("Рисунки").to_string(), vec!["sai", "sai2", "clip", "psd", "psb", "ora", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
-                (tr("Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE)").to_string(), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"] /* = paint_3d::MODEL_EXTS (Studio без paint-3d) */),
+                (tr("Рисунки").to_string(), vec!["sai", "sai2", "clip", "psd", "psb", "ora", "kra", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
+                (format!("{} (GLB, glTF, VRM, OBJ, FBX, PMX, DAE, PLY, STL)", tr("Модель 3D")), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae", "ply", "stl"] /* = paint_3d::MODEL_EXTS (Studio без paint-3d) */),
                 (tr("Палитры (GIMP, Krita)").to_string(), vec!["gpl", "kpl"]),
                 (tr("Кисти GrazySAI").to_string(), vec!["gsbrush", "gsbrushes"]),
                 (tr("Плагины GrazySAI").to_string(), vec!["gsplugin"]),
@@ -177,11 +191,12 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::SavePlugin => (tr("Сохранить плагин"), vec![(tr("Плагины GrazySAI").to_string(), vec!["gsplugin"])]),
         Ask::OpenWasm => (tr("Модуль WebAssembly"), vec![("WebAssembly (.wasm)".to_string(), vec!["wasm"])]),
         Ask::Watermark => (tr("Водяной знак"), vec![(tr("Картинки").to_string(), vec!["png", "webp", "bmp", "tga", "tif", "tiff", "qoi", "jpg", "jpeg"])]),
-        Ask::Model3d(_) => (tr("Модель 3D"), vec![(tr("Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE)").to_string(), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"])]),
+        Ask::Model3d(_) => (tr("Модель 3D"), vec![(format!("{} (GLB, glTF, VRM, OBJ, FBX, PMX, DAE, PLY, STL)", tr("Модель 3D")), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae", "ply", "stl"])]),
         Ask::AnimExport(k) => (
             tr("Вывод анимации"),
             vec![match k {
                 0 => ("GIF".to_string(), vec!["gif"]),
+                2 | 4 if cfg!(target_os = "android") => ("ZIP".to_string(), vec!["zip"]),
                 3 => ("MP4".to_string(), vec!["mp4"]),
                 _ => ("PNG".to_string(), vec!["png"]),
             }],
@@ -244,16 +259,16 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
             ask,
             Ask::Open | Ask::Reference | Ask::Tip | Ask::LibraryAdd | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_)
         );
+        // A provider can deliver the result before the JNI call returns.
+        saf_waiters().lock().unwrap().insert(request, tx);
         let started = if read {
             crate::android::saf_open(request, "", &suggested_name)
         } else {
             let ext = suggested.extension().and_then(|e| e.to_str()).unwrap_or("");
             crate::android::saf_save(request, mime_for(ext), &suggested_name)
         };
-        if started {
-            saf_waiters().lock().unwrap().insert(request, tx);
-        } else {
-            let _ = tx.send(Reply::Cancel);
+        if !started {
+            saf_cancel(request);
         }
         let _ = (title, filters, dir, ctx);
     }
@@ -280,15 +295,15 @@ impl Pending {
             Reply::Files(_) if cfg!(xdg) && self.started.elapsed() < Duration::from_millis(250) => Answer::Unavailable,
             Reply::Files(_) => Answer::Cancelled,
             #[cfg(target_os = "android")]
-            Reply::Saf(s) => saf_answer(&self.ask, &self.suggested, s),
+            Reply::Saf(s) => saf_answer(&self.ask, &self.suggested, s, &std::env::temp_dir().join("GrazySAI-saf"), crate::android::saf_copy_to_path),
             #[cfg(target_os = "android")]
             Reply::Cancel => Answer::Cancelled,
         })
     }
 }
 
-#[cfg(target_os = "android")]
-fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
+#[cfg(any(test, target_os = "android"))]
+fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult, root: &Path, copy: impl FnOnce(&str, &Path) -> Result<(), String>) -> Answer {
     let read = matches!(
         ask,
         Ask::Open | Ask::Reference | Ask::Tip | Ask::LibraryAdd | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_)
@@ -300,43 +315,35 @@ fn saf_answer(ask: &Ask, suggested: &Path, result: SafResult) -> Answer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "document".into());
     }
-    // Экспорт существующего файла не должен занимать путь другого документа
-    // в общем GrazySAI-saf/: иначе fs::write ниже обрежет исходный кэш.
-    let temp_name = if matches!(ask, Ask::ExportFile) {
-        format!("export-{}-{}", std::process::id(), SAF_EXPORT_NEXT.fetch_add(1, Ordering::Relaxed))
-    } else {
-        name.clone()
+    let failed = |error: String| {
+        let message = if read { "Не удалось открыть {0}: {1}" } else { "Не удалось сохранить {0}: {1}" };
+        Answer::Failed(crate::i18n::trf(message, &[&name, &error]))
     };
-    let Some(mut path) = saf_temp_path(&temp_name) else { return Answer::Cancelled };
+    let mut path = match saf_temp_path(root, &name) {
+        Ok(path) => path,
+        Err(e) => return failed(e.to_string()),
+    };
     if let Some(ext) = ask_ext(ask, suggested) {
         path = with_ext(path, ext);
     }
-    #[cfg(target_os = "android")]
-    {
-        if read {
-            if let Err(e) = crate::android::saf_copy_to_path(&result.uri, &path) {
-                eprintln!("SAF open: {e}");
-                return Answer::Cancelled;
+    if read {
+        if let Err(e) = copy(&result.uri, &path) {
+            let _ = fs::remove_file(&path);
+            if let Some(dir) = path.parent() {
+                let _ = fs::remove_dir(dir);
             }
-        } else {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&path, []);
+            return failed(e);
         }
-        saf_targets().lock().unwrap().insert(path.clone(), result.uri.clone());
-        let location = if result.location.is_empty() { name } else { result.location };
-        saf_locations().lock().unwrap().insert(path.clone(), location);
-        Answer::Path(path)
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (read, result);
-        Answer::Cancelled
-    }
+    const GRANT_WRITE_URI_PERMISSION: i32 = 2;
+    let writable = !read || result.flags & GRANT_WRITE_URI_PERMISSION != 0;
+    saf_targets().lock().unwrap().insert(path.clone(), SafTarget { uri: result.uri, writable });
+    let location = if result.location.is_empty() { name } else { result.location };
+    saf_locations().lock().unwrap().insert(path.clone(), location);
+    Answer::Path(path)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     match ask {
         Ask::SaveAs => {
@@ -349,6 +356,7 @@ fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
             })
         }
         Ask::Export(ext) => Some(*ext),
+        Ask::AnimExport(2 | 4) if cfg!(target_os = "android") => Some("zip"),
         Ask::AnimExport(3) => Some("mp4"),
         Ask::AnimExport(0) => Some("gif"),
         Ask::AnimExport(_) => Some("png"),
@@ -361,21 +369,44 @@ fn ask_ext(ask: &Ask, suggested: &Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(target_os = "android")]
-fn saf_temp_path(name: &str) -> Option<PathBuf> {
-    let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
+#[cfg(any(test, target_os = "android"))]
+fn saf_temp_path(root: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let base = Path::new(name).file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
     let safe: String = base
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
         .collect();
-    let dir = std::env::temp_dir().join("GrazySAI-saf");
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(if safe.is_empty() { "document" } else { &safe }))
+    // Reserve the directory atomically, including across process restarts.
+    // Keep the basename intact for titles, extension detection and Save As.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    fs::create_dir_all(root)?;
+    loop {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("doc-{}-{id}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir.join(&safe)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub fn same_saf_document(a: &Path, b: &Path) -> bool {
+    let targets = saf_targets().lock().unwrap();
+    targets.get(a).zip(targets.get(b)).is_some_and(|(left, right)| left.uri == right.uri)
+}
+
+pub fn saf_needs_picker(path: &Path, numbered: bool) -> bool {
+    if let Some(target) = saf_targets().lock().unwrap().get(path) {
+        return numbered || !target.writable;
+    }
+    // After a restart, a recent working copy no longer has a live URI.
+    cfg!(target_os = "android") && path.starts_with(std::env::temp_dir().join("GrazySAI-saf"))
 }
 
 /// После записи во временный путь скопировать его в URI, выбранный через SAF.
 pub fn saf_flush(path: &Path) -> Result<(), String> {
-    let uri = saf_targets().lock().unwrap().get(path).cloned();
+    let uri = saf_targets().lock().unwrap().get(path).map(|target| target.uri.clone());
     let Some(uri) = uri else { return Ok(()) };
     #[cfg(target_os = "android")]
     {
@@ -425,6 +456,7 @@ fn mime_for(ext: &str) -> &'static str {
         "tif" | "tiff" => "image/tiff",
         "gif" => "image/gif",
         "ora" => "image/openraster",
+        "kra" => "application/x-krita",
         // Нестандартные расширения: Provider ищет их в MimeTypeMap и для
         // application/octet-stream подставляет .bin. Для неизвестного
         // application/x-* расширение из EXTRA_TITLE сохраняется.
@@ -515,4 +547,63 @@ fn custom_save_formats_use_unregistered_mime_types() {
         assert_eq!(mime_for(ext), mime);
         assert_ne!(mime_for(ext), "application/octet-stream");
     }
+}
+
+#[test]
+fn same_name_saf_documents_keep_independent_paths_and_save_targets() {
+    with_saf_documents("paths", |_, _| {});
+}
+
+#[cfg(test)]
+pub(crate) fn with_saf_documents(tag: &str, check: impl FnOnce(&PathBuf, &PathBuf)) {
+    let root = std::env::temp_dir().join(format!("gs-saf-test-{tag}-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let a = saf_temp_path(&root, "drawing.sai2").unwrap();
+    fs::write(&a, b"first").unwrap();
+    let b = saf_temp_path(&root, "../drawing.sai2").unwrap();
+    fs::write(&b, b"second").unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"first");
+    assert!(b.starts_with(&root));
+    assert_eq!(a.file_name(), b.file_name());
+    assert!(saf_temp_path(&root, "..").is_err());
+    let c = saf_temp_path(&root, "copy.sai2").unwrap();
+    {
+        let mut targets = saf_targets().lock().unwrap();
+        targets.insert(a.clone(), SafTarget { uri: "content://test/one".into(), writable: true });
+        targets.insert(b.clone(), SafTarget { uri: "content://test/two".into(), writable: false });
+        targets.insert(c.clone(), SafTarget { uri: "content://test/one".into(), writable: true });
+    }
+    assert!(!same_saf_document(&a, &b));
+    assert!(same_saf_document(&a, &c));
+    assert!(!saf_needs_picker(&a, false));
+    assert!(saf_needs_picker(&b, false));
+    check(&a, &b);
+    for path in [a, b, c] {
+        saf_targets().lock().unwrap().remove(&path);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn saf_copy_failure_is_not_cancellation() {
+    with_saf_documents("failed-read", |a, b| {
+        let root = a.parent().unwrap().parent().unwrap();
+        let result = SafResult {
+            uri: "content://test/unavailable".into(),
+            name: "drawing.sai2".into(),
+            location: String::new(),
+            flags: 0,
+        };
+        let before = fs::read_dir(root).unwrap().count();
+        let answer = saf_answer(&Ask::Open, a, result.clone(), root, |_, path| {
+            fs::write(path, b"partial").unwrap();
+            Err("provider offline".into())
+        });
+        assert_eq!(fs::read_dir(root).unwrap().count(), before);
+        assert_eq!(fs::read(a).unwrap(), b"first");
+        assert_eq!(fs::read(b).unwrap(), b"second");
+        assert!(matches!(answer, Answer::Failed(e) if e.contains("drawing.sai2") && e.contains("provider offline")));
+        let save = saf_answer(&Ask::SaveAs, a, result, a, |_, _| unreachable!());
+        assert!(matches!(save, Answer::Failed(e) if e.contains("drawing.sai2")));
+    });
 }

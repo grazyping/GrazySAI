@@ -3,25 +3,42 @@
 # dist/freebsd/GrazySAI. Пакет собирает сам `pkg create` в виртуальной машине FreeBSD
 # (~/.local/share/vms/freebsd: run.sh, ssh.sh): контрольные суммы pkg на Linux не повторить.
 # Если машина не запущена — запускается и после сборки выключается. Итог: dist/freebsd/grazysai-VERSION.pkg.
-set -e
-V=$1; [ -n "$V" ] || { echo "нужна версия"; exit 1; }
+set -eo pipefail
+V=${1:?version}
+[[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 cd "$(dirname "$0")/../.."
 VM=${FREEBSD_VM:-$HOME/.local/share/vms/freebsd}
 SSH="$VM/ssh.sh"
-# ключ и порт — из каталога самой VM (kit/vm: key, port 23262 в ssh.sh)
-VM_KEY="$VM/key"
-VM_PORT=$(sed -n 's/.*-p \([0-9][0-9]*\).*/\1/p' "$SSH" | head -1)
-SCP="scp -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i $VM_KEY -P ${VM_PORT:-2222}"
+test -s dist/freebsd/GrazySAI
+test -x "$SSH"
 started=
+helpdir=$(mktemp -d "$PWD/dist/freebsd/.pkg.XXXXXXXX")
+cleanup() {
+  if [[ -n $started ]] && kill -0 "$started" 2>/dev/null; then
+    "$SSH" 'echo | su -m root -c "shutdown -p now"' >/dev/null 2>&1 || true
+  fi
+  python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$helpdir"
+}
+trap cleanup EXIT
 if ! "$SSH" true 2>/dev/null; then
-  (cd "$VM" && env -u WAYLAND_DISPLAY -u DISPLAY setsid ./run.sh >qemu.log 2>&1 &)
-  started=1
-  for i in $(seq 1 90); do "$SSH" true 2>/dev/null && break; sleep 10; done
+  (cd "$VM" && exec env -u WAYLAND_DISPLAY -u DISPLAY setsid -w ./run.sh >qemu.log 2>&1) &
+  started=$!
+  for i in $(seq 1 90); do
+    kill -0 "$started" 2>/dev/null || { echo "VM failed to start: $VM/qemu.log" >&2; exit 1; }
+    if "$SSH" true 2>/dev/null; then break; fi
+    sleep 10
+  done
 fi
 # версии зависимостей — какие сейчас в репозитории FreeBSD
-deps=$("$SSH" 'for p in mesa-libs mesa-dri libX11 libXcursor libXi libXrandr libxkbcommon; do pkg rquery "%n %o %v" $p 2>/dev/null | head -1; done')
-dep_ucl=$(echo "$deps" | awk 'NF==3{printf "  %s: {origin: %s, version: \"%s\"}\n", $1, $2, $3}')
-cat > dist/freebsd/m.ucl <<UCL
+# Text layers use fc-list and require at least one available font on a fresh system.
+required=(mesa-libs mesa-dri libX11 libXcursor libXi libXrandr libxkbcommon fontconfig dejavu)
+deps=$("$SSH" "pkg rquery '%n %o %v' ${required[*]}")
+for dep in "${required[@]}"; do
+  grep -q "^$dep [^ ]*/[^ ]* [^ ]" <<<"$deps" || { echo "Missing FreeBSD dependency metadata: $dep" >&2; exit 1; }
+done
+dep_ucl=$(echo "$deps" | awk 'NF==3 && !seen[$1]++{printf "  %s: {origin: %s, version: \"%s\"}\n", $1, $2, $3}')
+python3 tools/package-docs.py "$helpdir/Documentation"
+cat > "$helpdir/m.ucl" <<UCL
 name: grazysai
 origin: graphics/grazysai
 version: "$V"
@@ -43,19 +60,28 @@ $dep_ucl
 files: {
   /usr/local/bin/GrazySAI: {uname: root, gname: wheel, perm: 0755}
   /usr/local/share/applications/grazysai.desktop: {uname: root, gname: wheel, perm: 0644}
-  /usr/local/share/doc/grazysai/MANUAL.md: {uname: root, gname: wheel, perm: 0644}
-  /usr/local/share/doc/grazysai/РУКОВОДСТВО.md: {uname: root, gname: wheel, perm: 0644}
+$(cd "$helpdir" && find Documentation -type f | sort | sed 's|.*|  /usr/local/share/doc/grazysai/&: {uname: root, gname: wheel, perm: 0644}|')
   /usr/local/share/doc/grazysai/LICENSE: {uname: root, gname: wheel, perm: 0644}
 }
 UCL
-"$SSH" 'rm -rf pk && mkdir -p pk/st/usr/local/bin pk/st/usr/local/share/applications pk/st/usr/local/share/doc/grazysai pk/out'
-$SCP dist/freebsd/GrazySAI gs@127.0.0.1:pk/st/usr/local/bin/GrazySAI
-$SCP tools/freebsd/grazysai.desktop gs@127.0.0.1:pk/st/usr/local/share/applications/grazysai.desktop
-$SCP docs/i18n/manual.en.md gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/MANUAL.md
-$SCP docs/manual.md "gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/РУКОВОДСТВО.md"
-$SCP LICENSE gs@127.0.0.1:pk/st/usr/local/share/doc/grazysai/LICENSE
-$SCP dist/freebsd/m.ucl gs@127.0.0.1:pk/m.ucl
-"$SSH" 'cd pk && pkg create -M m.ucl -r st -o out'
-$SCP "gs@127.0.0.1:pk/out/grazysai-$V.pkg" dist/freebsd/
-[ -n "$started" ] && "$SSH" 'echo | su -m root -c "shutdown -p now"' >/dev/null 2>&1 || true
-ls -la dist/freebsd/grazysai-$V.pkg
+# ssh.sh owns the connection details. Stream one tar in and one package out.
+install -Dm755 dist/freebsd/GrazySAI "$helpdir/st/usr/local/bin/GrazySAI"
+install -Dm644 tools/freebsd/grazysai.desktop "$helpdir/st/usr/local/share/applications/grazysai.desktop"
+install -Dm644 LICENSE "$helpdir/st/usr/local/share/doc/grazysai/LICENSE"
+mv "$helpdir/Documentation" "$helpdir/st/usr/local/share/doc/grazysai/"
+package="grazysai-$V.pkg"
+remote=$(cat <<'REMOTE'
+set -e
+work=$(mktemp -d /tmp/grazysai.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+tar -xf -
+mkdir out
+pkg create -M m.ucl -r st -o out >&2
+cat "out/$package"
+REMOTE
+)
+tar -C "$helpdir" -cf - m.ucl st | "$SSH" "package=$package; $remote" > "$helpdir/$package"
+test -s "$helpdir/$package"
+mv "$helpdir/$package" dist/freebsd/
+ls -la "dist/freebsd/$package"

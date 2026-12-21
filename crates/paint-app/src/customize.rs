@@ -2,6 +2,7 @@
 //! (Ctrl+Shift+P), панель «Быстрый доступ» с любыми командами (несколько наборов) и рабочие
 //! пространства — сохранённые раскладки панелей.
 
+use crate::FittedWindow as _;
 use crate::actions::FILTERS;
 use crate::i18n::{tr, trf};
 use crate::{fit_win_size, filter_title, keys, menu_icons, FilterKind, MenuScrollExt, PaintApp};
@@ -29,6 +30,11 @@ impl Cmd {
             Cmd::Filter(k) => format!("filter:{k:?}"),
             Cmd::Adjust(i) => format!("adjust:{i}"),
             Cmd::Window(w) => format!("win:{w}"),
+            // Keep ordinary IDs compatible. Escape separators and line breaks
+            // before the command list is joined into a single settings value.
+            Cmd::Auto(s, n) if s.chars().chain(n.chars()).any(char::is_control) || n.trim_end() != n => {
+                format!("auto2:{}", serde_json::json!([s, n]))
+            }
             Cmd::Auto(s, n) => format!("auto:{s}\u{1e}{n}"),
         }
     }
@@ -40,6 +46,10 @@ impl Cmd {
             "filter" => Cmd::Filter(*FILTERS.iter().find(|k| format!("{k:?}") == rest)?),
             "adjust" => Cmd::Adjust(rest.parse().ok().filter(|i| *i < crate::layer_style::kinds().len())?),
             "win" => Cmd::Window(rest.parse().ok().filter(|i| (*i as usize) < WINDOWS.len())?),
+            "auto2" => {
+                let [set, name] = serde_json::from_str::<[String; 2]>(rest).ok()?;
+                Cmd::Auto(set, name)
+            }
             "auto" => {
                 let (s, n) = rest.split_once('\u{1e}')?;
                 Cmd::Auto(s.to_string(), n.to_string())
@@ -58,7 +68,7 @@ impl Cmd {
             Cmd::Filter(k) => (None, trf("Фильтр: {0}", &[&filter_title(*k)])),
             Cmd::Adjust(i) => (menu_icons::icon("Новый слой коррекции"), trf("Слой коррекции: {0}", &[&crate::layer_style::adjust_name(&crate::layer_style::kinds()[*i])])),
             Cmd::Window(w) => (menu_icons::icon(WINDOWS[*w as usize]), tr(WINDOWS[*w as usize]).to_string()),
-            Cmd::Auto(_, n) => (menu_icons::icon("Автодействия…"), trf("Действие: {0}", &[n])),
+            Cmd::Auto(s, n) => (menu_icons::icon("Автодействия…"), trf("Действие: {0}", &[&format!("{s} / {n}")])),
         }
     }
 }
@@ -100,7 +110,36 @@ impl Default for CustomUi {
     }
 }
 
+pub(super) fn next_numbered_name<'a>(pattern: &'static str, names: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let mut n = names.len() + 1;
+    let taken: std::collections::HashSet<_> = names.map(str::trim).collect();
+    loop {
+        let candidate = trf(pattern, &[&n]);
+        if !taken.contains(candidate.trim()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 impl CustomUi {
+    /// Update one named action, or remove every link when its set is deleted.
+    pub(super) fn update_action_links(&mut self, set: &str, old: Option<&str>, new: Option<&str>) -> bool {
+        let mut changed = false;
+        for panel in &mut self.quick {
+            panel.cmds.retain_mut(|id| {
+                if !id.starts_with("auto:") && !id.starts_with("auto2:") { return true; }
+                let Some(Cmd::Auto(s, name)) = Cmd::from_id(id) else { return true };
+                if s != set || old.is_some_and(|n| n != name) { return true; }
+                changed = true;
+                let Some(target) = new else { return false };
+                *id = Cmd::Auto(s, target.to_string()).id();
+                true
+            });
+        }
+        changed
+    }
+
     pub fn save(&self, s: &mut crate::settings::Settings) {
         s.set("quick.count", self.quick.len());
         for (i, q) in self.quick.iter().enumerate() {
@@ -117,27 +156,46 @@ impl CustomUi {
     }
 
     pub fn load(&mut self, s: &crate::settings::Settings) {
-        if let Some(n) = s.f32("quick.count").map(|v| v as usize).filter(|&n| n > 0 && n < 100) {
-            self.quick = (0..n)
-                .map(|i| QuickSet {
+        // Enumerate stored entries, not the entire range of an untrusted count.
+        // The count still excludes stale keys left after deleting the last entry.
+        let indices = |prefix: &str, count: usize| {
+            s.prefixed(prefix).into_iter().filter_map(|(key, _)| {
+                let (index, field) = key.split_once('.')?;
+                if !matches!(field, "name" | "cmds") { return None; }
+                index.parse::<usize>().ok().filter(|&i| i < count)
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        if let Some(count) = s.str("quick.count").and_then(|v| v.parse().ok()) {
+            let stored = indices("quick.", count);
+            if !stored.is_empty() {
+                let selected = s.str("quick.set").and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.quick_set = stored.range(..selected).count().min(stored.len() - 1);
+                self.quick = stored.into_iter().map(|i| QuickSet {
                     name: s.str(&format!("quick.{i}.name")).unwrap_or("").to_string(),
                     cmds: s.str(&format!("quick.{i}.cmds")).unwrap_or("").split('\u{1f}').filter(|x| !x.is_empty()).map(str::to_string).collect(),
-                })
-                .collect();
-        }
-        if let Some(v) = s.f32("quick.set") {
-            self.quick_set = (v as usize).min(self.quick.len().saturating_sub(1));
+                }).collect();
+            }
         }
         s.read_bool("quick.show", &mut self.show_quick);
-        if let Some(n) = s.f32("ws.count").map(|v| v as usize).filter(|&n| n < 100) {
-            self.workspaces = (0..n).filter_map(|i| Some((s.str(&format!("ws.{i}.name"))?.to_string(), s.str(&format!("ws.{i}.data"))?.to_string()))).collect();
+        if let Some(count) = s.str("ws.count").and_then(|v| v.parse().ok()) {
+            self.workspaces = indices("ws.", count).into_iter().filter_map(|i| {
+                Some((s.str(&format!("ws.{i}.name"))?.to_string(), s.str(&format!("ws.{i}.data"))?.to_string()))
+            }).collect();
         }
     }
 }
 
 impl PaintApp {
     /// Все команды для поиска.
-    fn all_commands(&self) -> Vec<Cmd> {
+    fn ensure_actions_loaded(&mut self) {
+        if !self.actions.loaded {
+            self.actions.sets = crate::actions::load();
+            self.actions.loaded = true;
+        }
+    }
+
+    fn all_commands(&mut self) -> Vec<Cmd> {
+        self.ensure_actions_loaded();
         let mut v: Vec<Cmd> = keys::ALL.iter().map(|x| Cmd::Key(x.0)).collect();
         v.extend(FILTERS.iter().map(|k| Cmd::Filter(*k)));
         v.extend((0..crate::layer_style::kinds().len()).map(Cmd::Adjust));
@@ -164,14 +222,19 @@ impl PaintApp {
                 _ => self.show_keys = true,
             },
             Cmd::Auto(s, n) => {
-                if !self.actions.loaded {
-                    self.actions.sets = crate::actions::load();
-                    self.actions.loaded = true;
-                }
-                let found = self.actions.sets.iter().enumerate().find_map(|(si, set)| (set.name == *s).then(|| set.actions.iter().position(|a| a.name == *n).map(|ai| (si, ai))).flatten());
-                match found {
-                    Some((si, ai)) => self.play_action(si, ai, 0),
-                    None => self.status = trf("Действие «{0}» не найдено", &[n]),
+                self.ensure_actions_loaded();
+                let mut matches = self.actions.sets.iter().enumerate()
+                    .filter(|(_, set)| set.name == *s)
+                    .flat_map(|(si, set)| set.actions.iter().enumerate()
+                        .filter(|(_, action)| action.name == *n)
+                        .map(move |(ai, _)| (si, ai)));
+                match (matches.next(), matches.next()) {
+                    (Some((si, ai)), None) => self.play_action(si, ai, 0),
+                    (_, Some(_)) => {
+                        self.show_actions = true;
+                        self.status = tr("В наборе есть действия с одинаковым именем. Измените имя.").to_string();
+                    }
+                    (None, None) => self.status = trf("Действие «{0}» не найдено", &[n]),
                 }
             }
         }
@@ -182,7 +245,7 @@ impl PaintApp {
         let w = &self.win;
         let b = |v: bool| if v { '1' } else { '0' };
         format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             w.ui_scale,
             b(w.tools_right),
             b(w.layers_right),
@@ -199,17 +262,44 @@ impl PaintApp {
             b(w.dock),
             // в тексте JSON нет пробелов: имена вкладок — латиница
             self.dock_text(),
+            w.menu_size,
         )
     }
 
-    fn apply_layout(&mut self, t: &str) {
+    fn apply_layout(&mut self, t: &str) -> bool {
         let p: Vec<&str> = t.split_ascii_whitespace().collect();
-        if p.len() < 13 {
-            return;
+        // Original layout, dock layout, dock layout with menu font.
+        if !matches!(p.len(), 13 | 15 | 16) {
+            return false;
         }
+        let bits = |s: &str, len| s.len() == len && s.bytes().all(|b| matches!(b, b'0' | b'1'));
+        if !p[1..7].iter().chain(&p[11..13]).all(|s| bits(s, 1))
+            || !bits(p[9], self.win.show.len()) || !bits(p[10], self.win.separate.len())
+            || !matches!(p[7], "0" | "1" | "2") || !matches!(p[8], "0" | "1" | "2")
+        {
+            return false;
+        }
+        let size = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
+        let Some(scale) = size(p[0]) else { return false };
+        let font = match p.get(15) {
+            Some(s) => match size(s) {
+                Some(v) => v.clamp(12.0, 18.0),
+                None => return false,
+            },
+            None => self.win.menu_size,
+        };
+        let dock = if p.len() >= 15 {
+            if !bits(p[13], 1) { return false; }
+            let Some(saved) = crate::dock::parse(p[14]) else { return false };
+            Some(saved)
+        } else {
+            None
+        };
+
         let one = |s: &str| s == "1";
         let w = &mut self.win;
-        w.ui_scale = p[0].parse::<f32>().unwrap_or(1.0).clamp(1.0, 2.0);
+        w.ui_scale = scale.clamp(1.0, 2.0);
+        w.menu_size = font;
         w.tools_right = one(p[1]);
         w.layers_right = one(p[2]);
         w.dot_cursor = one(p[3]);
@@ -228,10 +318,12 @@ impl PaintApp {
         crate::sai_ui::set_dark(self.dark_theme);
         self.custom.show_quick = one(p[12]);
         // пространства, сохранённые до стыкуемых панелей, раскладку вкладок не меняют
-        if let (Some(d), Some(t)) = (p.get(13), p.get(14).and_then(|t| crate::dock::parse(t))) {
-            self.win.dock = one(d);
-            self.dock = t;
+        if let Some(t) = dock {
+            self.win.dock = one(p[13]);
+            self.dock = t.dock;
+            self.dock_windows = t.windows;
         }
+        true
     }
 
     /// Подменю «Окно → Рабочее пространство».
@@ -246,14 +338,17 @@ impl PaintApp {
             }
             if let Some(i) = apply {
                 let t = self.custom.workspaces[i].1.clone();
-                self.apply_layout(&t);
-                self.save_settings();
+                if self.apply_layout(&t) {
+                    self.save_settings();
+                } else {
+                    self.status = format!("✖ {} — {}", tr("Рабочее пространство"), self.custom.workspaces[i].0);
+                }
             }
             if !self.custom.workspaces.is_empty() {
                 ui.separator();
             }
             if ui.button(tr("Сохранить текущее…")).clicked() {
-                self.custom.ws_name = Some(trf("Пространство {0}", &[&(self.custom.workspaces.len() + 1)]));
+                self.custom.ws_name = Some(next_numbered_name("Пространство {0}", self.custom.workspaces.iter().map(|w| w.0.as_str())));
                 ui.close_menu();
             }
             if !self.custom.workspaces.is_empty() {
@@ -279,7 +374,7 @@ impl PaintApp {
         if let Some(mut name) = self.custom.ws_name.take() {
             let mut keep = true;
             let mut ok = false;
-            egui::Window::new(tr("Сохранить рабочее пространство")).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Сохранить рабочее пространство")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 ui.horizontal(|ui| {
@@ -308,25 +403,23 @@ impl PaintApp {
     fn palette_window(&mut self, ctx: &egui::Context) {
         let Some((mut q, mut sel, add)) = self.custom.palette.take() else { return };
         let all = self.all_commands();
-        let ql = q.to_lowercase();
-        let found: Vec<(Cmd, Option<&str>, String)> = all
-            .into_iter()
-            .map(|c| {
-                let (i, l) = c.label();
-                (c, i, l)
-            })
-            .filter(|(_, _, l)| ql.split_whitespace().all(|w| l.to_lowercase().contains(w)))
-            .collect();
-        sel = sel.min(found.len().saturating_sub(1));
         let mut run: Option<Cmd> = None;
         let mut close = false;
         let title = if add { tr("Добавить в быстрый доступ") } else { tr("Поиск команд") };
-        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size(fit_win_size(ctx, 420.0, 360.0)).show(ctx, |ui| {
+        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size(fit_win_size(ctx, 420.0, 360.0)).show_fitted(ctx, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Начните вводить название команды")).desired_width(400.0));
             r.request_focus();
             if r.changed() {
                 sel = 0;
             }
+            let query = q.to_lowercase();
+            let words: Vec<_> = query.split_whitespace().collect();
+            let found: Vec<_> = all.into_iter().filter_map(|cmd| {
+                let (icon, label) = cmd.label();
+                let lower = label.to_lowercase();
+                words.iter().all(|word| lower.contains(word)).then_some((cmd, icon, label))
+            }).collect();
+            sel = sel.min(found.len().saturating_sub(1));
             let (down, up, enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
             if down {
                 sel = (sel + 1).min(found.len().saturating_sub(1));
@@ -336,23 +429,30 @@ impl PaintApp {
             }
             if esc {
                 close = true;
+                return;
             }
             if enter {
                 run = found.get(sel).map(|f| f.0.clone());
             }
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (k, (c, icon, label)) in found.iter().enumerate().take(200) {
-                    let text = menu_icons::with_icon(*icon, label);
-                    let r = ui.selectable_label(k == sel, text);
-                    if k == sel && (down || up) {
-                        r.scroll_to_me(None);
-                    }
-                    if r.clicked() {
-                        run = Some(c.clone());
-                    }
+            if found.is_empty() {
+                ui.label(tr("Ничего не найдено"));
+                return;
+            }
+            let height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
+            let pitch = height + ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical().max_height(300.0).show_rows(ui, height, found.len(), |ui, rows| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                if down || up || r.changed() || r.gained_focus() {
+                    let y = ui.max_rect().top() + (sel as f32 - rows.start as f32) * pitch;
+                    let target = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), y), egui::vec2(1.0, height));
+                    ui.scroll_to_rect(target, None);
                 }
-                if found.is_empty() {
-                    ui.label(tr("Ничего не найдено"));
+                for k in rows {
+                    let (cmd, icon, label) = &found[k];
+                    let text = menu_icons::with_icon(*icon, label);
+                    if ui.selectable_label(k == sel, text).on_hover_text(label).clicked() {
+                        run = Some(cmd.clone());
+                    }
                 }
             });
         });
@@ -380,7 +480,7 @@ impl PaintApp {
         let mut run: Option<Cmd> = None;
         let mut changed = false;
         let mut add = false;
-        egui::Window::new(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show_fitted(ctx, |ui| {
             let c = &mut self.custom;
             ui.horizontal(|ui| {
                 let cur = c.quick.get(c.quick_set).map(|s| s.name.clone()).unwrap_or_default();
@@ -397,7 +497,8 @@ impl PaintApp {
                 }
                 ui.menu_button_scrolled("…", |ui| {
                     if ui.button(tr("Новый набор")).clicked() {
-                        c.quick.push(QuickSet { name: trf("Набор {0}", &[&(c.quick.len() + 1)]), cmds: Vec::new() });
+                        let name = next_numbered_name("Набор {0}", c.quick.iter().map(|q| q.name.as_str()));
+                        c.quick.push(QuickSet { name, cmds: Vec::new() });
                         c.quick_set = c.quick.len() - 1;
                         changed = true;
                         ui.close_menu();
@@ -474,6 +575,263 @@ impl PaintApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_workspace_does_not_partially_replace_live_layout() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        let saved = app.layout_text();
+        app.win.tools_right = !app.win.tools_right;
+        app.win.ui_scale = 1.5;
+        app.custom.show_quick = !app.custom.show_quick;
+        let before = app.layout_text();
+        for (index, value) in [
+            (1, ""), (3, "false"), (7, "3"), (8, "x"), (9, "101"),
+            (10, "010x"), (11, "?"), (13, "2"), (14, "{}"), (15, "NaN"),
+        ] {
+            let mut fields: Vec<_> = saved.split_ascii_whitespace().collect();
+            fields[index] = value;
+            assert!(!app.apply_layout(&fields.join(" ")));
+            assert!(app.layout_text() == before, "field {index}");
+        }
+        for count in [13, 15, 16] {
+            let valid = saved.split_ascii_whitespace().take(count).collect::<Vec<_>>().join(" ");
+            app.win.ui_scale = 1.5;
+            assert!(app.apply_layout(&valid));
+            assert_eq!(app.win.ui_scale, 1.0);
+        }
+    }
+
+    #[test]
+    fn workspace_restores_menu_font_independently_of_scale() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.win.ui_scale = 1.25;
+        app.win.menu_size = 18.;
+        let saved = app.layout_text();
+        app.win.ui_scale = 1.;
+        app.win.menu_size = 12.;
+        app.apply_layout(&saved);
+        assert_eq!(app.win.ui_scale, 1.25);
+        assert_eq!(app.win.menu_size, 18.);
+        for fields in [13, 15] {
+            let legacy = saved.split_ascii_whitespace().take(fields).collect::<Vec<_>>().join(" ");
+            app.win.menu_size = 14.;
+            app.apply_layout(&legacy);
+            assert_eq!(app.win.menu_size, 14.);
+        }
+    }
+
+    #[test]
+    fn workspace_rejects_non_finite_sizes() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.win.ui_scale = 1.5;
+        app.win.menu_size = 16.;
+        let saved = app.layout_text();
+        let mut fields: Vec<_> = saved.split_ascii_whitespace().take(15).collect();
+        fields[0] = "NaN";
+        fields.push("inf");
+        app.apply_layout(&fields.join(" "));
+        assert_eq!(app.win.ui_scale, 1.5);
+        assert_eq!(app.win.menu_size, 16.);
+    }
+
+    #[test]
+    fn workspace_keeps_floating_window_before_first_frame() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.win.dock = true;
+        let original = app.layout_text();
+        let idx = app.dock.add_window(vec![crate::dock::Tab::Timeline]);
+        let rect = (idx.0, [120., 80., 350., 210.]);
+        app.dock_windows = vec![rect];
+        let floating = app.layout_text();
+        app.dock_windows = vec![(idx.0, [10., 12., 50., 60.])];
+        app.apply_layout(&floating);
+        assert_eq!(app.dock_windows, [rect]);
+        let saved = app.layout_text();
+        app.apply_layout(&original);
+        assert!(app.dock_windows.is_empty());
+        app.apply_layout(&saved);
+        assert_eq!(app.dock_windows, [rect]);
+    }
+
+    #[test]
+    fn suggested_names_skip_survivors_after_deletion() {
+        for pattern in ["Пространство {0}", "Набор {0}"] {
+            let name = |n: usize| trf(pattern, &[&n]);
+            let mut names = vec![name(1), name(2)];
+            names.remove(0);
+            assert_eq!(next_numbered_name(pattern, names.iter().map(String::as_str)), name(3));
+            names.extend([name(4), name(5)]);
+            assert_eq!(next_numbered_name(pattern, names.iter().map(String::as_str)), name(6));
+            names.clear();
+            assert_eq!(next_numbered_name(pattern, names.iter().map(String::as_str)), name(1));
+        }
+    }
+
+    #[test]
+    fn custom_lists_survive_the_hundredth_entry() {
+        for count in [99, 100, 101] {
+            let original = CustomUi {
+                quick: (0..count).map(|i| QuickSet {
+                    name: format!("panel {i}"), cmds: vec![Cmd::Window(1).id()],
+                }).collect(),
+                quick_set: count - 1,
+                workspaces: (0..count).map(|i| (format!("space {i}"), format!("data {i}"))).collect(),
+                ..Default::default()
+            };
+            let mut settings = crate::settings::Settings::default();
+            original.save(&mut settings);
+            let mut restored = CustomUi::default();
+            restored.load(&crate::settings::Settings::from_text(&settings.to_text()));
+            assert_eq!(restored.quick.len(), count);
+            assert_eq!(restored.quick_set, count - 1);
+            assert_eq!(restored.quick, original.quick);
+            assert_eq!(restored.workspaces, original.workspaces);
+        }
+    }
+
+    #[test]
+    fn custom_lists_ignore_missing_and_deleted_rows() {
+        let mut settings = crate::settings::Settings::default();
+        settings.set("quick.count", usize::MAX);
+        settings.set("quick.set", 10);
+        settings.set("quick.2.name", "two");
+        settings.set("quick.10.name", "ten");
+        settings.set("ws.count", 2);
+        settings.set("ws.1.name", "keep");
+        settings.set("ws.1.data", "layout");
+        settings.set("ws.2.name", "deleted");
+        settings.set("ws.2.data", "old");
+        let mut restored = CustomUi::default();
+        restored.load(&settings);
+        assert_eq!(restored.quick.len(), 2);
+        assert_eq!(restored.quick[0].name, "two");
+        assert_eq!(restored.quick_set, 1);
+        assert_eq!(restored.workspaces, [("keep".into(), "layout".into())]);
+        settings.set("ws.count", 0);
+        restored.load(&settings);
+        assert!(restored.workspaces.is_empty());
+    }
+
+    #[test]
+    fn recording_blocks_quick_and_direct_play_until_stopped() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.doc = paint_core::Document::new(8, 8);
+        app.selected = vec![0];
+        let pixel = paint_core::pixel::from_rgba8([255, 0, 0, 255]);
+        app.doc.layers[0].pixels.set(2, 3, pixel);
+        let set = crate::actions::ActionSet::from_text("A", "gsact 1\naction X\nstep 1 layer Clear\n");
+        app.actions.loaded = true;
+        app.actions.sets = vec![set.clone()];
+        app.actions.sel = (0, Some(0), Some(0));
+        app.actions.recording = true;
+        let cmd = Cmd::Auto("A".into(), "X".into());
+        app.run_cmd(&cmd);
+        assert_eq!(app.doc.layers[0].pixels.get(2, 3), pixel);
+        app.play_action(0, 0, 0);
+        assert_eq!(app.doc.layers[0].pixels.get(2, 3), pixel);
+        assert_eq!(app.status, tr("Перед запуском действия остановите запись"));
+        assert!(app.actions.recording && !app.doc.can_undo() && !app.dirty);
+        assert_eq!(app.actions.sel, (0, Some(0), Some(0)));
+        assert_eq!(app.actions.sets, [set]);
+        app.actions.recording = false;
+        app.run_cmd(&cmd);
+        assert_eq!(app.doc.layers[0].pixels.get(2, 3)[3], 0);
+        app.undo();
+        assert_eq!(app.doc.layers[0].pixels.get(2, 3), pixel);
+    }
+
+    #[test]
+    fn ambiguous_action_command_never_runs_the_first_match() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.actions.loaded = true;
+        app.actions.sets = vec![
+            crate::actions::ActionSet::from_text("A", "gsact 1\naction X\nstep 1 new 0\naction X\nstep 1 fill\n"),
+            crate::actions::ActionSet::from_text("B", "gsact 1\naction X\nstep 1 new 0\n"),
+        ];
+        let a = Cmd::Auto("A".into(), "X".into());
+        let b = Cmd::Auto("B".into(), "X".into());
+        let before = app.doc.layers.len();
+        app.run_cmd(&a);
+        assert_eq!(app.doc.layers.len(), before);
+        assert!(!app.doc.can_undo());
+        assert_ne!(a.label().1, b.label().1);
+        app.run_cmd(&b);
+        assert_eq!(app.doc.layers.len(), before + 1);
+    }
+
+    #[test]
+    fn palette_scrolls_to_results_after_the_first_two_hundred() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.actions.loaded = true;
+        let text: String = (0..220).map(|i| format!("action many125-{i}\n")).collect();
+        app.actions.sets = vec![crate::actions::ActionSet::from_text("A", &text)];
+        app.custom.palette = Some(("many125".into(), 201, false));
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run(input, |ctx| app.palette_window(ctx))
+        };
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![egui::Event::Key {
+            key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        }]);
+        for _ in 0..30 {
+            if frame(vec![]).shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("many125-202"))) {
+                return;
+            }
+        }
+        panic!("selected row was never drawn");
+    }
+
+    #[test]
+    fn palette_uses_current_frame_query_and_escape_cancels_enter() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.actions.loaded = true;
+        app.actions.sets = vec![crate::actions::ActionSet::from_text("A", "gsact 1\naction unique125\nstep 1 new 0\n")];
+        let before = app.doc.layers.len();
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        };
+        for cancel in [false, true] {
+            let ctx = egui::Context::default();
+            app.custom.palette = Some((String::new(), 3, false));
+            let mut frame = |events| {
+                let input = egui::RawInput { events, ..Default::default() };
+                let _ = ctx.run(input, |ctx| app.palette_window(ctx));
+            };
+            frame(vec![]);
+            frame(vec![]);
+            let mut events = vec![egui::Event::Paste("unique125".into()), key(egui::Key::Enter)];
+            if cancel { events.push(key(egui::Key::Escape)); }
+            frame(events);
+            assert_eq!(app.doc.layers.len(), before + 1);
+            assert!(app.custom.palette.is_none() && app.custom.forced.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_action_names_cannot_split_or_redirect_buttons() {
+        let mut ui = CustomUi::default();
+        let set = "Набор\u{1e}A";
+        let name = "Линия: = \"1\"\u{1f}key:undo";
+        let cmd = Cmd::Auto(set.into(), name.into());
+        let normal = Cmd::Auto("B".into(), "Цвет = синий".into());
+        assert_eq!(normal.id(), "auto:B\u{1e}Цвет = синий");
+        ui.quick[0].cmds = vec![Cmd::Window(1).id(), cmd.id(), normal.id()];
+        let mut settings = crate::settings::Settings::default();
+        ui.save(&mut settings);
+        let mut restored = CustomUi::default();
+        restored.load(&crate::settings::Settings::from_text(&settings.to_text()));
+        let ids = &restored.quick[0].cmds;
+        assert_eq!(ids.len(), 3);
+        assert_eq!(Cmd::from_id(&ids[1]), Some(cmd));
+        assert_eq!(restored.quick, ui.quick);
+        assert!(restored.update_action_links(set, Some(name), Some("новое")));
+        assert_eq!(Cmd::from_id(&restored.quick[0].cmds[1]), Some(Cmd::Auto(set.into(), "новое".into())));
+        assert!(restored.update_action_links(set, None, None));
+        assert_eq!(restored.quick[0].cmds, [Cmd::Window(1).id(), normal.id()]);
+    }
 
     #[test]
     fn command_ids_round_trip() {

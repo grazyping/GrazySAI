@@ -12,6 +12,8 @@ use std::sync::Arc;
 const BAND: usize = 32;
 
 struct Mat {
+    range: std::ops::Range<usize>,
+    has_uv: bool,
     color: [f32; 4],
     tex: Option<usize>,
     cutoff: Option<f32>,
@@ -23,8 +25,8 @@ struct Mat {
 #[derive(Default)]
 pub(crate) struct Geo {
     pub(crate) pos: Vec<Vec3>,
-    nrm: Vec<Vec3>,
-    uv: Vec<Vec2>,
+    pub(crate) nrm: Vec<Vec3>,
+    pub(crate) uv: Vec<Vec2>,
     /// Вершины, у которых нет своих нормалей, — тогда нормаль грани.
     has_nrm: Vec<bool>,
     pub(crate) tris: Vec<[u32; 3]>,
@@ -34,12 +36,24 @@ pub(crate) struct Geo {
     part_of: Vec<u32>,
 }
 
+/// Матрица нормалей с точностью до положительного множителя. Векторные
+/// произведения сохраняют нормаль плоскости даже при нулевом масштабе одной оси.
+pub(crate) fn normal_transform(m: Mat4) -> (glam::Mat3, bool) {
+    let (x, y, z) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate());
+    let cofactors = glam::Mat3::from_cols(y.cross(z), z.cross(x), x.cross(y));
+    let mirrored = x.dot(cofactors.x_axis) < 0.;
+    (if mirrored { -cofactors } else { cofactors }, mirrored)
+}
+
 /// Вершины сцены в мире (поза, скелет, морфы).
 pub(crate) fn geometry(scene: &Scene, models: &[Arc<Model>]) -> Geo {
+    geometry_of(scene.objects.iter().zip(models.iter().map(Arc::as_ref)))
+}
+
+pub(crate) fn geometry_of<'a>(objects: impl Iterator<Item = (&'a crate::Object, &'a Model)>) -> Geo {
     let mut g = Geo::default();
     let mut part = 0u32;
-    for (oi, o) in scene.objects.iter().enumerate() {
-        let Some(m) = models.get(oi) else { continue };
+    for (oi, (o, m)) in objects.enumerate() {
         if !o.visible {
             continue;
         }
@@ -58,6 +72,7 @@ pub(crate) fn geometry(scene: &Scene, models: &[Arc<Model>]) -> Geo {
                 let weights: Vec<f32> = (0..p.morphs.len()).map(|k| o.morph(m, mi, k)).collect();
                 let skin = node.skin.filter(|_| !p.joints.is_empty()).map(|s| &skin_mats[s]);
                 let mat_node = globals[ni];
+                let (normal, mirrored) = normal_transform(mat_node);
                 for v in 0..p.pos.len() {
                     let mut pos = p.pos[v];
                     for (k, w) in weights.iter().enumerate() {
@@ -87,14 +102,19 @@ pub(crate) fn geometry(scene: &Scene, models: &[Arc<Model>]) -> Geo {
                     };
                     g.pos.push(mtx.transform_point3(pos));
                     let has = !p.nrm.is_empty();
-                    g.nrm.push(if has { mtx.transform_vector3(p.nrm[v]).normalize_or_zero() } else { Vec3::ZERO });
+                    g.nrm.push(if has {
+                        let matrix = if skin.is_some() { normal_transform(mtx).0 } else { normal };
+                        (matrix * p.nrm[v]).normalize_or_zero()
+                    } else { Vec3::ZERO });
                     g.has_nrm.push(has);
                     g.uv.push(p.uv.get(v).copied().unwrap_or(Vec2::ZERO));
                 }
-                g.mats.push(Mat { color: p.color, tex: p.tex, cutoff: p.cutoff, double: p.double, model: oi });
+                g.mats.push(Mat { range: base as usize..g.pos.len(), has_uv: !p.uv.is_empty(), color: p.color, tex: p.tex, cutoff: p.cutoff, double: p.double, model: oi });
                 let mid = g.mats.len() as u32 - 1;
                 for t in p.idx.as_chunks::<3>().0 {
-                    g.tris.push([base + t[0], base + t[1], base + t[2]]);
+                    let mut tri = [base + t[0], base + t[1], base + t[2]];
+                    if mirrored && skin.is_none() { tri.swap(1, 2); }
+                    g.tris.push(tri);
                     g.mat_of.push(mid);
                     g.part_of.push(part);
                 }
@@ -534,6 +554,58 @@ pub fn upscale(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+pub(crate) fn check_size<'a>(models: impl Iterator<Item = &'a Model>) -> crate::model::Res<()> {
+    use crate::model::{err, MAX_TRIANGLES, MAX_VERTICES};
+    let mut vertices = 0;
+    let mut triangles = 0;
+    for m in models {
+        for mesh in m.nodes.iter().filter_map(|n| n.mesh.map(|i| &m.meshes[i])) {
+            for p in &mesh.prims {
+                vertices += p.pos.len();
+                triangles += p.idx.len() / 3;
+                if vertices > MAX_VERTICES || triangles > MAX_TRIANGLES {
+                    return err("Scene too large");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Freeze visible scene objects in their current pose, without camera projection.
+pub fn bake(scene: &Scene, models: &[Arc<Model>]) -> crate::model::Res<Model> {
+    use crate::model::{err, Prim};
+    check_size(scene.objects.iter().zip(models).filter(|(o, _)| o.visible).map(|(_, m)| m.as_ref()))?;
+    let g = geometry(scene, models);
+    if g.tris.is_empty() {
+        return err("No visible triangles");
+    }
+    let mut images = Vec::new();
+    let mut used = std::collections::HashMap::new();
+    let mut prims = Vec::new();
+    let mut start = 0;
+    for (id, mat) in g.mats.iter().enumerate() {
+        let end = start + g.mat_of[start..].partition_point(|&i| i == id as u32);
+        if start == end { continue; }
+        let r = mat.range.clone();
+        let tex = mat.tex.map(|i| *used.entry((mat.model, i)).or_insert_with(|| {
+            images.push(models[mat.model].images[i].clone());
+            images.len() - 1
+        }));
+        prims.push(Prim {
+            pos: g.pos[r.clone()].to_vec(),
+            nrm: if g.has_nrm[r.start] { g.nrm[r.clone()].to_vec() } else { vec![] },
+            uv: if mat.has_uv { g.uv[r.clone()].to_vec() } else { vec![] },
+            idx: g.tris[start..end].iter().flatten().map(|i| i - r.start as u32).collect(),
+            color: mat.color, tex, cutoff: mat.cutoff, double: mat.double, ..Default::default()
+        });
+        start = end;
+    }
+    let mut model = crate::mesh_io::mesh(prims);
+    model.images = images;
+    Ok(model)
 }
 
 #[cfg(test)]

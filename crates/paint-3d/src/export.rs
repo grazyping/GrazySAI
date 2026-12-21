@@ -54,6 +54,14 @@ const UINT: u32 = 5125;
 
 /// Модель целиком в GLB.
 pub fn glb(m: &Model) -> Res<Vec<u8>> {
+    encode_gltf(m, false)
+}
+
+pub fn gltf(m: &Model) -> Res<Vec<u8>> {
+    encode_gltf(m, true)
+}
+
+fn encode_gltf(m: &Model, embedded: bool) -> Res<Vec<u8>> {
     let mut bin = Bin::default();
     let nodes: Vec<Value> = m
         .nodes
@@ -168,6 +176,13 @@ pub fn glb(m: &Model) -> Res<Vec<u8>> {
         doc["textures"] = json!(textures);
         doc["samplers"] = json!([{}]);
     }
+    if embedded {
+        use base64::Engine;
+        let mut uri = String::from("data:application/octet-stream;base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&bin.data, &mut uri);
+        doc["buffers"][0]["uri"] = Value::String(uri);
+        return serde_json::to_vec(&doc).map_err(|e| crate::Error(e.to_string()));
+    }
     let mut text = serde_json::to_vec(&doc).map_err(|e| crate::model::Error(e.to_string()))?;
     while !text.len().is_multiple_of(4) {
         text.push(b' ');
@@ -212,6 +227,7 @@ fn rest_globals(m: &Model) -> Vec<Mat4> {
 /// Возвращает (OBJ, MTL, текстуры PNG с именами файлов).
 pub fn obj(m: &Model, name: &str) -> Res<ObjFiles> {
     use std::fmt::Write;
+    crate::render::check_size(std::iter::once(m))?;
     let globals = rest_globals(m);
     let skins: Vec<Vec<Mat4>> = m.skins.iter().map(|s| s.joints.iter().zip(&s.inv_bind).map(|(&j, ib)| globals.get(j).copied().unwrap_or(Mat4::IDENTITY) * *ib).collect()).collect();
     let (mut o, mut mtl) = (format!("# GrazySAI\nmtllib {name}.mtl\n"), String::from("# GrazySAI\n"));
@@ -222,12 +238,16 @@ pub fn obj(m: &Model, name: &str) -> Res<ObjFiles> {
     }
     // номера в OBJ — с единицы, общие на весь файл
     let mut base = 1usize;
+    let mut uv_base = 1;
+    let mut normal_base = 1;
     let mut mat_n = 0usize;
     for (ni, node) in m.nodes.iter().enumerate() {
         let Some(mesh) = node.mesh.and_then(|i| m.meshes.get(i)) else { continue };
-        let _ = writeln!(o, "o {}", if mesh.name.is_empty() { &node.name } else { &mesh.name });
+        let label = if mesh.name.is_empty() { &node.name } else { &mesh.name };
+        let _ = writeln!(o, "o {}", label.replace(['\r', '\n'], "_"));
         for p in &mesh.prims {
             let skin = node.skin.filter(|_| !p.joints.is_empty()).and_then(|s| skins.get(s));
+            let (normal, mirrored) = crate::render::normal_transform(globals[ni]);
             let at = |v: usize| -> Mat4 {
                 let Some(sm) = skin else { return globals[ni] };
                 let (j, w) = (p.joints[v], p.weights.get(v).copied().unwrap_or([0.0; 4]));
@@ -241,14 +261,19 @@ pub fn obj(m: &Model, name: &str) -> Res<ObjFiles> {
             let (has_uv, has_nrm) = (p.uv.len() == n, p.nrm.len() == n);
             for v in 0..n {
                 let mx = at(v);
-                let q = mx.transform_point3(p.pos[v]);
+                let mut pos = p.pos[v];
+                for (target, &weight) in p.morphs.iter().zip(&mesh.weights) {
+                    if let Some(delta) = target.get(v) { pos += *delta * weight; }
+                }
+                let q = mx.transform_point3(pos);
                 let _ = writeln!(o, "v {} {} {}", q.x, q.y, q.z);
                 if has_uv {
                     // в OBJ начало текстуры — внизу
                     let _ = writeln!(o, "vt {} {}", p.uv[v].x, 1.0 - p.uv[v].y);
                 }
                 if has_nrm {
-                    let d = mx.transform_vector3(p.nrm[v]).normalize_or_zero();
+                    let matrix = if skin.is_some() { crate::render::normal_transform(mx).0 } else { normal };
+                    let d = (matrix * p.nrm[v]).normalize_or_zero();
                     let _ = writeln!(o, "vn {} {} {}", d.x, d.y, d.z);
                 }
             }
@@ -264,19 +289,49 @@ pub fn obj(m: &Model, name: &str) -> Res<ObjFiles> {
                 }
                 let f = |i: u32| {
                     let k = base + i as usize;
+                    let uv = uv_base + i as usize;
+                    let normal = normal_base + i as usize;
                     match (has_uv, has_nrm) {
-                        (true, true) => format!("{k}/{k}/{k}"),
-                        (true, false) => format!("{k}/{k}"),
-                        (false, true) => format!("{k}//{k}"),
+                        (true, true) => format!("{k}/{uv}/{normal}"),
+                        (true, false) => format!("{k}/{uv}"),
+                        (false, true) => format!("{k}//{normal}"),
                         (false, false) => k.to_string(),
                     }
                 };
-                let _ = writeln!(o, "f {} {} {}", f(t[0]), f(t[1]), f(t[2]));
+                let (b, c) = if mirrored && skin.is_none() { (2, 1) } else { (1, 2) };
+                let _ = writeln!(o, "f {} {} {}", f(t[0]), f(t[b]), f(t[c]));
             }
             base += n;
+            if has_uv { uv_base += n; }
+            if has_nrm { normal_base += n; }
         }
     }
     Ok((o, mtl, textures))
+}
+
+pub type OutputFiles = Vec<(String, Vec<u8>)>;
+
+/// Names referenced by mtllib and map_Kd may not contain token separators.
+pub fn obj_stem(stem: &str) -> String {
+    stem.replace(|c: char| c.is_whitespace() || "/\\#:".contains(c), "_")
+}
+
+/// Main file first, followed by any material and texture files.
+pub fn encode(m: &Model, ext: &str, stem: &str) -> Res<OutputFiles> {
+    let name = format!("{stem}.{ext}");
+    let bytes = match ext {
+        "glb" => glb(m)?,
+        "gltf" => gltf(m)?,
+        "obj" => {
+            let safe = obj_stem(stem);
+            let (obj, mtl, mut textures) = obj(m, &safe)?;
+            let mut files = vec![(name, obj.into_bytes()), (format!("{safe}.mtl"), mtl.into_bytes())];
+            files.append(&mut textures);
+            return Ok(files);
+        }
+        _ => crate::mesh_export::encode(m, ext)?,
+    };
+    Ok(vec![(name, bytes)])
 }
 
 #[cfg(test)]
@@ -305,6 +360,17 @@ mod tests {
     }
 
     #[test]
+    fn convert_all_formats() {
+        for ext in crate::MODEL_OUT {
+            let files = encode(&tri(), ext, "test mesh").unwrap();
+            let back = crate::model::load(&files).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert_eq!(back.triangles, 1, "{ext}");
+            let g = crate::render::geometry_of(std::iter::once((&crate::Object::new(0), &back)));
+            assert!(g.pos.iter().any(|v| v.distance(Vec3::new(1., 0., 2.)) < 0.0001), "{ext} {:?}", g.pos);
+        }
+    }
+
+    #[test]
     fn glb_reads_back() {
         let bytes = glb(&tri()).unwrap();
         assert_eq!(bytes.len() % 4, 0);
@@ -312,6 +378,29 @@ mod tests {
         assert_eq!(back.triangles, 1);
         assert_eq!(back.meshes[0].prims[0].morphs.len(), 1);
         assert_eq!(back.nodes[0].t, Vec3::new(0.0, 0.0, 2.0));
+    }
+
+    #[test]
+    fn scaled_normals_match_faces_in_preview_and_obj() {
+        for scale in [Vec3::new(2., 1., 1.), Vec3::new(-2., 1., 1.), Vec3::new(2., 1., 0.)] {
+            let mut model = tri();
+            model.nodes[0].s = scale;
+            let p = &mut model.meshes[0].prims[0];
+            p.pos[1].z = 1.;
+            p.nrm = vec![Vec3::new(-1., 0., 1.).normalize(); 3];
+            let check = |m: &Model| {
+                let geo = crate::render::geometry_of(std::iter::once((&crate::Object::new(0), m)));
+                let [a, b, c] = geo.tris[0].map(|i| i as usize);
+                let face = (geo.pos[b] - geo.pos[a]).cross(geo.pos[c] - geo.pos[a]).normalize();
+                assert!(face.z > 0., "reversed face {scale:?}");
+                for i in [a, b, c] {
+                    assert!(geo.nrm[i].dot(face) > 0.99999, "{scale:?} {:?}", geo.nrm[i]);
+                }
+            };
+            check(&model);
+            let files = encode(&model, "obj", "scaled").unwrap();
+            check(&crate::model::load(&files).unwrap());
+        }
     }
 
     #[test]

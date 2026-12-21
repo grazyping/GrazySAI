@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
 paint-core = { path = "../paint-core" }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_texture_transform", "KHR_materials_unlit"] }
 tobj = { version = "4.0", default-features = false }

@@ -38,6 +38,15 @@ pub fn append(raw: &[u8], nodes: &[PathNode], closed: bool, st: &LineStyle) -> i
 
 /// Добавить много путей (каждый — своим объектом) за один разбор блока.
 pub fn append_many(raw: &[u8], paths: &[(Vec<PathNode>, bool)], st: &LineStyle) -> io::Result<Vec<u8>> {
+    append_curves(raw, paths, st, CurveType::Normal)
+}
+
+/// Preserve explicit handles when editing a constructed shape.
+pub fn append_bezier(raw: &[u8], nodes: Vec<PathNode>, closed: bool, st: &LineStyle) -> io::Result<Vec<u8>> {
+    append_curves(raw, &[(nodes, closed)], st, CurveType::Bezier)
+}
+
+fn append_curves(raw: &[u8], paths: &[(Vec<PathNode>, bool)], st: &LineStyle, curve: CurveType) -> io::Result<Vec<u8>> {
     let mut shapes = sai2_vector::parse(raw, true)?;
     let mut next_shape = shapes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
     let mut next_path = shapes.iter().flat_map(|s| &s.paths).map(|p| p.id).max().unwrap_or(0) + 1;
@@ -97,7 +106,7 @@ pub fn append_many(raw: &[u8], paths: &[(Vec<PathNode>, bool)], st: &LineStyle) 
                 amplify: 0.0,
                 flags: [true, false],
             },
-            paths: vec![Path { id: next_path, next_in_layer: 0, offset: off, curve: CurveType::Normal, closed, rest: [0; 2], points }],
+            paths: vec![Path { id: next_path, next_in_layer: 0, offset: off, curve, closed, rest: [0; 2], points }],
         });
         next_shape += 1;
         next_path += 1;
@@ -241,6 +250,86 @@ pub fn plot_nodes(pts: &[[f64; 2]], smooth: bool, closed: bool) -> Vec<PathNode>
         .collect()
 }
 
+/// A filled object can have several subpaths (e.g. outer and inner stroke edges).
+pub fn append_compound(
+    shapes: &mut Vec<Shape>,
+    paths: &[(Vec<paint_core::vector::Node>, bool)],
+    rgb: [u8; 3],
+) -> io::Result<()> {
+    let next = |n: u32| {
+        n.checked_add(1)
+            .ok_or_else(|| io::Error::other("SAI2 ID overflow"))
+    };
+    let id = next(shapes.iter().map(|s| s.id).max().unwrap_or_default())?;
+    let mut pid = shapes
+        .iter()
+        .flat_map(|s| &s.paths)
+        .map(|p| p.id)
+        .max()
+        .unwrap_or_default();
+    let mut cid = shapes
+        .iter()
+        .flat_map(|s| &s.paths)
+        .flat_map(|p| &p.points)
+        .map(|c| c.id)
+        .max()
+        .unwrap_or_default();
+    let mut out = Vec::<Path>::new();
+    for (nodes, closed) in paths {
+        let Some(first) = nodes.first() else { continue };
+        let offset = first.point;
+        let rel = |q: [f64; 2]| [q[0] - offset[0], q[1] - offset[1]];
+        let mut points = Vec::new();
+        for n in nodes {
+            cid = next(cid)?;
+            points.push(ControlPoint {
+                id: cid,
+                point: rel(n.point),
+                handle_in: rel(n.handle_in),
+                handle_out: rel(n.handle_out),
+                weight: 0.,
+                second: 0.,
+                pointed: n.handle_in == n.point || n.handle_out == n.point,
+                rest: [0; 3],
+                pressure: Vec::new(),
+            });
+        }
+        pid = next(pid)?;
+        if let Some(prev) = out.last_mut() {
+            prev.next_in_layer = pid;
+        }
+        out.push(Path {
+            id: pid,
+            next_in_layer: 0,
+            offset,
+            curve: CurveType::Bezier,
+            closed: *closed,
+            rest: [0; 2],
+            points,
+        });
+    }
+    let Some(first) = out.first() else {
+        return Ok(());
+    };
+    for s in shapes.iter_mut() {
+        if s.next == 0 {
+            s.next = id;
+        }
+        for p in &mut s.paths {
+            if p.next_in_layer == 0 {
+                p.next_in_layer = first.id;
+            }
+        }
+    }
+    shapes.push(Shape {
+        id,
+        next: 0,
+        style: Style::Fill { color: scol(rgb) },
+        paths: out,
+    });
+    Ok(())
+}
+
 /// Добавить на слой фигур замкнутую фигуру по точкам щелчков (инструмент «Curve» в SAI).
 pub fn append_plot(raw: &[u8], pts: &[[f64; 2]], smooth: bool, rgb: [u8; 3]) -> io::Result<Vec<u8>> {
     let mut shapes = sai2_vector::parse(raw, false)?;
@@ -280,28 +369,18 @@ pub fn append_plot(raw: &[u8], pts: &[[f64; 2]], smooth: bool, rgb: [u8; 3]) -> 
 /// Верхняя фигура, внутри которой лежит точка (правило чёт-нечет по ломаной из кривых).
 pub fn hit_fill(shapes: &[Shape], x: f64, y: f64) -> Option<usize> {
     shapes.iter().enumerate().rev().find_map(|(si, s)| {
-        let inside = s.paths.iter().any(|p| {
-            let n = p.points.len();
-            let mut line = Vec::with_capacity(n * 16);
-            for i in 0..n {
-                let (a, b) = (&p.points[i], &p.points[(i + 1) % n]);
-                for k in 0..16 {
-                    let t = k as f64 / 16.0;
-                    let u = 1.0 - t;
-                    let at = |j: usize| u * u * u * a.point[j] + 3.0 * u * u * t * a.handle_out[j] + 3.0 * u * t * t * b.handle_in[j] + t * t * t * b.point[j];
-                    line.push([at(0) + p.offset[0], at(1) + p.offset[1]]);
-                }
-            }
-            let mut odd = false;
-            for i in 0..line.len() {
-                let (a, b) = (line[i], line[(i + 1) % line.len()]);
+        // Match the renderer's nonzero winding across *all* subpaths.
+        // The inner edge of a hollow outline cancels the outer edge.
+        let mut winding = 0;
+        for p in &s.paths {
+            let line = paint_core::vector::flatten(&nodes_of(p), p.closed, 16);
+            for (&a, &b) in line.iter().zip(line.iter().cycle().skip(1)) {
                 if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
-                    odd = !odd;
+                    winding += if b[1] > a[1] { 1 } else { -1 };
                 }
             }
-            odd
-        });
-        inside.then_some(si)
+        }
+        (winding != 0).then_some(si)
     })
 }
 

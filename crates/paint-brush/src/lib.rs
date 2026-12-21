@@ -56,6 +56,10 @@ impl Kv {
         self.map.range(prefix.to_string()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k[prefix.len()..].to_string(), v.clone())).collect()
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.map.keys().map(String::as_str)
+    }
+
     pub fn str(&self, key: &str) -> Option<&str> {
         self.map.get(key).map(|s| s.as_str())
     }
@@ -760,7 +764,10 @@ pub fn to_files(b: &Brush, name: &str, prefix: &str) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     if let Some(n) = &b.grain.tip {
         for (k, st) in paint_core::paper::stamps_of(n).iter().enumerate() {
-            let rgba: Vec<u8> = st.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+            let rgba = st.to_rgba();
+            if st.color.is_some() {
+                s.set(&format!("tip_argb.{}", k + 1), 1);
+            }
             if let Ok(png) = paint_core::io::encode_png(st.width as u32, st.height as u32, &rgba) {
                 out.push((format!("{prefix}{}", if k == 0 { "tip.png".to_string() } else { format!("tip.{}.png", k + 1) }), png));
             }
@@ -768,7 +775,7 @@ pub fn to_files(b: &Brush, name: &str, prefix: &str) -> Vec<(String, Vec<u8>)> {
     }
     // текстура из своей папки (взятая из чужой кисти) — внутрь файла; узоры SAI — только по имени
     if let TexChoice::File(n) = &b.grain.tex {
-        if let Some(bmp) = paint_core::paper::user_dir("brushtex").and_then(|d| std::fs::read(d.join(format!("{n}.bmp"))).ok()) {
+        if let Some(bmp) = paint_core::paper::brush_texture_for_export(n) {
             out.push((format!("{prefix}texture.bmp"), bmp));
         }
     }
@@ -780,19 +787,69 @@ pub fn to_files(b: &Brush, name: &str, prefix: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+const MAX_BRUSHES: usize = 256;
+// GIMP image hoses can contain up to 256 imported frames.
+const MAX_FRAMES: usize = 256;
+
+fn check_count(count: usize) -> Result<(), String> {
+    if count > MAX_BRUSHES {
+        return Err("В наборе допускается до 256 кистей. Разделите набор на части.".into());
+    }
+    Ok(())
+}
+
 /// Кисти из файлов архива `.gsbrush` / `.gsbrushes`. Картинки отпечатков и текстуры кладутся в
 /// свою папку программы под очищенными именами; `texture_prefix` — начало имени текстуры
 /// («Кисть» на языке интерфейса). Не больше 256 кистей; имена ресурсов с путями отбрасываются.
-pub fn from_files(files: &[(String, Vec<u8>)], texture_prefix: &str) -> Vec<Brush> {
+pub fn from_files(files: &[(String, Vec<u8>)], texture_prefix: &str) -> Result<Vec<Brush>, String> {
+    let mut resources = paint_core::paper::BrushImport::default();
+    let brushes = unpack_into(files, texture_prefix, &mut resources)?;
+    resources.commit();
+    Ok(brushes)
+}
+
+/// Keep newly installed files provisional until the caller saves the library index.
+/// Drop the transaction on any error.
+pub fn unpack_into(files: &[(String, Vec<u8>)], texture_prefix: &str,
+    resources: &mut paint_core::paper::BrushImport,
+) -> Result<Vec<Brush>, String> {
     // папки набора: «001/brush.txt» …; у одной кисти — «brush.txt» в корне
     let mut prefixes: Vec<String> = files.iter().filter_map(|(n, _)| n.strip_suffix("brush.txt").map(str::to_string)).filter(|p| p.is_empty() || (p.ends_with('/') && !p[..p.len() - 1].contains('/'))).collect();
     prefixes.sort();
-    prefixes.truncate(256);
-    let get = |name: &str| files.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_slice());
+    check_count(prefixes.len())?;
+    let mut index = std::collections::HashMap::new();
+    let mut last_frame = std::collections::HashMap::new();
+    for (name, data) in files {
+        let (pre, file) = name.rsplit_once('/').map_or(("", name.as_str()), |(_, f)| (&name[..name.len() - f.len()], f));
+        if prefixes.binary_search_by(|p| p.as_str().cmp(pre)).is_err() { continue; }
+        let frame = if file == "tip.png" {
+            Some(1)
+        } else if let Some(number) = file.strip_prefix("tip.").and_then(|f| f.strip_suffix(".png")) {
+            let n = number.parse::<usize>().map_err(|_| "файл повреждён")?;
+            if n > MAX_FRAMES { return Err("В одной кисти допускается до 256 отпечатков".into()); }
+            if n < 2 || n.to_string() != number { return Err("файл повреждён".into()); }
+            Some(n)
+        } else {
+            None
+        };
+        if let Some(n) = frame {
+            let last = last_frame.entry(pre).or_insert(0);
+            *last = n.max(*last);
+        } else if !matches!(file, "brush.txt" | "texture.bmp") {
+            continue;
+        }
+        if index.insert(name.as_str(), data.as_slice()).is_some() {
+            return Err("файл повреждён".into());
+        }
+    }
+    let get = |name: &str| index.get(name).copied();
+    // Another import must not reuse files until this set has committed.
+    static IMPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = IMPORT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for pre in &prefixes {
-        let Some(text) = get(&format!("{pre}brush.txt")).map(String::from_utf8_lossy) else { continue };
-        let s = Kv::from_text(&text);
+        let text = get(&format!("{pre}brush.txt")).ok_or("файл повреждён")?;
+        let s = Kv::from_text(std::str::from_utf8(text).map_err(|_| "файл повреждён")?);
         let kind = s.str("kind").and_then(ToolKind::from_key).unwrap_or(ToolKind::Pencil);
         let mut t = kind.new_brush();
         read(&mut t, &s, "");
@@ -811,47 +868,102 @@ pub fn from_files(files: &[(String, Vec<u8>)], texture_prefix: &str) -> Vec<Brus
         }
         // картинки отпечатка из файла
         let mut cells = Vec::new();
-        for k in 1..=64 {
+        for k in 1..=last_frame.get(pre.as_str()).copied().unwrap_or(0) {
             let file = if k == 1 { format!("{pre}tip.png") } else { format!("{pre}tip.{k}.png") };
-            let Some(png) = get(&file) else { break };
-            match paint_core::io::decode_png(png) {
-                Ok((w, h, rgba)) => cells.push(paint_core::Stamp::from_rgba(w as usize, h as usize, &rgba)),
-                Err(_) => break,
-            }
+            let png = get(&file).ok_or("файл повреждён")?;
+            let (w, h, rgba) = paint_core::io::decode_png(png).map_err(|_| "файл повреждён")?;
+            cells.push(if s.str(&format!("tip_argb.{k}")) == Some("1") {
+                paint_core::Stamp::from_rgba_color(w as usize, h as usize, &rgba)
+            } else {
+                paint_core::Stamp::from_rgba(w as usize, h as usize, &rgba)
+            });
         }
+        let texture = get(&format!("{pre}texture.bmp"));
+        if texture.is_some_and(|bmp| paint_core::paper::PaperTexture::from_bmp(bmp).is_none()) {
+            return Err("файл повреждён".into());
+        }
+        let base = if name.trim().is_empty() { "brush" } else { &name };
         if !cells.is_empty() {
-            let base = if name.trim().is_empty() { "brush" } else { &name };
-            if let Ok(saved) = paint_core::paper::save_tips(base, &cells) {
-                t.grain.tip = Some(saved);
-            }
+            t.grain.tip = Some(resources.save_tips(base, &cells).map_err(|e| e.to_string())?);
         }
-        if let (Some(bmp), Some(dir)) = (get(&format!("{pre}texture.bmp")), paint_core::paper::user_dir("brushtex")) {
-            if paint_core::paper::PaperTexture::from_bmp(bmp).is_some() {
-                let n = safe_name(&format!("{texture_prefix} {}", if name.trim().is_empty() { "brush" } else { &name }));
-                if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{n}.bmp")), bmp)).is_ok() {
-                    t.grain.tex = TexChoice::File(n);
-                }
-            }
+        if let Some(bmp) = texture {
+            let n = safe_name(&format!("{texture_prefix} {base}"));
+            t.grain.tex = TexChoice::File(resources.save_texture(&n, bmp).map_err(|e| e.to_string())?);
         }
         out.push(t);
     }
-    out
+    Ok(out)
 }
 
 /// Сохранить кисти в `.gsbrush` (одна) или `.gsbrushes` (несколько, по папкам `001/`…).
 /// `names` — имя каждой кисти для файла.
 pub fn save(path: &std::path::Path, brushes: &[(&Brush, String)]) -> Result<(), Box<dyn std::error::Error>> {
+    check_count(brushes.len())?;
+    if brushes.is_empty() { return Err("В файле нет кистей".into()); }
+    for (b, _) in brushes {
+        if b.grain.tip.as_ref().is_some_and(|n| paint_core::paper::stamps_of(n).len() > MAX_FRAMES) {
+            return Err("В одной кисти допускается до 256 отпечатков".into());
+        }
+    }
     let entries: Vec<(String, Vec<u8>)> = if let [(b, n)] = brushes {
         to_files(b, n, "")
     } else {
         brushes.iter().enumerate().flat_map(|(k, (b, n))| to_files(b, n, &format!("{:03}/", k + 1))).collect()
     };
+    if entries.len() > u16::MAX as usize {
+        return Err("Слишком много файлов в ZIP. Разделите набор на части.".into());
+    }
     paint_formats::pack::write(path, &entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_name_texture_import_preserves_both_brushes() {
+        use paint_core::paper::{self, PaperTexture};
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("gsbrush-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let import = |gray| {
+            let bmp = PaperTexture { width: 2, height: 2, gray: vec![gray; 4] }.to_bmp();
+            let files = [("brush.txt".into(), b"name=Ink".to_vec()), ("texture.bmp".into(), bmp)];
+            let brush = from_files(&files, "Brush").unwrap().pop().unwrap();
+            let TexChoice::File(name) = brush.grain.tex else { panic!("texture missing") };
+            name
+        };
+        paper::set_folder(Some(root.clone()));
+        let external = root.join("brushtex");
+        let user = root.join("user");
+        paper::set_user_dir(Some(user));
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("Brush Ink.bmp"), PaperTexture { width: 1, height: 1, gray: vec![99] }.to_bmp()).unwrap();
+        let own = paper::user_dir("brushtex").unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let private = PaperTexture { width: 1, height: 1, gray: vec![17] }.to_bmp();
+        std::fs::write(own.join("Brush Ink.BMP"), &private).unwrap();
+        let mut brush = ToolKind::Brush.new_brush();
+        brush.grain.tex = TexChoice::File("Brush Ink".into());
+        let exported = to_files(&brush, "Shared", "001/");
+        assert!(!exported.iter().any(|(name, _)| name == "001/texture.bmp"));
+        let restored = from_files(&exported, "Brush").unwrap();
+        assert!(restored[0].grain.tex == brush.grain.tex);
+        assert_eq!(paper::texture_of("brushtex", "Brush Ink").unwrap().gray, [99]);
+        let a = import(10);
+        let b = import(200);
+        let again = import(200);
+        let read = |name: &str| paper::texture_of("brushtex", name).unwrap().gray.clone();
+        let pixels = (read(&a), read(&b));
+        paper::set_folder(None);
+        let local = to_files(&brush, "Local", "");
+        assert!(local.iter().any(|(name, data)| name == "texture.bmp" && data == &private));
+        paper::set_user_dir(None);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(b, again);
+        assert_eq!(pixels, (vec![10; 4], vec![200; 4]));
+    }
 
     /// Параметры кисти → текст → обратно: всё на месте.
     #[test]
@@ -906,5 +1018,34 @@ mod tests {
         let mut b = px;
         b.params.size = 8.0;
         assert!(b.preview_rgba(128, 32).as_chunks::<4>().0.iter().any(|p| p[0] < 100));
+    }
+}
+
+#[cfg(test)]
+mod archive_limits {
+    use super::*;
+
+    #[test]
+    fn import_checks_limits_before_adding_any_brush() {
+        let mut files: Vec<_> = (1..=256).map(|i| (format!("{i:03}/brush.txt"), b"name=Ink".to_vec())).collect();
+        assert_eq!(from_files(&files, "Brush").unwrap().len(), 256);
+        files.push(("257/brush.txt".into(), vec![]));
+        assert!(from_files(&files, "Brush").is_err());
+        files.pop();
+        files.push(("256/tip.257.png".into(), vec![]));
+        assert!(from_files(&files, "Brush").is_err());
+    }
+
+    #[test]
+    fn oversized_set_does_not_replace_an_existing_archive() {
+        let path = std::env::temp_dir().join(format!("gsbrush-limit-{}.gsbrushes", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        std::fs::write(&path, b"previous").unwrap();
+        let brush = ToolKind::Pencil.new_brush();
+        let result = save(&path, &vec![(&brush, "Ink".to_owned()); 257]);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(bytes, b"previous");
     }
 }

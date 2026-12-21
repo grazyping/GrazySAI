@@ -28,6 +28,24 @@ Linux-окружении и проверять на целевых систем�
 
 ## Flatpak
 
+Для локального выпуска с уже собранным Linux-бинарником задайте
+`WITH_FLATPAK=1` при запуске `tools/release.sh`. Нужны `flatpak` и `ostree` в PATH.
+Скрипт берёт параметры среды и разрешения из манифеста, добавляет справку
+и проверяет готовый пакет во временном репозитории без установки в профиль.
+Версия glibc у бинарника должна быть совместима с целевой средой Flatpak.
+Для проверки только Flatpak из корня проекта на Linux x86_64 выполните
+
+```bash
+cargo build --locked --release -p paint-app --bin GrazySAI
+stage=$(mktemp -d)
+mkdir "$stage/files"
+python3 tools/package-docs.py "$stage/Documentation"
+python3 tools/package-flatpak.py "$stage/Documentation" "$stage/files/GrazySAI.flatpak"
+python3 tools/check-packages.py "$stage/Documentation" "$stage/files"
+```
+
+Для сборки из исходников внутри SDK используется отдельный путь через `flatpak-builder`.
+
 Локальный манифест — `io.github.grazyping.GrazySAI.json`. Он собирает приложение в
 `org.freedesktop.Sdk//26.08` с расширением `rust-stable`. Список офлайн-источников Cargo
 `flatpak/cargo-sources.json` создаётся официальным `flatpak-cargo-generator.py` из `Cargo.lock`:

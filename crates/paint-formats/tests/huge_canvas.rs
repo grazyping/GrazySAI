@@ -90,7 +90,20 @@ fn huge_3_filters_and_transform() {
 #[test]
 #[ignore = "проверка большого холста, только по запросу"]
 fn huge_4_save_and_open_sai2() {
-    let doc = drawing();
+    let mut doc = drawing();
+    if std::env::var_os("HUGE_GROUP").is_some() {
+        let mut inner = paint_core::Layer::folder("Inner", std::mem::take(&mut doc.layers));
+        inner.pass_through = true;
+        doc.layers.push(paint_core::Layer::folder("Outer", vec![inner]));
+    }
+    if std::env::var_os("HUGE_ADJUST").is_some() {
+        let mut layer = paint_core::Layer::new("Invert");
+        layer.adjust = Some(paint_core::adjust::Adjust::Invert);
+        let mut hide = paint_core::tile::MaskMap::default();
+        hide.set(30, 777, 16384);
+        layer.mask = Some(paint_core::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+        doc.layers.push(layer);
+    }
     let dir = std::env::temp_dir().join(format!("gs-huge-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("huge.sai2");
@@ -104,6 +117,28 @@ fn huge_4_save_and_open_sai2() {
     report("открытие .sai2", t);
     let back = back.unwrap().document;
     assert_eq!((back.width, back.height), (side(), side()));
+    // В файле 14 бит на канал. Проверяем все плитки после точного
+    // перевода из 15 бит, включая возможные лишние пиксели за кольцом.
+    let path: &[usize] = if doc.layers[0].children.is_some() { &[0, 0, 0] } else { &[0] };
+    let src = &doc.layer(path).unwrap().pixels;
+    let dst = &back.layer(path).unwrap().pixels;
+    for &(tx, ty) in src.tiles.keys().chain(dst.tiles.keys()) {
+        let x = tx * paint_core::tile::TILE;
+        let y = ty * paint_core::tile::TILE;
+        for dy in 0..paint_core::tile::TILE {
+            for dx in 0..paint_core::tile::TILE {
+                let expected = src.get(x + dx, y + dy).map(|v| v & !1);
+                assert_eq!(dst.get(x + dx, y + dy), expected, "tile {tx},{ty} at {dx},{dy}");
+            }
+        }
+    }
+    if std::env::var_os("HUGE_ADJUST").is_some() {
+        let correction = &back.layers[1];
+        assert_eq!(correction.adjust, Some(paint_core::adjust::Adjust::Invert));
+        let hide = &correction.mask.as_ref().unwrap().hide;
+        assert_eq!(hide.get(30, 777), 16384);
+        assert_eq!(hide.get(31, 777), 0);
+    }
     // HUGE_KEEP=путь — оставить файл (для проверки программы на нём)
     if let Some(keep) = std::env::var_os("HUGE_KEEP") {
         std::fs::copy(&p, keep).unwrap();

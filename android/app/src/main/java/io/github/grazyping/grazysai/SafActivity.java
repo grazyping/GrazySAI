@@ -133,6 +133,7 @@ public class SafActivity extends GameActivity {
             try {
                 activity.startActivityForResult(intent, request);
             } catch (RuntimeException e) {
+                SAVE_NAMES.remove(request);
                 nativeSafCancel(request);
             }
         });
@@ -150,7 +151,9 @@ public class SafActivity extends GameActivity {
         String wanted = SAVE_NAMES.remove(request);
         if (wanted != null && !wanted.isEmpty()) {
             String actual = displayName(uri);
-            if (!wanted.equals(actual)) {
+            // Keep the user's chosen name and any provider collision suffix.
+            // Only undo the automatic .bin suffix on the unchanged suggestion.
+            if ((wanted + ".bin").equals(actual)) {
                 if (!canRename(uri)) {
                     Log.w("GrazySAI", "SAF provider does not support rename: " + actual);
                 } else {

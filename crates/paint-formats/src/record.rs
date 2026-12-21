@@ -102,6 +102,7 @@ pub struct Recorder {
     writer: Option<std::thread::JoinHandle<io::Result<()>>>,
     bytes: Arc<AtomicU64>,
     last: Vec<Node>,
+    last_bg: Option<[u8; 4]>,
     pub frames: u64,
 }
 
@@ -218,7 +219,7 @@ impl Recorder {
             }
             w.flush()
         });
-        let mut r = Self { path: path.to_path_buf(), tx: Some(tx), writer: Some(writer), bytes, last: Vec::new(), frames: 0 };
+        let mut r = Self { path: path.to_path_buf(), tx: Some(tx), writer: Some(writer), bytes, last: Vec::new(), last_bg: None, frames: 0 };
         doc.journal = Some(Vec::new());
         r.keyframe(doc);
         Ok(r)
@@ -264,11 +265,13 @@ impl Recorder {
     fn frame(&mut self, doc: &Document, force: bool) {
         let mut nodes = Vec::new();
         tree(&doc.layers, 0, &mut nodes);
-        if !force && nodes == self.last {
+        let bg = bg_of(doc);
+        if !force && self.last_bg == Some(bg) && nodes == self.last {
             return;
         }
+        self.last_bg = Some(bg);
         self.last = nodes.clone();
-        self.send(Job::Frame { ms: now_ms(), bg: bg_of(doc), nodes });
+        self.send(Job::Frame { ms: now_ms(), bg, nodes });
         self.frames += 1;
     }
 
@@ -805,6 +808,23 @@ mod tests {
     }
 
     /// Запись → выгрузка: кадров столько, сколько шагов; исключённый слой в кадрах не виден.
+    #[test]
+    fn capture_background_only_changes_and_undo() {
+        let rec = std::env::temp_dir().join(format!("grazysai-bg-{}.gsrec", std::process::id()));
+        let _ = std::fs::remove_file(&rec);
+        let mut doc = Document::new(16, 16);
+        let mut r = Recorder::start(&rec, &mut doc).unwrap();
+        assert!(doc.edit_background(0x21, [1, 2, 3]));
+        r.capture(&mut doc);
+        r.capture(&mut doc);
+        doc.undo().unwrap();
+        r.capture(&mut doc);
+        doc.redo().unwrap();
+        r.stop(&mut doc, false).unwrap();
+        assert_eq!(info(&rec).unwrap().frames, 4);
+        std::fs::remove_file(rec).unwrap();
+    }
+
     #[test]
     fn record_and_export_without_a_layer() {
         let dir = std::env::temp_dir().join(format!("grazysai-rec-{}", std::process::id()));

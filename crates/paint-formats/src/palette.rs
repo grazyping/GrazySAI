@@ -52,8 +52,8 @@ pub fn parse_gpl(text: &str) -> Res<Palette> {
         let mut rgb = [0u8; 3];
         let mut ok = true;
         for c in &mut rgb {
-            match it.next().and_then(|v| v.parse::<u16>().ok()) {
-                Some(v) => *c = v.min(255) as u8,
+            match it.next().and_then(|v| v.parse::<u8>().ok()) {
+                Some(v) => *c = v,
                 None => ok = false,
             }
         }
@@ -64,39 +64,29 @@ pub fn parse_gpl(text: &str) -> Res<Palette> {
     Ok(p)
 }
 
-/// Значение атрибута `key="…"` внутри тега.
-fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let i = tag.find(&format!(" {key}=\""))? + key.len() + 3;
-    let rest = &tag[i..];
-    Some(&rest[..rest.find('"')?])
-}
-
-/// Krita: zip, в нём `colorset.xml` — `<ColorSet name=…>` и `<ColorSetEntry name=…>` с вложенным
-/// `<RGB r="0..1" g=… b=…/>`.
+/// Krita stores RGB entries inside colorset.xml, including entries nested in groups.
 pub fn parse_kpl(data: &[u8]) -> Res<Palette> {
-    let files = crate::ora::unzip(data)?;
-    let xml = files.iter().find(|(n, _)| n == "colorset.xml").ok_or("палитра Krita: нет colorset.xml")?;
-    let xml = String::from_utf8_lossy(&xml.1);
-    let mut p = Palette::default();
-    if let Some(i) = xml.find("<ColorSet") {
-        let tag = &xml[i..i + xml[i..].find('>').unwrap_or(0)];
-        p.name = attr(tag, "name").unwrap_or("").to_string();
-    }
-    let mut pos = 0;
-    while let Some(i) = xml[pos..].find("<ColorSetEntry") {
-        let start = pos + i;
-        let end = xml[start..].find("</ColorSetEntry>").map_or(xml.len(), |e| start + e);
-        let entry = &xml[start..end];
-        let head = &entry[..entry.find('>').unwrap_or(entry.len())];
-        let name = attr(head, "name").unwrap_or("").to_string();
-        if let Some(j) = entry.find("<RGB") {
-            let tag = &entry[j..j + entry[j..].find('>').unwrap_or(entry.len() - j)];
-            let ch = |k| attr(tag, k).and_then(|v| v.parse::<f32>().ok()).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-            if let (Some(r), Some(g), Some(b)) = (ch("r"), ch("g"), ch("b")) {
-                p.colors.push(([r, g, b], name));
-            }
+    let files = crate::ora::unzip_selected(data, |n| n == "colorset.xml", 32 << 20)?;
+    let [(_, xml)] = files.as_slice() else { return Err("файл повреждён".into()) };
+    let text = std::str::from_utf8(xml)?;
+    // Accept an empty ColorSet declaration without enabling custom entities.
+    let mut declarations = text.match_indices("<!DOCTYPE");
+    let simple = declarations.next().is_some_and(|(i, _)| text[i..].starts_with("<!DOCTYPE ColorSet>"))
+        && declarations.next().is_none();
+    let options = roxmltree::ParsingOptions { allow_dtd: simple, nodes_limit: 500_000, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(text, options)?;
+    let root = doc.root_element();
+    if !root.has_tag_name("ColorSet") { return Err("файл повреждён".into()); }
+    let mut p = Palette { name: root.attribute("name").unwrap_or_default().to_owned(), colors: Vec::new() };
+    for entry in root.descendants().filter(|n| n.has_tag_name("ColorSetEntry")) {
+        let Some(rgb) = entry.children().find(|n| n.has_tag_name("RGB")) else { continue };
+        let channel = |key: &str| {
+            let v = rgb.attribute(key)?.parse::<f32>().ok()?;
+            (0.0..=1.0).contains(&v).then(|| (v * 255.0).round() as u8)
+        };
+        if let (Some(r), Some(g), Some(b)) = (channel("r"), channel("g"), channel("b")) {
+            p.colors.push(([r, g, b], entry.attribute("name").unwrap_or_default().to_owned()));
         }
-        pos = end;
     }
     Ok(p)
 }
@@ -111,6 +101,24 @@ mod tests {
         assert_eq!(p.name, "Тест");
         assert_eq!(p.colors, vec![([255, 0, 0], "Красный".to_string()), ([0, 128, 255], "Синий цвет".to_string())]);
         assert!(parse_gpl("не палитра").is_err());
+    }
+
+    #[test]
+    fn krita_ignores_comments_and_rejects_broken_xml() {
+        let parse = |text: &str| parse_kpl(&crate::ora::zip(&[("colorset.xml".into(), text.as_bytes().to_vec())]));
+        let p = parse(r#"<ColorSet name='A &amp; B'>
+            <!-- <ColorSetEntry><RGB r="1" g="1" b="1"/></ColorSetEntry> -->
+            <Group><ColorSetEntry name='Blue'><RGB
+                r='0' g='0.5' b='1'/></ColorSetEntry></Group>
+            <ColorSetEntry><RGB r="NaN" g="0" b="1"/></ColorSetEntry>
+            <ColorSetEntry><CMYK/></ColorSetEntry>
+        </ColorSet>"#).unwrap();
+        assert_eq!(p.name, "A & B");
+        assert_eq!(p.colors, vec![([0, 128, 255], "Blue".into())]);
+        assert!(parse("<ColorSet><ColorSetEntry><RGB r='1' g='1' b='1'/>").is_err());
+        assert!(parse("<Other/>").is_err());
+        assert!(parse("<!DOCTYPE ColorSet><ColorSet/>").is_ok());
+        assert!(parse("<!DOCTYPE ColorSet [<!ENTITY x 'text'>]><ColorSet/>").is_err());
     }
 
     #[test]

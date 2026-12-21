@@ -82,7 +82,16 @@ pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
     }
 }
 
-#[cfg(all(not(any(xdg, windows)), not(target_os = "android")))]
+#[cfg(target_os = "macos")]
+#[path = "mac_pen.rs"]
+mod mac_pen;
+
+#[cfg(target_os = "macos")]
+pub fn spawn(feed: PenFeed, ctx: eframe::egui::Context) {
+    mac_pen::install(feed, ctx);
+}
+
+#[cfg(not(any(xdg, windows, target_os = "android", target_os = "macos")))]
 pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
     if let Ok(mut s) = feed.lock() {
         s.info = String::from(tr("перо: источник не подключён"));

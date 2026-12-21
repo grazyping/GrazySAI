@@ -52,7 +52,16 @@ fn fs(i: V, @builtin(front_facing) face: bool) -> @location(0) vec4<f32> {
 /// С какого числа треугольников видеокарта выгоднее (меньше — процессор и так быстр).
 const MIN_TRIS: usize = 100_000;
 
+struct PreviewTargets {
+    size: wgpu::Extent3d,
+    color: wgpu::Texture,
+    cv: wgpu::TextureView,
+    dv: wgpu::TextureView,
+    read: wgpu::Buffer,
+}
+
 struct Scene3dGpu {
+    targets: Option<PreviewTargets>,
     gpu: gpu_filter::Gpu,
     /// Обе стороны и только передняя.
     pipelines: [wgpu::RenderPipeline; 2],
@@ -129,7 +138,7 @@ impl Scene3dGpu {
             ..Default::default()
         });
         let white = image_texture(&gpu, 1, 1, &[255; 4]);
-        Scene3dGpu { pipelines, layout, sampler, white, key: None, buffers: None, textures: HashMap::new(), gpu }
+        Scene3dGpu { targets: None, pipelines, layout, sampler, white, key: None, buffers: None, textures: HashMap::new(), gpu }
     }
 
     fn draw(&mut self, scene: &Scene, models: &[Arc<Model>], w: u32, h: u32) -> Option<Vec<u8>> {
@@ -146,9 +155,11 @@ impl Scene3dGpu {
         self.gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let done = self.draw_inner(scene, models, w, h, mode);
+        if done.is_none() { self.targets = None; }
         let (e1, e2) = (pollster::block_on(self.gpu.device.pop_error_scope()), pollster::block_on(self.gpu.device.pop_error_scope()));
         if let Some(e) = e1.iter().chain(&e2).next() {
             eprintln!("3D на видеокарте: {e}");
+            self.targets = None;
             self.key = None;
             return None;
         }
@@ -233,18 +244,23 @@ impl Scene3dGpu {
         };
         let binds: Vec<_> = mesh.draws.iter().map(bind_of).collect();
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let target = |format, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some("gpu_3d"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
-        let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-        let depth = target(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let (cv, dv) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let read = device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_3d"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        if self.targets.as_ref().is_none_or(|targets| targets.size != size) {
+            self.targets = None;
+            let target = |format, usage| device.create_texture(&wgpu::TextureDescriptor { label: Some("gpu_3d"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+            let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let depth = target(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let (cv, dv) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_3d"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            self.targets = Some(PreviewTargets { size, color, cv, dv, read });
+        }
+        let PreviewTargets { color, cv, dv, read, .. } = self.targets.as_ref()?;
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gpu_3d"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &cv, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &dv, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: cv, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: dv, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -256,7 +272,7 @@ impl Scene3dGpu {
                 pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
             }
         }
-        enc.copy_texture_to_buffer(color.as_image_copy(), wgpu::ImageCopyBuffer { buffer: &read, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } }, size);
+        enc.copy_texture_to_buffer(color.as_image_copy(), wgpu::ImageCopyBuffer { buffer: read, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } }, size);
         let sub = queue.submit(Some(enc.finish()));
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -272,6 +288,8 @@ impl Scene3dGpu {
         for (o, line) in out.chunks_mut(w as usize * 4).zip(data.chunks(row as usize)) {
             o.copy_from_slice(&line[..w as usize * 4]);
         }
+        drop(data);
+        read.unmap();
         Some(out)
     }
 }
@@ -348,6 +366,44 @@ mod tests {
     fn off_share(a: &[u8], b: &[u8]) -> f32 {
         let bad = a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| (*p as i32 - *q as i32).abs() > 12)).count();
         bad as f32 / (a.len() / 4) as f32
+    }
+
+    #[test]
+    #[ignore = "requires PAINT_CLIP_BENCH and a hardware adapter"]
+    fn clip_scene_speed() {
+        use std::time::Instant;
+        let path = std::env::var_os("PAINT_CLIP_BENCH").expect("CLIP file");
+        let mut renderer = Scene3dGpu::new(gpu().expect("requested GPU unavailable"));
+        for run in 0..2 {
+            let t = Instant::now();
+            let (doc, _) = paint_formats::clip_doc::load(std::path::Path::new(&path)).unwrap();
+            let (w, h) = (doc.width, doc.height);
+            eprintln!("load {run} {w}x{h} {:?}", t.elapsed());
+            let data = doc.layers.iter().find_map(|l| l.scene3d.as_deref()).expect("embedded model");
+            let mut scene = Scene::parse(&data.state);
+            let models = paint_3d::models_for(&scene, data).unwrap();
+            eprintln!("triangles {}", models.iter().map(|m| m.triangles).sum::<usize>());
+            if run == 0 { continue; }
+            let t = Instant::now();
+            let cpu = paint_3d::render::render(&scene, &models, w, h, 1);
+            eprintln!("CPU {:?}", t.elapsed());
+            let t = Instant::now();
+            let map = paint_3d::to_colormap(&cpu, w, h);
+            eprintln!("tiles {} {:?}", map.tiles.len(), t.elapsed());
+            assert!(map == doc.layers.iter().find(|l| l.scene3d.is_some()).unwrap().pixels);
+            for scale in [1, 2] {
+                let (rw, rh) = (w / scale, h / scale);
+                for pass in 0..7 {
+                    scene.camera.yaw += 0.015;
+                    let t = Instant::now();
+                    let img = renderer.draw(&scene, &models, rw, rh).expect("GPU preview");
+                    let gpu = t.elapsed();
+                    let px = paint_3d::preview_colormap(&img, rw, rh, w, h);
+                    eprintln!("scale {scale} pass {pass} GPU {gpu:?} total {:?} tiles {}", t.elapsed(), px.tiles.len());
+                    assert!(!px.tiles.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

@@ -413,7 +413,7 @@ fn pmx_gathers_textures_from_subfolders() {
     std::fs::write(dir.join("tex/skin.png"), &files[1].1).unwrap();
     let got = paint_3d::gather(&dir.join("figure.pmx")).unwrap();
     std::fs::remove_dir_all(&dir).ok();
-    assert!(got.iter().any(|(n, _)| n == "skin.png"), "{:?}", got.iter().map(|f| &f.0).collect::<Vec<_>>());
+    assert!(got.iter().any(|(n, _)| n == "tex/skin.png"), "{:?}", got.iter().map(|f| &f.0).collect::<Vec<_>>());
     assert!(!model::load(&got).unwrap().images.is_empty());
 }
 
@@ -472,4 +472,49 @@ fn collada_cube() {
     for n in (0..dae.len()).step_by(37) {
         let _ = model::load(&[("cube.dae".to_string(), dae.as_bytes()[..n].to_vec())]);
     }
+}
+
+#[test]
+fn posed_export_uses_visible_instances_and_world_positions() {
+    let (mut scene, mut models) = figure();
+    let original = render::bake(&scene, &models).unwrap();
+    scene.objects[0].pos.x += 2.0;
+    let mut hidden = Object::new(2);
+    hidden.visible = false;
+    scene.objects.push(hidden);
+    models.push(models[0].clone());
+    let posed = render::bake(&scene, &models).unwrap();
+    assert_eq!(posed.triangles, original.triangles);
+    assert!(posed.skins.is_empty());
+    let x = |m: &model::Model| m.meshes[0].prims[0].pos[0].x;
+    assert!((x(&posed) - x(&original) - 2.0).abs() < 0.0001);
+    scene.objects[0].visible = false;
+    assert!(render::bake(&scene, &models).is_err());
+}
+
+#[test]
+fn model_conversion_matrix() {
+    let (_, models) = figure();
+    for src in paint_3d::MODEL_OUT {
+        let encoded = paint_3d::export::encode(&models[0], src, "figure").unwrap();
+        let input = model::load(&encoded).unwrap_or_else(|e| panic!("{src}: {e}"));
+        for dst in paint_3d::MODEL_OUT {
+            let files = paint_3d::export::encode(&input, dst, "converted").unwrap();
+            let out = model::load(&files).unwrap_or_else(|e| panic!("{src} -> {dst}: {e}"));
+            assert_eq!(out.triangles, models[0].triangles, "{src} -> {dst}");
+        }
+    }
+}
+
+#[test]
+fn model_ids_are_local_to_a_document() {
+    let asset = |name: &str| Arc::new(paint_core::layer::Asset3d {
+        id: 17, name: "same.glb".into(), files: vec![("same.glb".into(), data(name).remove(0).1)],
+    });
+    let a = asset("figure.glb");
+    let b = asset("scene.glb");
+    let first = paint_3d::model_of(&a).unwrap();
+    let second = paint_3d::model_of(&b).unwrap();
+    assert_ne!(first.triangles, second.triangles);
+    assert_eq!(second.triangles, model::load(&b.files).unwrap().triangles);
 }

@@ -36,8 +36,18 @@ impl GridWarp {
     /// Нетронутая сетка: узлы на равных расстояниях.
     pub fn new(src: [f64; 4], cols: usize, rows: usize, kind: GridKind) -> Self {
         let (cols, rows) = (cols.clamp(1, 32), rows.clamp(1, 32));
-        let points = (0..=rows).flat_map(|j| (0..=cols).map(move |i| (i, j))).map(|(i, j)| home(src, cols, rows, i, j)).collect();
-        Self { src, cols, rows, points, kind, blend: false }
+        let points = (0..=rows)
+            .flat_map(|j| (0..=cols).map(move |i| (i, j)))
+            .map(|(i, j)| home(src, cols, rows, i, j))
+            .collect();
+        Self {
+            src,
+            cols,
+            rows,
+            points,
+            kind,
+            blend: false,
+        }
     }
 
     pub fn point(&self, i: usize, j: usize) -> [f64; 2] {
@@ -91,26 +101,37 @@ impl GridWarp {
         let [x0, y0, x1, y1] = self.src;
         for j in 0..=self.rows {
             let y = y0 + (y1 - y0) * j as f64 / self.rows as f64;
-            out.push((0..=self.cols * steps).map(|k| {
-                let x = x0 + (x1 - x0) * k as f64 / (self.cols * steps) as f64;
-                let (a, b) = self.apply(x, y);
-                [a, b]
-            }).collect());
+            out.push(
+                (0..=self.cols * steps)
+                    .map(|k| {
+                        let x = x0 + (x1 - x0) * k as f64 / (self.cols * steps) as f64;
+                        let (a, b) = self.apply(x, y);
+                        [a, b]
+                    })
+                    .collect(),
+            );
         }
         for i in 0..=self.cols {
             let x = x0 + (x1 - x0) * i as f64 / self.cols as f64;
-            out.push((0..=self.rows * steps).map(|k| {
-                let y = y0 + (y1 - y0) * k as f64 / (self.rows * steps) as f64;
-                let (a, b) = self.apply(x, y);
-                [a, b]
-            }).collect());
+            out.push(
+                (0..=self.rows * steps)
+                    .map(|k| {
+                        let y = y0 + (y1 - y0) * k as f64 / (self.rows * steps) as f64;
+                        let (a, b) = self.apply(x, y);
+                        [a, b]
+                    })
+                    .collect(),
+            );
         }
         out
     }
 }
 
 fn home(src: [f64; 4], cols: usize, rows: usize, i: usize, j: usize) -> [f64; 2] {
-    [src[0] + (src[2] - src[0]) * i as f64 / cols as f64, src[1] + (src[3] - src[1]) * j as f64 / rows as f64]
+    [
+        src[0] + (src[2] - src[0]) * i as f64 / cols as f64,
+        src[1] + (src[3] - src[1]) * j as f64 / rows as f64,
+    ]
 }
 
 /// Веса узлов `0..=n` в точке `t` (0..1).
@@ -161,17 +182,42 @@ fn weights(kind: GridKind, n: usize, t: f64) -> Vec<f64> {
 fn basis(i: usize, p: usize, t: f64, k: &[f64]) -> f64 {
     if p == 0 {
         let last = t >= 1.0 && k[i + 1] >= 1.0 && k[i] < 1.0;
-        return if (k[i] <= t && t < k[i + 1]) || last { 1.0 } else { 0.0 };
+        return if (k[i] <= t && t < k[i + 1]) || last {
+            1.0
+        } else {
+            0.0
+        };
     }
-    let a = if k[i + p] > k[i] { (t - k[i]) / (k[i + p] - k[i]) * basis(i, p - 1, t, k) } else { 0.0 };
-    let b = if k[i + p + 1] > k[i + 1] { (k[i + p + 1] - t) / (k[i + p + 1] - k[i + 1]) * basis(i + 1, p - 1, t, k) } else { 0.0 };
+    let a = if k[i + p] > k[i] {
+        (t - k[i]) / (k[i + p] - k[i]) * basis(i, p - 1, t, k)
+    } else {
+        0.0
+    };
+    let b = if k[i + p + 1] > k[i + 1] {
+        (k[i + p + 1] - t) / (k[i + p + 1] - k[i + 1]) * basis(i + 1, p - 1, t, k)
+    } else {
+        0.0
+    };
     a + b
 }
 
 /// Пиксели слоя после деформации сеткой (как `selection::warp_pixels`).
-pub fn warp_pixels(src: &ColorMap, sel: &Selection, g: &GridWarp, mode: crate::resample::Mode) -> (ColorMap, MaskMap) {
+pub fn warp_pixels(
+    src: &ColorMap,
+    sel: &Selection,
+    g: &GridWarp,
+    mode: crate::resample::Mode,
+) -> (ColorMap, MaskMap) {
+    // Avoid recompositing partially selected pixels on an unchanged grid.
+    if (0..=g.rows).all(|j| (0..=g.cols).all(|i| g.shift(i, j) == [0., 0.])) {
+        return (src.clone_parallel(), sel.mask.clone());
+    }
     let whole = sel.mask.tiles.is_empty();
-    let bounds = if whole { crate::selection::content_bounds(src) } else { sel.bounds() };
+    let bounds = if whole {
+        crate::selection::content_bounds(src)
+    } else {
+        sel.bounds()
+    };
     if bounds.is_none() {
         return (src.clone(), sel.mask.clone());
     }
@@ -195,47 +241,103 @@ pub fn warp_pixels(src: &ColorMap, sel: &Selection, g: &GridWarp, mode: crate::r
         bx1 = bx1.max(p[2]);
         by1 = by1.max(p[3]);
     }
-    let (dx0, dy0) = (bx0.floor() as i32 - 1, by0.floor() as i32 - 1);
-    let (dx1, dy1) = (bx1.ceil() as i32 + 1, by1.ceil() as i32 + 1);
-    let (dw, dh) = ((dx1 - dx0) as usize, (dy1 - dy0) as usize);
-    if dw * dh > 1 << 28 {
-        return (src.clone(), sel.mask.clone());
-    }
-    // два слоя обратного отображения: первое попадание и (при складке) следующее
-    let mut first: Vec<Option<(f64, f64)>> = vec![None; dw * dh];
-    let mut second: Vec<Option<(f64, f64)>> = if g.blend { vec![None; dw * dh] } else { Vec::new() };
     let at = |i: usize, j: usize| fwd[j * (nu + 1) + i];
+    let mut active_src = std::collections::HashSet::new();
+    if whole {
+        active_src.extend(src.tiles.keys().copied());
+    } else {
+        active_src.extend(sel.mask.tiles.keys().copied());
+    }
+    let mut tris = Vec::new();
+    let mut keys = std::collections::HashSet::new();
     for j in 0..nv {
         for i in 0..nu {
             let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
             for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
-                raster(&tri, dx0, dy0, dw, dh, |idx, s| {
-                    if g.blend && first[idx].is_some() {
-                        second[idx] = Some(s);
-                    } else {
-                        first[idx] = Some(s);
-                    }
+                let sx0 = tri.iter().map(|p| p[0]).fold(f64::MAX, f64::min).floor() as i32;
+                let sx1 = tri.iter().map(|p| p[0]).fold(f64::MIN, f64::max).ceil() as i32;
+                let sy0 = tri.iter().map(|p| p[1]).fold(f64::MAX, f64::min).floor() as i32;
+                let sy1 = tri.iter().map(|p| p[1]).fold(f64::MIN, f64::max).ceil() as i32;
+                let halo = 4;
+                let near = active_src.iter().any(|&(tx, ty)| {
+                    tx >= (sx0.div_euclid(64) - halo)
+                        && tx <= (sx1.div_euclid(64) + halo)
+                        && ty >= (sy0.div_euclid(64) - halo)
+                        && ty <= (sy1.div_euclid(64) + halo)
                 });
+                if !near {
+                    continue;
+                }
+                tris.push(tri);
+                let xa = (tri.iter().map(|p| p[2]).fold(f64::MAX, f64::min) - 0.5).ceil() as i32;
+                let xb = (tri.iter().map(|p| p[2]).fold(f64::MIN, f64::max) - 0.5).floor() as i32;
+                let ya = (tri.iter().map(|p| p[3]).fold(f64::MAX, f64::min) - 0.5).ceil() as i32;
+                let yb = (tri.iter().map(|p| p[3]).fold(f64::MIN, f64::max) - 0.5).floor() as i32;
+                if xa <= xb && ya <= yb {
+                    for ty in ya.div_euclid(64)..=yb.div_euclid(64) {
+                        for tx in xa.div_euclid(64)..=xb.div_euclid(64) {
+                            keys.insert((tx, ty));
+                        }
+                    }
+                }
             }
         }
     }
-    let lookup = |table: &Vec<Option<(f64, f64)>>, x: f64, y: f64| -> Option<(f64, f64)> {
-        let (i, j) = ((x.floor() as i32 - dx0) as usize, (y.floor() as i32 - dy0) as usize);
-        if i >= dw || j >= dh {
-            return None;
+    let mut maps = std::collections::HashMap::new();
+    for &(tx, ty) in &keys {
+        let mut first = vec![None; 4096];
+        let mut second = vec![None; 4096];
+        for tri in &tris {
+            raster(tri, tx * 64, ty * 64, 64, 64, |idx, v| {
+                if g.blend && first[idx].is_some() {
+                    second[idx] = Some(v)
+                } else {
+                    first[idx] = Some(v)
+                }
+            });
         }
-        table[j * dw + i]
+        maps.insert((tx, ty), (first, second));
+    }
+    let (dx0, dy0, dx1, dy1) = (
+        bx0.floor() as i32 - 1,
+        by0.floor() as i32 - 1,
+        bx1.ceil() as i32 + 1,
+        by1.ceil() as i32 + 1,
+    );
+    let sb = (
+        x0.floor() as i32,
+        y0.floor() as i32,
+        x1.ceil() as i32,
+        y1.ceil() as i32,
+    );
+    let lookup = |which: usize, x: f64, y: f64| -> Option<(f64, f64)> {
+        let (px, py) = (x.floor() as i32, y.floor() as i32);
+        let (a, b) = maps.get(&(px.div_euclid(64), py.div_euclid(64)))?;
+        let i = py.rem_euclid(64) as usize * 64 + px.rem_euclid(64) as usize;
+        if which == 0 { a[i] } else { b[i] }
     };
-    let a = |x: f64, y: f64| lookup(&first, x, y);
-    let b = |x: f64, y: f64| lookup(&second, x, y);
-    let sb = (x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+    let a = |x, y| lookup(0, x, y);
+    let b = |x, y| lookup(1, x, y);
     let layers: Vec<&crate::selection::BackMap<'_>> = if g.blend { vec![&a, &b] } else { vec![&a] };
-    crate::selection::warp_core(src, sel, sb, (dx0, dy0, dx1, dy1), mode, &layers)
+    let mut result = crate::selection::TiledWarp::new(src, sel, sb, mode);
+    result.render(
+        &keys.into_iter().collect::<Vec<_>>(),
+        (dx0, dy0, dx1, dy1),
+        &layers,
+    );
+    result.finish()
 }
 
 /// Треугольник `tri` (точки: источник x, y; результат x, y) — по точкам результата (центры
 /// пикселей); для каждой — точка источника (линейно внутри треугольника).
-fn raster(tri: &[[f64; 4]; 3], ox: i32, oy: i32, w: usize, h: usize, mut put: impl FnMut(usize, (f64, f64))) {
+fn raster(
+    tri: &[[f64; 4]; 3],
+    ox: i32,
+    oy: i32,
+    w: usize,
+    h: usize,
+    mut put: impl FnMut(usize, (f64, f64)),
+) {
     let [a, b, c] = *tri;
     let det = (b[2] - a[2]) * (c[3] - a[3]) - (c[2] - a[2]) * (b[3] - a[3]);
     if det.abs() < 1e-12 {
@@ -259,7 +361,13 @@ fn raster(tri: &[[f64; 4]; 3], ox: i32, oy: i32, w: usize, h: usize, mut put: im
             if i >= w || j >= h {
                 continue;
             }
-            put(j * w + i, (l0 * a[0] + l1 * b[0] + l2 * c[0], l0 * a[1] + l1 * b[1] + l2 * c[1]));
+            put(
+                j * w + i,
+                (
+                    l0 * a[0] + l1 * b[0] + l2 * c[0],
+                    l0 * a[1] + l1 * b[1] + l2 * c[1],
+                ),
+            );
         }
     }
 }
@@ -275,7 +383,10 @@ mod tests {
         assert_eq!(g.apply(123.0, 77.0), (123.0, 77.0));
         g.points[4] = [260.0, 240.0];
         let (x, y) = g.apply(200.0, 200.0);
-        assert!((x - 215.0).abs() < 1e-9 && (y - 210.0).abs() < 1e-9, "{x} {y}");
+        assert!(
+            (x - 215.0).abs() < 1e-9 && (y - 210.0).abs() < 1e-9,
+            "{x} {y}"
+        );
         assert_eq!(g.apply(0.0, 0.0), (0.0, 0.0));
         for n in 1..=5 {
             let g = GridWarp::new([10.0, 20.0, 330.0, 220.0], n, n, GridKind::Lattice);
@@ -296,6 +407,33 @@ mod tests {
         assert!((x - 300.0).abs() < 1e-9);
     }
 
+    #[test]
+    fn sparse_grid_preserves_distant_pixels_selection_and_mask() {
+        let n = 30_000;
+        let mut src = ColorMap::new();
+        let mut sel = Selection::default();
+        let mut mask = crate::tile::MaskMap::new();
+        for i in [0, n - 1] {
+            src.set(i, i, [1200, 600, 0, 32768]);
+            sel.mask.set(i, i, 32768);
+            mask.set(i, i, 16384);
+        }
+        let mut g = GridWarp::new([0., 0., n as f64, n as f64], 2, 2, GridKind::Mesh);
+        g.points[4] = [n as f64 / 2. + 20., n as f64 / 2.];
+        let now = std::time::Instant::now();
+        let (out, moved) = warp_pixels(&src, &sel, &g, crate::resample::Mode::Bilinear);
+        eprintln!(
+            "sparse grid {n}: {:?}, tiles {}",
+            now.elapsed(),
+            out.tiles.len()
+        );
+        assert!(out.get(0, 0)[3] > 0 && out.get(n - 1, n - 1)[3] > 0);
+        assert!(moved.get(0, 0) > 32700);
+        assert!(moved.get(n - 1, n - 1) > 32700);
+        assert_eq!(out.get(n / 2 + 20, n / 2)[3], 0);
+        assert_eq!(moved.get(n / 2 + 20, n / 2), 0);
+    }
+
     /// Деформация двигает краску: точка в середине уходит за узлом.
     #[test]
     fn pixels_follow_the_grid() {
@@ -311,7 +449,12 @@ mod tests {
         }
         let mut g = GridWarp::new([0.0, 0.0, 200.0, 200.0], 2, 2, GridKind::Mesh);
         g.points[4] = [140.0, 100.0];
-        let (out, _) = warp_pixels(&src, &Selection::default(), &g, crate::resample::Mode::Bilinear);
+        let (out, _) = warp_pixels(
+            &src,
+            &Selection::default(),
+            &g,
+            crate::resample::Mode::Bilinear,
+        );
         assert!(out.get(140, 100)[3] > 0 && out.get(100, 100)[3] == 0);
     }
 }

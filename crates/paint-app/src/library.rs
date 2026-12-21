@@ -4,7 +4,7 @@
 //! Исходные файлы копируются в `library/originals/` — библиотека не зависит от того, где они
 //! лежали. Окно библиотеки — в `main.rs`.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use paint_brush::{Brush, Kv};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub id: String,
     pub name: String,
+    /// Original import label, retained only when renamed by the user.
+    pub import_name: Option<String>,
     /// Откуда: «Clip Studio», «Krita», «Photoshop», «GIMP», «GrazySAI».
     pub source: String,
     /// Набор — имя исходного файла без расширения.
@@ -28,6 +30,38 @@ pub struct Entry {
 pub struct Library {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
+}
+
+/// One directory scan per batch, including suffixes beyond gaps in the numbering.
+#[derive(Default)]
+pub struct Originals {
+    names: std::collections::HashMap<String, std::collections::BTreeSet<u32>>,
+    scanned: bool,
+}
+
+impl Originals {
+    fn reserve(&mut self, stem: &str) {
+        self.names.entry(stem.to_owned()).or_default().insert(1);
+        if let Some((base, suffix)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+            if let Ok(n) = suffix.parse::<u32>() {
+                if n > 1 && suffix == n.to_string() {
+                    self.names.entry(base.to_owned()).or_default().insert(n);
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, dir: &Path, entries: &[Entry]) -> std::io::Result<()> {
+        if self.scanned { return Ok(()); }
+        for file in std::fs::read_dir(dir)? {
+            if let Some(stem) = file?.path().file_stem() {
+                self.reserve(&stem.to_string_lossy());
+            }
+        }
+        for e in entries { self.reserve(&e.set); }
+        self.scanned = true;
+        Ok(())
+    }
 }
 
 /// Расширения файлов, которые принимает библиотека.
@@ -50,8 +84,15 @@ impl Library {
 
     pub fn at(dir: PathBuf) -> Self {
         let s = std::fs::read_to_string(dir.join("library.txt")).map(|t| Kv::from_text(&t)).unwrap_or_default();
-        let n = s.f32("count").map_or(0, |v| v as usize).min(100_000);
-        let entries = (0..n)
+        let count = s.str("count").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        // Read only actual rows, in numeric order, ignoring stale keys after deletion.
+        let mut rows: Vec<_> = s.keys().filter_map(|key| {
+            let index = key.strip_suffix(".id")?.parse::<usize>().ok()?;
+            (index < count).then_some(index)
+        }).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let entries = rows.into_iter()
             .filter_map(|i| {
                 let k = |f: &str| format!("{i}.{f}");
                 let id = s.str(&k("id"))?.to_string();
@@ -61,27 +102,34 @@ impl Library {
                 }
                 Some(Entry {
                     name: s.str(&k("name")).unwrap_or("").to_string(),
+                    import_name: s.str(&k("import_name")).map(str::to_owned),
                     source: s.str(&k("source")).unwrap_or("").to_string(),
                     set: s.str(&k("set")).unwrap_or("").to_string(),
                     tags: s.str(&k("tags")).unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect(),
                     fav: s.bool(&k("fav")).unwrap_or(false),
                     new: s.bool(&k("new")).unwrap_or(false),
-                    added: s.f32(&k("added")).map_or(0, |v| v as u64),
+                    added: s.str(&k("added")).and_then(|v| v.parse().ok()).unwrap_or(0),
                     id,
                 })
             })
-            .filter(|e| dir.join(format!("{}.gsbrush", e.id)).exists())
+            .filter(|e| dir.join(format!("{}.gsbrush", e.id)).is_file())
             .collect();
         Self { dir, entries }
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> Result<(), String> {
+        self.save_entries(self.entries.iter())
+    }
+
+    fn save_entries<'a>(&self, entries: impl Iterator<Item = &'a Entry>) -> Result<(), String> {
         let mut s = Kv::default();
-        s.set("count", self.entries.len());
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut count = 0;
+        for (i, e) in entries.enumerate() {
+            count += 1;
             let k = |f: &str| format!("{i}.{f}");
             s.set(&k("id"), &e.id);
             s.set(&k("name"), &e.name);
+            if let Some(name) = &e.import_name { s.set(&k("import_name"), name); }
             s.set(&k("source"), &e.source);
             s.set(&k("set"), &e.set);
             s.set(&k("tags"), e.tags.join(", "));
@@ -89,8 +137,20 @@ impl Library {
             s.set(&k("new"), e.new as u8);
             s.set(&k("added"), e.added);
         }
-        let _ = std::fs::create_dir_all(&self.dir);
-        let _ = paint_core::io::write_atomic(&self.dir.join("library.txt"), s.to_text().as_bytes());
+        s.set("count", count);
+        let path = self.dir.join("library.txt");
+        std::fs::create_dir_all(&self.dir)
+            .and_then(|_| paint_core::io::write_atomic(&path, s.to_text().as_bytes()))
+            .map_err(|e| trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]))
+    }
+
+    /// Revert only the uncommitted tail of a batch. Keep the original backups.
+    pub fn rollback_import(&mut self, start: usize) {
+        for entry in self.entries.drain(start..) {
+            for ext in ["gsbrush", "png"] {
+                let _ = std::fs::remove_file(self.dir.join(format!("{}.{ext}", entry.id)));
+            }
+        }
     }
 
     fn fresh_id(&self) -> String {
@@ -98,7 +158,8 @@ impl Library {
         let mut n = 0u32;
         loop {
             let id = format!("b{t:x}{n}");
-            if !self.entries.iter().any(|e| e.id == id) && !self.dir.join(format!("{id}.gsbrush")).exists() {
+            if !self.entries.iter().any(|e| e.id == id) && !self.dir.join(format!("{id}.gsbrush")).exists()
+                && !self.dir.join(format!("{id}.png")).exists() {
                 return id;
             }
             n += 1;
@@ -109,19 +170,19 @@ impl Library {
     pub fn add(&mut self, brush: &Brush, name: &str, source: &str, set: &str) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let id = self.fresh_id();
-        paint_brush::save(&self.dir.join(format!("{id}.gsbrush")), &[(brush, name.to_string())]).map_err(|e| e.to_string())?;
+        paint_brush::save(&self.dir.join(format!("{id}.gsbrush")), &[(brush, name.to_string())]).map_err(crate::i18n::brush_error)?;
         let (w, h) = (240, 60);
         let rgba = brush.preview_layer_rgba(w, h);
         let _ = paint_core::io::save_image(&self.dir.join(format!("{id}.png")), w, h, &rgba);
         let added = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        self.entries.push(Entry { id: id.clone(), name: name.to_string(), source: source.to_string(), set: set.to_string(), tags: Vec::new(), fav: false, new: true, added });
+        self.entries.push(Entry { id: id.clone(), name: name.to_string(), import_name: None, source: source.to_string(), set: set.to_string(), tags: Vec::new(), fav: false, new: true, added });
         Ok(id)
     }
 
     /// Кисть из библиотеки (картинки отпечатков и текстуры — в свою папку программы).
     pub fn load(&self, id: &str) -> Option<Brush> {
         let files = paint_formats::pack::read(&self.dir.join(format!("{id}.gsbrush"))).ok()?;
-        paint_brush::from_files(&files, tr("Кисть")).into_iter().next()
+        paint_brush::from_files(&files, tr("Кисть")).ok()?.into_iter().next()
     }
 
     /// Образец мазка: RGBA и размер.
@@ -129,51 +190,148 @@ impl Library {
         paint_core::io::load_image(&self.dir.join(format!("{id}.png"))).ok()
     }
 
-    pub fn remove(&mut self, id: &str) {
-        self.entries.retain(|e| e.id != id);
-        let _ = std::fs::remove_file(self.dir.join(format!("{id}.gsbrush")));
-        let _ = std::fs::remove_file(self.dir.join(format!("{id}.png")));
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        self.remove_matching(|entry| entry.id == id).map(|_| ())
     }
 
-    /// Удалить все кисти выбранного раздела «Наборы»; исходные импортированные файлы
-    /// в `originals/` сохраняются как резервные копии.
-    pub fn remove_set(&mut self, set: &str) -> Vec<String> {
-        if set.is_empty() {
-            return Vec::new();
-        }
-        let ids: Vec<String> = self.entries.iter().filter(|e| e.set == set).map(|e| e.id.clone()).collect();
+    /// Исходные файлы в originals/ сохраняются как резервные копии.
+    pub fn remove_set(&mut self, set: &str) -> Result<Vec<String>, String> {
+        self.remove_matching(|entry| !set.is_empty() && entry.set == set)
+    }
+
+    fn remove_matching(&mut self, matches: impl Fn(&Entry) -> bool) -> Result<Vec<String>, String> {
+        let ids: Vec<_> = self.entries.iter().filter(|e| matches(e)).map(|e| e.id.clone()).collect();
+        if ids.is_empty() { return Ok(ids); }
+        // Publish the new index before changing the live list or deleting any files.
+        self.save_entries(self.entries.iter().filter(|e| !matches(e)))?;
+        self.entries.retain(|e| !matches(e));
+        let retained: std::collections::HashSet<_> = self.entries.iter().map(|e| &e.id).collect();
         for id in &ids {
-            self.remove(id);
+            if retained.contains(id) { continue; }
+            for ext in ["gsbrush", "png"] {
+                let _ = std::fs::remove_file(self.dir.join(format!("{id}.{ext}")));
+            }
         }
-        ids
+        Ok(ids)
     }
 
+    pub fn edit(&mut self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<(), String> {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else { return Ok(()) };
+        let mut draft = self.entries[i].clone();
+        change(&mut draft);
+        if draft != self.entries[i] {
+            self.save_entries(self.entries.iter().enumerate().map(|(j, e)| if i == j { &draft } else { e }))?;
+            self.entries[i] = draft;
+        }
+        Ok(())
+    }
+
+    pub fn mark_seen(&mut self) -> Result<(), String> {
+        let fresh: Vec<_> = self.entries.iter().enumerate().filter_map(|(i, e)| e.new.then_some(i)).collect();
+        if fresh.is_empty() { return Ok(()); }
+        for &i in &fresh { self.entries[i].new = false; }
+        if let Err(error) = self.save() {
+            for i in fresh { self.entries[i].new = true; }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.id == id)
     }
 
-    /// Копия исходного файла в `originals/` (если такого ещё нет).
-    pub fn keep_original(&self, path: &Path) {
+    /// Повторный импорт использует ту же копию. Для одноимённых файлов
+    /// с другим содержимым возвращаем номер, общий для копии и набора.
+    pub fn keep_original(&self, path: &Path, originals: &mut Originals) -> std::io::Result<u32> {
+        use std::fs::File;
+        use std::io::{ErrorKind, Read, Seek};
         let dir = self.dir.join("originals");
-        let Some(name) = path.file_name() else { return };
-        let to = dir.join(name);
-        if !to.exists() && std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::copy(path, to);
+        let stem = path.file_stem().ok_or(ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(&dir)?;
+        let mut input = File::open(path)?;
+        let len = input.metadata()?.len();
+        originals.scan(&dir, &self.entries)?;
+        let key = stem.to_string_lossy();
+        let target = |number: u32| {
+            let mut name = stem.to_os_string();
+            if number > 1 { name.push(format!(" ({number})")); }
+            if let Some(ext) = path.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            dir.join(name)
+        };
+        // Compare existing copies before filling a hole left by a removed backup.
+        let used = originals.names.get(key.as_ref());
+        for &number in used.into_iter().flatten() {
+            let to = target(number);
+            let info = match to.symlink_metadata() {
+                Ok(info) => info,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !info.is_file() || info.len() != len { continue; }
+            input.rewind()?;
+            let mut previous = File::open(&to)?;
+            let (mut left, mut right) = ([0; 16384], [0; 16384]);
+            loop {
+                let n = input.read(&mut left)?;
+                if n == 0 { return Ok(number); }
+                previous.read_exact(&mut right[..n])?;
+                if left[..n] != right[..n] { break; }
+            }
         }
+        input.rewind()?;
+        for number in 1..=u32::MAX {
+            if used.is_some_and(|slots| slots.contains(&number)) { continue; }
+            let to = target(number);
+            // A literal name such as "Ink (2)" can itself have a numbered copy.
+            let candidate = to.file_stem().ok_or(ErrorKind::InvalidInput)?.to_string_lossy();
+            if originals.names.get(candidate.as_ref()).is_some_and(|slots| slots.contains(&1)) { continue; }
+            let mut output = match File::create_new(&to) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let copied = std::io::copy(&mut input, &mut output);
+            drop(output);
+            copied.inspect_err(|_| { let _ = std::fs::remove_file(&to); })?;
+            originals.reserve(&candidate);
+            return Ok(number);
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 
-    /// Все «откуда», наборы и метки — для навигации (по алфавиту, без повторов).
-    pub fn groups(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let mut sources: Vec<String> = self.entries.iter().map(|e| e.source.clone()).collect();
-        let mut sets: Vec<String> = self.entries.iter().map(|e| e.set.clone()).filter(|s| !s.is_empty()).collect();
-        let mut tags: Vec<String> = self.entries.iter().flat_map(|e| e.tags.clone()).collect();
-        for v in [&mut sources, &mut sets, &mut tags] {
-            v.sort_by_key(|s| s.to_lowercase());
-            v.dedup();
+    /// Count each brush just once per tag, even if a tag was entered twice.
+    pub fn groups(&self) -> (GroupCounts, GroupCounts, GroupCounts) {
+        use std::collections::HashMap;
+        type Counts<'a> = HashMap<&'a str, (usize, Option<usize>)>;
+        fn add<'a>(counts: &mut Counts<'a>, key: &'a str, index: usize) {
+            if key.is_empty() { return; }
+            let (n, last) = counts.entry(key).or_default();
+            if *last != Some(index) {
+                *n += 1;
+                *last = Some(index);
+            }
         }
-        (sources, sets, tags)
+        fn sorted(counts: Counts<'_>) -> GroupCounts {
+            let mut rows: Vec<_> = counts.into_iter().map(|(k, (n, _))| (k.to_owned(), n)).collect();
+            rows.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+            rows
+        }
+        let (mut sources, mut sets, mut tags) = (Counts::new(), Counts::new(), Counts::new());
+        for (i, e) in self.entries.iter().enumerate() {
+            add(&mut sources, &e.source, i);
+            add(&mut sets, &e.set, i);
+            for tag in &e.tags { add(&mut tags, tag, i); }
+        }
+        (sorted(sources), sorted(sets), sorted(tags))
     }
 }
+
+type GroupCounts = Vec<(String, usize)>;
 
 /// Что показывать в окне библиотеки.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -188,7 +346,8 @@ pub enum Filter {
 }
 
 impl Filter {
-    pub fn matches(&self, e: &Entry, search: &str) -> bool {
+    /// The caller trims and lowercases the search once per frame.
+    pub fn matches(&self, e: &Entry, q: &str) -> bool {
         let ok = match self {
             Filter::All => true,
             Filter::Fav => e.fav,
@@ -197,8 +356,7 @@ impl Filter {
             Filter::Set(s) => &e.set == s,
             Filter::Tag(t) => e.tags.contains(t),
         };
-        let q = search.trim().to_lowercase();
-        ok && (q.is_empty() || e.name.to_lowercase().contains(&q) || e.set.to_lowercase().contains(&q) || e.tags.iter().any(|t| t.to_lowercase().contains(&q)))
+        ok && (q.is_empty() || e.name.to_lowercase().contains(q) || e.set.to_lowercase().contains(q) || e.tags.iter().any(|t| t.to_lowercase().contains(q)))
     }
 }
 
@@ -215,7 +373,7 @@ mod tests {
         let b = paint_brush::ToolKind::Pencil.new_brush();
         let id = lib.add(&b, "Проба", "Krita", "набор").unwrap();
         lib.get_mut(&id).unwrap().tags = vec!["линии".into()];
-        lib.save();
+        lib.save().unwrap();
         let back = Library::at(dir.clone());
         assert_eq!(back.entries.len(), 1);
         assert_eq!(back.entries[0].tags, vec!["линии".to_string()]);
@@ -226,9 +384,39 @@ mod tests {
         assert!(Filter::All.matches(&back.entries[0], "проб"));
         assert!(!Filter::Fav.matches(&back.entries[0], ""));
         let mut back = back;
-        back.remove(&id);
+        back.remove(&id).unwrap();
+        assert!(Library::at(dir.clone()).entries.is_empty());
         assert!(!dir.join(format!("{id}.gsbrush")).exists());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn failed_delete_preserves_library_and_files() {
+        let dir = std::env::temp_dir().join(format!("gs-delete-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut lib = Library::at(dir.clone());
+        let brush = paint_brush::ToolKind::Pencil.new_brush();
+        let a = lib.add(&brush, "a", "CSP", "A").unwrap();
+        lib.add(&brush, "b", "CSP", "B").unwrap();
+        lib.add(&brush, "c", "CSP", "A").unwrap();
+        lib.save().unwrap();
+        let before = lib.entries.clone();
+        let index = dir.join("library.txt");
+        let backup = dir.join("saved.txt");
+        std::fs::rename(&index, &backup).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        assert!(lib.remove(&a).is_err());
+        assert_eq!(lib.entries, before);
+        assert!(lib.remove_set("A").is_err());
+        assert_eq!(lib.entries, before);
+        for entry in &before {
+            assert!(lib.load(&entry.id).is_some());
+            assert!(lib.preview(&entry.id).is_some());
+        }
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::rename(backup, index).unwrap();
+        assert_eq!(Library::at(dir.clone()).entries, before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -242,9 +430,8 @@ mod tests {
         let c = lib.add(&brush, "c", "Krita", "set B").unwrap();
         std::fs::create_dir_all(dir.join("originals")).unwrap();
         std::fs::write(dir.join("originals/source.sut"), b"backup").unwrap();
-        assert!(lib.remove_set("").is_empty());
-        assert_eq!(lib.remove_set("set A"), vec![a.clone(), b.clone()]);
-        lib.save();
+        assert!(lib.remove_set("").unwrap().is_empty());
+        assert_eq!(lib.remove_set("set A").unwrap(), vec![a.clone(), b.clone()]);
         assert!(!dir.join(format!("{a}.gsbrush")).exists());
         assert!(!dir.join(format!("{b}.png")).exists());
         assert!(dir.join(format!("{c}.gsbrush")).exists());

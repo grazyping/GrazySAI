@@ -21,70 +21,87 @@ pub struct EmbeddedModel {
 
 /// Извлечь все модели холста. Не выполняет код из файла и не меняет исходник.
 pub fn read_models(path: &Path) -> Res<Vec<EmbeddedModel>> {
+    let mut out = Vec::new();
+    visit_models(path, |_, result| {
+        out.push(result?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Process one loader at a time. The visitor decides whether a bad model
+/// invalidates the whole scene or can be skipped during separate exports.
+pub fn visit_models(
+    path: &Path,
+    mut visit: impl FnMut(i64, Res<EmbeddedModel>) -> Res<()>,
+) -> Res<()> {
     let mut clip = ClipFile::open(File::open(path)?)?;
     let database = clip.open_database()?;
     if database.schema().table("Canvas3DModelLoader").is_none() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let rows = {
-        let mut stmt = database.connection().prepare(
-            "SELECT MainId, ModelType, ModelData FROM Canvas3DModelLoader ORDER BY MainId",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    if rows.len() > 128 {
-        return Err("слишком много встроенных 3D-моделей CLIP".into());
-    }
-    let mut out = Vec::with_capacity(rows.len());
+    let mut stmt = database.connection().prepare(
+        "SELECT MainId, ModelType, ModelData FROM Canvas3DModelLoader ORDER BY MainId LIMIT 129",
+    )?;
+    let mut rows = stmt.query([])?;
     let mut total_bytes = 0u64;
-    for (loader_id, model_type, identifier) in rows {
-        let body = if identifier.starts_with(b"\x14\0\0\0CLIP_STUDIO_3D_DATA2") {
-            identifier
-        } else {
-            let object = clip
-                .resolve_external_object(&database, &identifier)?
-                .ok_or_else(|| format!("3D-модель {loader_id}: внешний блок не найден"))?;
-            clip.read_external_body(&object, MAX_MODEL_BYTES)?
-        };
-        total_bytes = total_bytes
-            .checked_add(u64::try_from(body.len())?)
-            .ok_or("слишком много 3D-данных CLIP")?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        if count > 128 {
+            return Err("слишком много встроенных 3D-моделей CLIP".into());
+        }
+        let loader_id = row.get::<_, i64>(0)?;
+        let result = (|| -> Res<EmbeddedModel> {
+            let model_type = row.get::<_, i64>(1)?;
+            let identifier = row.get_ref(2)?.as_blob()?;
+            if identifier.len() as u64 > MAX_MODEL_BYTES {
+                return Err("слишком большой блок 3D-модели CLIP".into());
+            }
+            let external;
+            let body = if identifier.starts_with(b"\x14\0\0\0CLIP_STUDIO_3D_DATA2") {
+                identifier
+            } else {
+                let object = clip
+                    .resolve_external_object(&database, identifier)?
+                    .ok_or("внешний блок не найден")?;
+                external = clip.read_external_body(&object, MAX_MODEL_BYTES)?;
+                &external
+            };
+            total_bytes += body.len() as u64;
+            if total_bytes > MAX_TOTAL_MODEL_BYTES {
+                return Err("слишком много 3D-данных CLIP".into());
+            }
+            parse_body(loader_id, model_type, body)
+        })();
         if total_bytes > MAX_TOTAL_MODEL_BYTES {
             return Err("слишком много 3D-данных CLIP".into());
         }
-        out.push(parse_body(loader_id, model_type, &body)?);
+        visit(
+            loader_id,
+            result.map_err(|e| format!("3D #{loader_id} — {e}").into()),
+        )?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Разобрать сетки, материалы и иерархию 3D-моделей, встроенных в `.clip`.
 pub fn load_models(path: &Path) -> Res<Vec<Model>> {
-    read_models(path)?
-        .into_iter()
-        .map(|embedded| {
-            if embedded.kind != "catalog_object" || embedded.revision != 2 {
-                return Err(format!(
-                    "неподдерживаемая 3D-модель CLIP: {} v{}",
-                    embedded.kind, embedded.revision
-                )
-                .into());
-            }
-            let tables =
-                crate::clip_3d_cipher::inflate(&embedded.payload, embedded.declared_data_len)?;
-            crate::clip_3d_mesh::decode(&tables)
-        })
-        .collect()
+    read_models(path)?.into_iter().map(decode_model).collect()
 }
 
+/// Decode one loader independently so an unsupported neighbour can be reported separately.
+pub fn decode_model(embedded: EmbeddedModel) -> Res<Model> {
+    if embedded.kind != "catalog_object" || embedded.revision != 2 {
+        return Err(format!(
+            "неподдерживаемая 3D-модель CLIP: {} v{}",
+            embedded.kind, embedded.revision
+        )
+        .into());
+    }
+    let tables = crate::clip_3d_cipher::inflate(&embedded.payload, embedded.declared_data_len)?;
+    crate::clip_3d_mesh::decode(&tables)
+}
 /// Все 3D-объекты документа как одна сцена для конвертера и слоя GrazySAI.
 pub fn load_model(path: &Path) -> Res<Model> {
     let models = load_models(path)?;

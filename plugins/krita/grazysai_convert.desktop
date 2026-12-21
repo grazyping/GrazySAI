@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=grazysai_convert
+X-Python-2-Compatible=false
+Name=GrazySAI Convert
+Comment=Open layered documents and extract CLIP layers and 3D models
+Comment[ru]=Открытие рисунков со слоями и извлечение слоёв и 3D-моделей из CLIP

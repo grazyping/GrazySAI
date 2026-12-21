@@ -309,7 +309,7 @@ fn gdi_family(face: &ttf_parser::Face) -> Option<String> {
 }
 
 /// Файлы шрифтов системы и номера в коллекциях.
-#[cfg(all(not(windows), not(target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
 fn font_files() -> Vec<(std::path::PathBuf, u32)> {
     let Ok(o) = std::process::Command::new("fc-list").args(["-f", "%{file}|%{index}\n"]).output() else { return Vec::new() };
     String::from_utf8_lossy(&o.stdout)
@@ -321,12 +321,15 @@ fn font_files() -> Vec<(std::path::PathBuf, u32)> {
         .collect()
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 fn font_files() -> Vec<(std::path::PathBuf, u32)> {
     use fontdb::Source;
 
     let mut db = fontdb::Database::new();
+    #[cfg(target_os = "android")]
     db.load_fonts_dir("/system/fonts");
+    #[cfg(target_os = "macos")]
+    db.load_system_fonts();
     db.faces()
         .filter_map(|face| match &face.source {
             Source::File(path) => Some((path.clone(), face.index)),
@@ -367,7 +370,7 @@ fn find_font_file(name: &str) -> Option<(std::path::PathBuf, u32)> {
     fc_match(name)
 }
 
-#[cfg(all(not(windows), not(target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
 fn fc_match(name: &str) -> Option<(std::path::PathBuf, u32)> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", name]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -383,7 +386,7 @@ fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
     None
 }
@@ -399,7 +402,9 @@ fn fallback() -> Option<Arc<FontVec>> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        if cfg!(windows) {
+        if cfg!(target_os = "macos") {
+            font("Helvetica").or_else(|| font("Arial"))
+        } else if cfg!(windows) {
             font("Segoe UI").or_else(|| font("Arial"))
         } else {
             font("sans-serif")
@@ -418,6 +423,7 @@ pub fn caret_positions(layer: &TextLayer) -> Vec<[[f64; 2]; 2]> {
         [layer.x + a * u + c * v, layer.y + b * u + d * v]
     };
     let (mut pen_x, mut line_y) = (0.0f32, 0.0f32);
+    let mut row_height = 0.0f32;
     let mut line = 0.0f32;
     let mut out = Vec::new();
     for run in &layer.runs {
@@ -426,10 +432,12 @@ pub fn caret_positions(layer: &TextLayer) -> Vec<[[f64; 2]; 2]> {
         line = main.as_scaled(scale).height() + main.as_scaled(scale).line_gap();
         let strength = if run.style & STYLE_BOLD != 0 { run.size / 12.0 } else { 0.0 };
         for ch in run.text.chars() {
+            row_height = row_height.max(line);
             out.push([map(pen_x, line_y), map(pen_x, line_y + line)]);
             if ch == '\n' {
                 pen_x = 0.0;
-                line_y += line;
+                line_y += row_height;
+                row_height = 0.0;
                 continue;
             }
             let f = if main.glyph_id(ch).0 == 0 { fb.as_ref().unwrap_or(&main) } else { &main };
@@ -449,22 +457,32 @@ pub fn render(layer: &TextLayer, pixels: &mut ColorMap) {
     let [a, b, c, d] = layer.matrix;
     // вертикальный текст: строка повёрнута на 90° по часовой, верх букв смотрит вправо
     let vertical = layer.flags[0] & FLAG_VERTICAL != 0;
+    // Rasterize at the destination density. The matrix then only maps the
+    // pixel centers back through local glyph coordinates (including italics).
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    let (sx, sy) = if vertical { (sy, sx) } else { (sx, sy) };
+    if !(sx > 0.0 && sy > 0.0 && sx.is_finite() && sy.is_finite()) { return; }
     let (mut pen_x, mut line_y) = (0.0f32, 0.0f32);
+    let mut row_height = 0.0f32;
     for run in &layer.runs {
         let Some(main) = font(&run.font).or_else(|| fb.clone()) else { continue };
-        let scale = PxScale::from(run.size);
+        if !run.size.is_finite() || run.size <= 0.0 { continue; }
+        let scale = PxScale { x: run.size * sx as f32, y: run.size * sy as f32 };
+        if !scale.x.is_finite() || !scale.y.is_finite() || scale.x <= 0.0 || scale.y <= 0.0 { continue; }
         let ascent = main.as_scaled(scale).ascent();
         let line = main.as_scaled(scale).height() + main.as_scaled(scale).line_gap();
         // стиль: 4 — жирный, 8 — курсив (по образцу пользователя). Как у SAI под Wine: курсив —
         // наклон 0,209, жирный — буквы не толще, но шаг шире на размер/12 (подобрано по ширине
         // надписей образца: 98–356 px против 98–355)
         let italic = run.style & STYLE_ITALIC != 0;
-        let strength = if run.style & STYLE_BOLD != 0 { run.size / 12.0 } else { 0.0 };
+        let strength = if run.style & STYLE_BOLD != 0 { scale.x / 12.0 } else { 0.0 };
         let rgb = run.color.map(|v| v as u32);
         for ch in run.text.chars() {
+            row_height = row_height.max(line);
             if ch == '\n' {
                 pen_x = 0.0;
-                line_y += line;
+                line_y += row_height;
+                row_height = 0.0;
                 continue;
             }
             let f = if main.glyph_id(ch).0 == 0 { fb.as_ref().unwrap_or(&main) } else { &main };
@@ -475,7 +493,9 @@ pub fn render(layer: &TextLayer, pixels: &mut ColorMap) {
             let Some(outline) = f.outline_glyph(g) else { continue };
             let bb = outline.px_bounds();
             let (w, h) = (bb.width() as i32, bb.height() as i32);
-            let mut buf = vec![0f32; (w * h).max(0) as usize];
+            // Guard both our coverage buffer and the glyph rasterizer's allocation.
+            if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 1 << 24 { continue; }
+            let mut buf = vec![0f32; w as usize * h as usize];
             outline.draw(|gx, gy, cov| {
                 if (gx as i32) < w && (gy as i32) < h {
                     buf[(gy as i32 * w + gx as i32) as usize] = cov.min(1.0);
@@ -487,10 +507,10 @@ pub fn render(layer: &TextLayer, pixels: &mut ColorMap) {
                     if cov <= 0.0 {
                         continue;
                     }
-                    let mut u = bb.min.x as f64 + gx as f64 + 0.5;
-                    let v = bb.min.y as f64 + gy as f64 + 0.5;
+                    let mut u = (bb.min.x as f64 + gx as f64 + 0.5) / sx;
+                    let v = (bb.min.y as f64 + gy as f64 + 0.5) / sy;
                     if italic {
-                        u += (baseline as f64 - v) * 0.209;
+                        u += (baseline as f64 / sy - v) * 0.209;
                     }
                     let (u, v) = if vertical { (-v, u) } else { (u, v) };
                     let (px, py) = (layer.x + a * u + c * v, layer.y + b * u + d * v);

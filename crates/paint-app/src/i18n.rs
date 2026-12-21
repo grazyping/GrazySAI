@@ -114,6 +114,10 @@ fn system_locale() -> Option<String> {
 
 #[cfg(all(not(windows), not(target_os = "android")))]
 fn system_locale() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(o) = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLocale"]).output() {
+        if o.status.success() { return Some(String::from_utf8_lossy(&o.stdout).trim().to_owned()); }
+    }
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
@@ -136,6 +140,18 @@ pub fn tr(key: &'static str) -> &'static str {
     static INDENTED: OnceLock<Mutex<HashMap<(usize, &'static str), &'static str>>> = OnceLock::new();
     let mut cache = INDENTED.get_or_init(Default::default).lock().unwrap();
     cache.entry((lang, key)).or_insert_with(|| Box::leak(format!("{indent}{text}").into_boxed_str()))
+}
+
+/// Перевод известных сообщений из библиотеки кистей. Системные ошибки оставляем как есть.
+pub fn brush_error(error: impl Display) -> String {
+    let text = error.to_string();
+    let lang = current();
+    if lang != RU {
+        if let Some(translated) = tables()[lang].get(text.as_str()) {
+            return (*translated).to_owned();
+        }
+    }
+    text
 }
 
 /// Подпись с подстановкой `{0}`, `{1}`… (порядок в переводе может быть другим).
@@ -235,7 +251,14 @@ fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
         _ => 0,
     };
     let mut candidates: Vec<(String, u32)> = Vec::new();
-    if cfg!(windows) {
+    if cfg!(target_os = "macos") {
+        let fonts = match lang {
+            "ko" => ["AppleSDGothicNeo.ttc", "AppleGothic.ttf"],
+            "zh" => ["PingFang.ttc", "STHeiti Light.ttc"],
+            _ => ["ヒラギノ角ゴシック W3.ttc", "Hiragino Sans GB.ttc"],
+        };
+        for name in fonts { candidates.push((format!("/System/Library/Fonts/{name}"), 0)); }
+    } else if cfg!(windows) {
         let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
         let names: &[&str] = match lang {
             "zh" => &["msyhl.ttc", "msyh.ttc", "simsun.ttc", "YuGothR.ttc", "malgun.ttf"],
@@ -287,7 +310,8 @@ mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(path).unwrap();
-            let src = src.split("#[cfg(test)]").next().unwrap();
+            // An indented test-only field or statement does not end production code.
+            let src = src.split("\n#[cfg(test)]").next().unwrap();
             for line in src.lines() {
                 let code = line.trim_start();
                 if code.starts_with("//") || code.starts_with("#[") || code.starts_with("eprintln!") || code.contains("eprintln!(\"") || line.ends_with("// не перевод") {

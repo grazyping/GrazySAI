@@ -6,13 +6,22 @@ use paint_core::{
     blend::BlendMode,
     document::Document,
     layer::{Layer, LayerMask},
-    pixel::from_rgba8,
+    tile::ColorMap,
 };
 use std::{error::Error, fs::File, path::Path};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
 pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
+    load_inner(path, false)
+}
+
+/// Read original layers without generating a 3D render or inserting the canvas preview.
+pub fn load_layers(path: &Path) -> Res<(Document, Vec<String>)> {
+    load_inner(path, true)
+}
+
+fn load_inner(path: &Path, layers_only: bool) -> Res<(Document, Vec<String>)> {
     let mut clip = ClipFile::open(File::open(path)?)?;
     let model = clip.read_document()?;
     let canvas = model
@@ -47,6 +56,9 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
     doc.bg_code = 0;
     if canvas.resolution().is_finite() && canvas.resolution() > 0.0 {
         doc.resolution = (canvas.resolution() / 2.54 * 65536.0).clamp(0.0, u32::MAX as f64) as u32;
+    }
+    if layers_only {
+        return Ok((doc, warnings));
     }
     if database.schema().table("Canvas3DModelLoader").is_some() {
         let count: i64 = database.connection().query_row(
@@ -213,35 +225,27 @@ fn mask_from_gray8(raster: &clipfile::RasterImage) -> LayerMask {
 }
 
 fn pixels(raster: &clipfile::RasterImage) -> Res<paint_core::tile::ColorMap> {
-    let mut map = paint_core::tile::ColorMap::new();
-    let width = raster.width();
-    let height = raster.height();
-    let stride = match raster.format() {
+    let channels = match raster.format() {
         PixelFormat::Rgba8 => 4,
         PixelFormat::GrayAlpha8 => 2,
         PixelFormat::Gray8 => 1,
         _ => return Err("неизвестный формат пикселей .clip".into()),
     };
-    for (i, px) in raster.pixels().chunks_exact(stride).enumerate() {
-        let rgba = match raster.format() {
-            PixelFormat::Rgba8 => [px[0], px[1], px[2], px[3]],
-            PixelFormat::GrayAlpha8 => [px[0], px[0], px[0], px[1]],
-            PixelFormat::Gray8 => [px[0], px[0], px[0], 255],
-            _ => unreachable!(),
-        };
-        if rgba[3] != 0 {
-            map.set(
-                (i as u32 % width) as i32,
-                (i as u32 / width) as i32,
-                from_rgba8(rgba),
-            );
+    Ok(decode_tiles(raster.pixels(), channels, raster.width(), raster.height(), raster.width(), raster.height()))
+}
+
+fn decode_tiles(bytes: &[u8], channels: usize, sw: u32, sh: u32, width: u32, height: u32) -> ColorMap {
+    let xs: Vec<_> = (0..width).map(|x| (u64::from(x) * u64::from(sw) / u64::from(width)) as usize * channels).collect();
+    let ys: Vec<_> = (0..height).map(|y| (u64::from(y) * u64::from(sh) / u64::from(height)) as usize * sw as usize * channels).collect();
+    ColorMap::from_rgba_fn(width, height, |x, y| {
+        let i = ys[y] + xs[x];
+        match channels {
+            4 => [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]],
+            3 => [bytes[i], bytes[i + 1], bytes[i + 2], 255],
+            2 => [bytes[i], bytes[i], bytes[i], bytes[i + 1]],
+            _ => [bytes[i], bytes[i], bytes[i], 255],
         }
-    }
-    debug_assert_eq!(
-        raster.pixels().len() / stride,
-        width as usize * height as usize
-    );
-    Ok(map)
+    })
 }
 
 fn preview_layer(png_data: &[u8], width: u32, height: u32) -> Res<Layer> {
@@ -259,22 +263,7 @@ fn preview_layer(png_data: &[u8], width: u32, height: u32) -> Res<Layer> {
         _ => return Err("неизвестный цветовой формат предпросмотра .clip".into()),
     };
     let mut layer = Layer::new("Предпросмотр CLIP");
-    for y in 0..height {
-        let sy = (u64::from(y) * u64::from(frame.height) / u64::from(height)) as usize;
-        for x in 0..width {
-            let sx = (u64::from(x) * u64::from(frame.width) / u64::from(width)) as usize;
-            let i = (sy * frame.width as usize + sx) * channels;
-            let p = match channels {
-                4 => [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]],
-                3 => [bytes[i], bytes[i + 1], bytes[i + 2], 255],
-                2 => [bytes[i], bytes[i], bytes[i], bytes[i + 1]],
-                _ => [bytes[i], bytes[i], bytes[i], 255],
-            };
-            if p[3] != 0 {
-                layer.pixels.set(x as i32, y as i32, from_rgba8(p));
-            }
-        }
-    }
+    layer.pixels = decode_tiles(bytes, channels, frame.width, frame.height, width, height);
     Ok(layer)
 }
 
@@ -314,6 +303,27 @@ fn blend(raw: i64, warnings: &mut Vec<String>, name: &str) -> BlendMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_clip_decoding_preserves_channels_and_scaling() {
+        for channels in 1..=4 {
+            let bytes = [0, 0, 0, 0, 90, 80, 70, 60, 250, 255, 127, 32, 27, 31, 35, 39];
+            let map = decode_tiles(&bytes, channels, 2, 2, 131, 129);
+            for y in 0..129 {
+                for x in 0..131 {
+                    let offset = ((y * 2 / 129) * 2 + x * 2 / 131) * channels;
+                    let p = &bytes[offset..];
+                    let expected = match channels {
+                        4 => [p[0], p[1], p[2], p[3]],
+                        3 => [p[0], p[1], p[2], 255],
+                        2 => [p[0], p[0], p[0], p[1]],
+                        _ => [p[0], p[0], p[0], 255],
+                    };
+                    assert_eq!(map.get(x as i32, y as i32), paint_core::pixel::from_rgba8(expected));
+                }
+            }
+        }
+    }
 
     #[test]
     fn clip_gray_mask_maps_white_to_visible() {

@@ -2,6 +2,7 @@
 //! и настройки слоя коррекции (карта градиента, уровни, тон и насыщенность, яркость и контраст,
 //! постеризация, порог). Правка — сразу на холсте, как у эффекта и бумаги слоя.
 
+use crate::FittedWindow as _;
 use crate::i18n::tr;
 use crate::PaintApp;
 use eframe::egui::{self, Color32};
@@ -77,7 +78,7 @@ impl PaintApp {
         let mut changed = false;
         let mut bake = false;
         let path = self.selected.clone();
-        egui::Window::new(tr("Стиль и коррекция слоя")).id(egui::Id::new("layer_style")).open(&mut open).default_width(320.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(tr("Стиль и коррекция слоя")).id(egui::Id::new("layer_style")).open(&mut open).default_width(320.0).resizable(true).show_fitted(ctx, |ui| {
             let Some(layer) = self.doc.layer_mut(&path) else { return };
             ui.label(egui::RichText::new(&layer.name).strong());
             if let Some(a) = layer.adjust.as_mut() {

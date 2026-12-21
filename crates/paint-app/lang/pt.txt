@@ -81,6 +81,7 @@ PSD (со слоями) = PSD (com camadas)
 Отразить вид (H) = Espelhar vista (H)
 Сглаживание = Estabilizador
 Цветовой круг = Roda de cores
+Ввод цвета по цифрам = Inserir cor por números
 Ползунки RGB = Controles RGB
 Ползунки HSV = Controles HSV
 Выделение (M): Shift — добавить, Alt — вычесть = Seleção (M): Shift — adicionar, Alt — subtrair
@@ -1059,9 +1060,8 @@ Zip с паролем = Zip com senha
 Добавить… = Adicionar…
 Камера = Câmera
 Меньше — «телеобъектив», плоская перспектива; больше — «широкий угол» = Menor — “teleobjetiva”, perspectiva plana; maior — “grande angular”
-Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE) = Modelos 3D (glTF, VRM, OBJ, FBX, PMX, DAE)
 Модель 3D = Modelo 3D
-Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX или COLLADA: камера, поза по суставам, вид = Modelo glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX ou COLLADA: câmera, pose por articulações, exibição
+Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид = Modelo glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX ou COLLADA: câmera, pose por articulações, exibição
 Модель слоя 3D не прочитана: {0} = Não foi possível ler o modelo da camada 3D: {0}
 Морфы (форма) = Morfos (forma)
 Мышь на холсте: = Mouse na tela:
@@ -1425,6 +1425,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Расширить выделение на {0} px = Expandir seleção em {0} px
 С выбранного шага или с начала; отменяется одним шагом = Do passo escolhido ou do início; desfaz-se num só passo
 Слой коррекции: {0} = Camada de correção: {0}
+Перед запуском действия остановите запись = Pare a gravação antes de executar uma ação
 Стоп = Parar
 Сузить выделение на {0} px = Contrair seleção em {0} px
 Удалить действие = Excluir ação
@@ -1434,6 +1435,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 
 Быстрый доступ = Acesso rápido
 Действие: {0} = Ação: {0}
+В наборе есть действия с одинаковым именем. Измените имя. = Há ações com o mesmo nome neste conjunto. Escolha outro nome.
 Действие «{0}» не найдено = Ação “{0}” não encontrada
 Добавить в быстрый доступ = Adicionar ao acesso rápido
 Добавить команду = Adicionar comando
@@ -1605,3 +1607,38 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Seletor de cor — roda e cores recentes
 Шрифт меню и окон = Fonte dos menus e janelas
+Вершины = Vértices
+Внутренний радиус = Raio interno
+Звезда = Estrela
+Кривая Безье = Curva de Bézier
+Ломаная = Polilinha
+Основной цвет = Cor de primeiro plano
+От центра (Ctrl) = A partir do centro (Ctrl)
+Правильный многоугольник = Polígono regular
+Произвольный многоугольник = Polígono livre
+Равные стороны (Shift) = Largura e altura iguais (Shift)
+Рисование на этом слое недоступно = Não é possível desenhar nesta camada
+Скругление = Raio dos cantos
+Тяните узел для настройки ручек = Arraste o nó para ajustar as alças
+Фигуры = Formas
+Слишком большая область заливки = Área de preenchimento muito grande
+
+# 3D
+Конвертер 3D… = Conversor 3D…
+Только геометрия без материалов и скелета = Apenas geometria, sem materiais nem esqueleto
+Вся видимая сцена в текущей позе = Toda a cena visível na pose atual
+Скелет, морфы и текстуры при наличии = Esqueleto, alvos de transformação e texturas quando disponíveis
+Без скелета и анимации = Sem esqueleto nem animação
+Исходная модель выбранного предмета = Modelo original do objeto selecionado
+
+# CLIP
+Отдельные слои и 3D-модели = Camadas e modelos 3D separados
+Каждый слой отдельно = Cada camada separadamente
+Каждая 3D-модель отдельно = Cada modelo 3D separadamente
+Весь рисунок = Desenho inteiro
+Единая 3D-сцена = Uma única cena 3D
+Встроенные 3D-модели не извлечены = Nenhum modelo 3D incorporado foi extraído
+В наборе допускается до 256 кистей. Разделите набор на части. = Um conjunto pode conter até 256 pincéis. Divida o conjunto em partes.
+В одной кисти допускается до 256 отпечатков = Um pincel pode conter até 256 pontas
+Слишком много файлов в ZIP. Разделите набор на части. = Há arquivos demais no ZIP. Divida o conjunto em partes.
+В палитре нет доступных цветов RGB = A paleta não contém cores RGB válidas

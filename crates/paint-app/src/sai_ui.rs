@@ -482,12 +482,15 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             );
         }
         "rotate" | "undo" | "redo" | "ccw" | "cw" => {
-            let flip = matches!(name, "redo" | "cw");
+            // На мобильной панели наконечники отмены/повтора сверху, влево/вправо.
+            let mobile_history = matches!(name, "undo" | "redo")
+                && (cfg!(target_os = "android") || r.width() >= 40.0);
+            let flip = matches!(name, "redo" | "cw") ^ mobile_history;
             let pts: Vec<Pos2> = (0..=18)
                 .map(|i| {
                     let t = PI * 0.25 + i as f32 / 18.0 * PI * 1.5;
                     let t = if flip { PI - t } else { t };
-                    ctr + Vec2::new(t.cos(), -t.sin()) * k * 0.75
+                    ctr + Vec2::new(t.cos(), if mobile_history { t.sin() } else { -t.sin() }) * k * 0.75
                 })
                 .collect();
             let end = *pts.last().unwrap();
@@ -1382,11 +1385,11 @@ pub enum SwatchAction {
 /// Недавние цвета мазков одной строкой; щелчок — взять цвет.
 pub fn recent_row(ui: &mut Ui, colors: &[Color32], cell: f32) -> Option<Color32> {
     let cols = ((ui.available_width() - 2.0) / cell).floor().max(1.0) as usize;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(cols as f32 * cell, cell), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(Vec2::new(cols as f32 * cell, cell), Sense::hover());
     let mut out = None;
     for (i, c) in colors.iter().take(cols).enumerate() {
         let r = Rect::from_min_size(rect.min + Vec2::new(i as f32 * cell, 0.0), Vec2::splat(cell));
-        let resp = ui.interact(r, ui.id().with(("recent", i)), Sense::click());
+        let resp = ui.interact(r, row.id.with(("recent", i)), Sense::click());
         ui.painter().rect_filled(r.shrink(1.0), 0.0, *c);
         if resp.hovered() {
             ui.painter().rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0_f32, ink()));

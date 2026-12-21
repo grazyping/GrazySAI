@@ -53,9 +53,9 @@ pub(crate) fn default_layout(tools_right: bool, layers_right: bool) -> DockState
 /// Что пишется в настройки: дерево вкладок и места плавающих окон (egui_dock 0.14 их не
 /// записывает).
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Saved {
-    dock: DockState<Tab>,
-    windows: Vec<(usize, [f32; 4])>,
+pub(super) struct Saved {
+    pub(super) dock: DockState<Tab>,
+    pub(super) windows: Vec<(usize, [f32; 4])>,
 }
 
 /// Так egui_dock 0.14 называет окно поверхности `i`.
@@ -64,16 +64,18 @@ fn window_id(i: usize) -> egui::Id {
 }
 
 /// Раскладка из настроек; испорченная или без холста — `None`.
-pub(crate) fn parse(text: &str) -> Option<DockState<Tab>> {
-    let Saved { mut dock, windows } = serde_json::from_str(text).ok()?;
-    // номер окна — из файла: за пределами egui_dock падает, а не отвечает None
+pub(super) fn parse(text: &str) -> Option<Saved> {
+    let Saved { mut dock, mut windows } = serde_json::from_str(text).ok()?;
+    dock.find_tab(&Tab::Canvas)?;
+    // Keep only positions that belong to actual floating surfaces.
     let n = dock.surfaces_count();
-    for (i, [x, y, w, h]) in windows.into_iter().filter(|&(i, _)| i < n) {
-        if let Some(st) = dock.get_window_state_mut(egui_dock::SurfaceIndex(i)) {
-            st.set_position(egui::pos2(x, y)).set_size(egui::vec2(w, h));
-        }
-    }
-    dock.find_tab(&Tab::Canvas).is_some().then_some(dock)
+    windows.retain(|&(i, [x, y, w, h])| {
+        if i >= n { return false; }
+        let Some(st) = dock.get_window_state_mut(egui_dock::SurfaceIndex(i)) else { return false };
+        st.set_position(egui::pos2(x, y)).set_size(egui::vec2(w, h));
+        true
+    });
+    Some(Saved { dock, windows })
 }
 
 /// Одной строкой без пробелов: рабочее пространство делит свою строку по пробелам. Пробелы
@@ -295,7 +297,8 @@ mod tests {
             d.translations.tab_context_menu.eject_button = "В отдельное окно".into();
             let text = encode(&Saved { dock: d, windows: vec![(1, [10.0, 20.0, 200.0, 300.0])] });
             assert!(!text.contains(char::is_whitespace), "рабочее пространство делит строку по пробелам");
-            let back = parse(&text).unwrap();
+            let Saved { dock: back, windows } = parse(&text).unwrap();
+            assert!(windows.is_empty());
             assert_eq!(back.iter_all_tabs().count(), 5);
             assert_eq!(back.translations.tab_context_menu.eject_button, "В отдельное окно");
         }

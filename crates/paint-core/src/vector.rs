@@ -144,26 +144,135 @@ pub fn shape_opacity(c: f32) -> f32 {
     c * (1.0 - 0.16 * (1.0 - c.powi(10)))
 }
 
-/// Залить пути одной фигуры цветом `color` (предумноженный, наш формат) поверх `pixels`.
-pub fn fill_shape(pixels: &mut ColorMap, paths: &[(Vec<Node>, bool)], color: Px) {
-    let polys: Vec<Vec<Pt>> = paths.iter().map(|(n, closed)| flatten(n, *closed, 16)).filter(|p| p.len() >= 3).collect();
-    let (left, top, w, h, cov) = coverage(&polys);
-    for y in 0..h {
-        for x in 0..w {
-            let c = shape_opacity(cov[y * w + x].min(1.0));
-            if c <= 0.0 {
+/// Nonzero winding, 16 subrows as in coverage(). Emit only occupied runs.
+/// Range deltas avoid touching the interior of a long span 16 times.
+pub fn shape_runs(paths: &[(Vec<Node>, bool)], mut emit: impl FnMut(i32, i32, usize, f32)) {
+    const SUB: i32 = 16;
+    let mut edges = Vec::new();
+    for (nodes, closed) in paths {
+        let mut points = flatten(nodes, *closed, 16);
+        if points.len() < 3 {
+            continue;
+        }
+        points.push(points[0]);
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a[1] == b[1] || !a.into_iter().chain(b).all(f64::is_finite) {
                 continue;
             }
-            let (px, py) = (left + x as i32, top + y as i32);
-            let dst = pixels.get(px, py);
-            let src = color.map(|v| (v as f32 * c) as u32);
-            let inv = ONE - src[3].min(ONE);
-            let out: Px = std::array::from_fn(|i| (src[i] + (dst[i] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16);
-            pixels.set(px, py, out);
+            let (lo, hi, wind) = if a[1] < b[1] { (a, b, 1) } else { (b, a, -1) };
+            edges.push((lo, hi, wind));
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0[1].total_cmp(&b.0[1]));
+    let Some(first) = edges.first() else { return };
+    let top = (first.0[1].floor() as i32).max(-4096);
+    let bottom = edges
+        .iter()
+        .map(|e| e.1[1].ceil() as i32)
+        .max()
+        .unwrap()
+        .min(104096);
+    let mut pending = edges.into_iter().peekable();
+    let mut active = Vec::<(Pt, Pt, i32)>::new();
+    let mut cross = Vec::new();
+    let mut events = Vec::<(i32, f64)>::new();
+    for row in top..bottom {
+        events.clear();
+        for sub in 0..SUB {
+            let y = row as f64 + (sub as f64 + 0.5) / SUB as f64;
+            while let Some(edge) = pending.next_if(|e| e.0[1] <= y) {
+                active.push(edge);
+            }
+            active.retain(|e| e.1[1] > y);
+            cross.clear();
+            for &(a, b, w) in &active {
+                let x = a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                cross.push((x.clamp(-4096., 104096.), w));
+            }
+            cross.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0;
+            for &(x, w) in &cross {
+                let old = winding;
+                winding += w;
+                if (old == 0) == (winding == 0) {
+                    continue;
+                }
+                let sign = if old == 0 { 1. } else { -1. };
+                let i = x.floor();
+                events.push((i as i32, sign * (1. - (x - i))));
+                if x != i {
+                    events.push((i as i32 + 1, sign * (x - i)));
+                }
+            }
+        }
+        events.sort_unstable_by_key(|e| e.0);
+        let (mut left, mut sum) = (0, 0.0_f64);
+        for &(x, d) in &events {
+            if x > left && sum > 1e-8 {
+                emit(
+                    left,
+                    row,
+                    (x - left) as usize,
+                    shape_opacity((sum / SUB as f64).min(1.) as f32),
+                );
+            }
+            left = x;
+            sum += d;
         }
     }
 }
 
+/// Keep the previous coverage budget, counting actual runs for sparse outlines.
+pub fn shape_fits(paths: &[(Vec<Node>, bool)]) -> bool {
+    const MAX: u64 = 1 << 29;
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for (nodes, _) in paths {
+        for n in nodes {
+            for q in [n.point, n.handle_in, n.handle_out] {
+                for i in 0..2 {
+                    if !q[i].is_finite() { return false; }
+                    min[i] = min[i].min(q[i]);
+                    max[i] = max[i].max(q[i]);
+                }
+            }
+        }
+    }
+    let span = |i: usize| max[i].ceil() - min[i].floor();
+    if span(0) * span(1) <= MAX as f64 { return true; }
+    let mut count = 0u64;
+    shape_runs(paths, |_, _, n, _| count += n as u64);
+    count <= MAX
+}
+
+pub fn fill_shape(pixels: &mut ColorMap, paths: &[(Vec<Node>, bool)], color: Px) {
+    use crate::tile::{index_of, key_of, TILE};
+    if !shape_fits(paths) { return; }
+    shape_runs(paths, |mut x, y, mut n, c| {
+        let src = color.map(|v| (v as f32 * c) as u32);
+        if src[3] == 0 {
+            return;
+        }
+        let inv = ONE - src[3].min(ONE);
+        while n > 0 {
+            let i = index_of(x, y);
+            let len = n.min((TILE - x.rem_euclid(TILE)) as usize);
+            let dst = &mut pixels.tile_mut(key_of(x, y)).0[i..i + len];
+            if inv == 0 {
+                dst.fill(color);
+            } else {
+                for px in dst {
+                    *px = std::array::from_fn(|j| {
+                        (src[j] + (px[j] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16
+                    });
+                }
+            }
+            x += len as i32;
+            n -= len;
+        }
+    });
+}
 /// Опорное значение нажима на пути: место (длина дуги от начала пути) и значение.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Knot {

@@ -1,6 +1,7 @@
 //! Слой 3D в программе: окно «3D» (камера, вид, предметы, части и суставы, морфы), управление
 //! мышью на холсте, отрисовка в своём потоке, запись в историю одним шагом после правки.
 
+use crate::FittedWindow as _;
 use crate::i18n::{tr, trf};
 use crate::{files, PaintApp, ViewXf};
 use eframe::egui::{self, Color32, Vec2};
@@ -55,6 +56,8 @@ pub struct Edit3d {
     gen: u64,
     shown_gen: u64,
     job: Option<Job>,
+    #[cfg(test)]
+    fail_finish: bool,
     changed_at: Option<Instant>,
     /// Сколько занял последний полный кадр, мс (большие сцены при перетаскивании — вполовину).
     last_ms: f32,
@@ -130,14 +133,19 @@ fn scene3d_same(a: &Scene3dData, b: &Scene3dData) -> bool {
 }
 
 impl PaintApp {
+    /// Закрытие без сохранения не должно переносить камеру в следующую вкладку.
+    pub(crate) fn discard_scene_edit(&mut self) {
+        if self.s3d.take().is_some() {
+            crate::gpu_3d::release();
+        }
+    }
+
     pub(crate) fn scene_pending(&self) -> bool {
         self.s3d.as_ref().is_some_and(|e| e.changed_at.is_some())
     }
 
-    pub(crate) fn finish_pending_scene(&mut self) {
-        if self.scene_pending() {
-            self.s3d_finish();
-        }
+    pub(crate) fn finish_pending_scene(&mut self) -> bool {
+        !self.scene_pending() || self.s3d_finish()
     }
 
     /// Выбранный слой — слой 3D? Тогда начать (или продолжить) его правку; иначе закончить.
@@ -147,7 +155,7 @@ impl PaintApp {
             // слой мог переехать в стопке или исчезнуть (новый холст, удаление)
             let mut p = Vec::new();
             if !find_uid(&self.doc.layers, e.uid, &mut p) || self.doc.layer(&p).is_none_or(|l| l.scene3d.is_none()) {
-                self.s3d = None;
+                self.discard_scene_edit();
             } else if p != e.path {
                 self.s3d.as_mut().unwrap().path = p;
             }
@@ -204,6 +212,8 @@ impl PaintApp {
             gen: 0,
             shown_gen: 0,
             job: None,
+            #[cfg(test)]
+            fail_finish: false,
             changed_at: None,
             last_ms: 0.0,
             reach: false,
@@ -213,29 +223,45 @@ impl PaintApp {
     }
 
     /// Закончить правку: если что-то менялось — дорисовать начисто и записать одним шагом.
-    pub(crate) fn s3d_finish(&mut self) {
+    pub(crate) fn s3d_finish(&mut self) -> bool {
         crate::gpu_3d::release();
-        let Some(mut e) = self.s3d.take() else { return };
+        let Some(mut e) = self.s3d.take() else { return true };
         e.job = None;
         if e.changed_at.is_none() {
-            return;
+            return true;
         }
         // A stack change may precede the next frame's s3d_sync.
         let mut path = Vec::new();
         if !find_uid(&self.doc.layers, e.uid, &mut path) || self.doc.layer(&path).is_none_or(|l| l.scene3d.is_none()) {
-            return;
+            return true;
         }
         e.path = path;
         let data = e.data();
-        if data == e.orig {
+        if scene3d_same(&data, &e.orig) {
             let keys = self.doc.set_scene_quiet(&e.path, Some(e.orig), e.orig_px);
             self.invalidate(keys);
             self.thumbs.clear();
-            return;
+            return true;
         }
         let (w, h) = (self.doc.width, self.doc.height);
-        let px = paint_3d::to_colormap(&paint_3d::render::render(&e.scene, &e.models, w, h, 2), w, h);
-        self.s3d_commit(&e.path, e.orig.clone(), e.orig_px.clone(), data, px);
+        let rendered = std::panic::catch_unwind(|| {
+            #[cfg(test)]
+            assert!(!e.fail_finish);
+            paint_3d::to_colormap(&paint_3d::render::render(&e.scene, &e.models, w, h, 2), w, h)
+        });
+        match rendered {
+            Ok(px) => self.s3d_commit(&e.path, e.orig, e.orig_px, data, px),
+            Err(_) => {
+                let keys = self.doc.set_scene_quiet(&e.path, Some(e.orig), e.orig_px);
+                self.invalidate(keys);
+                self.thumbs.clear();
+                self.exit_saving = false;
+                self.exit_waiting = None;
+                self.status = trf("Не удалось нарисовать сцену 3D: {0}", &[&"сбой отрисовки"]);
+                return false;
+            }
+        }
+        true
     }
 
     /// Шаг истории: от сцены до правки к новой.
@@ -252,7 +278,11 @@ impl PaintApp {
     pub(crate) fn s3d_tick(&mut self, ctx: &egui::Context) {
         let Some(e) = self.s3d.as_mut() else { return };
         if let Some(job) = &e.job {
-            match job.rx.try_recv() {
+            let result = match job.rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok((Err("сбой отрисовки".to_string()), 0.0)),
+                other => other,
+            };
+            match result {
                 Ok((Ok(px), ms)) => {
                     let (gen, full) = (job.gen, job.full);
                     if full {
@@ -272,18 +302,38 @@ impl PaintApp {
                         e.orig_px = px.clone();
                         e.changed_at = None;
                         self.s3d_commit(&path, orig, orig_px, data, px);
-                    } else {
+                    } else if !full || gen == e.gen {
+                        // A delayed full render must not replace a more recent camera pose.
                         let keys = self.doc.set_scene_quiet(&path, Some(data), px);
-                        self.invalidate(keys);
+                        if self.wrap_around {
+                            self.invalidate(keys);
+                        } else {
+                            self.invalidate_move(keys);
+                        }
                         self.thumbs.clear();
                     }
                 }
                 Ok((Err(msg), _)) => {
+                    let (gen, full) = (job.gen, job.full);
                     e.job = None;
-                    self.status = trf("Не удалось нарисовать сцену 3D: {0}", &[&msg]);
+                    if gen == e.gen {
+                        self.status = trf("Не удалось нарисовать сцену 3D: {0}", &[&msg]);
+                        // Skip a failed preview until the next edit or final CPU pass.
+                        e.shown_gen = gen;
+                        if full {
+                            // A broken final render must not loop or leave preview pixels in the document.
+                            self.exit_saving = false;
+                            self.exit_waiting = None;
+                            let path = e.path.clone();
+                            let keys = self.doc.set_scene_quiet(&path, Some(e.orig.clone()), e.orig_px.clone());
+                            self.invalidate(keys);
+                            self.thumbs.clear();
+                            self.s3d_begin(path);
+                            return;
+                        }
+                    }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => e.job = None,
+                Err(_) => {}
             }
         }
         let Some(e) = self.s3d.as_mut() else { return };
@@ -291,11 +341,21 @@ impl PaintApp {
             let busy = e.drag.is_some() || e.changed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
             let want_preview = e.gen > e.shown_gen;
             let want_full = e.changed_at.is_some() && !busy;
+            // A round trip to the original pose must preserve the imported
+            // pixels, even when the editor stays open past the debounce.
+            if want_full && scene3d_same(&e.data(), &e.orig) {
+                e.changed_at = None;
+                e.shown_gen = e.gen;
+                let keys = self.doc.set_scene_quiet(&e.path, Some(e.orig.clone()), e.orig_px.clone());
+                self.invalidate(keys);
+                self.thumbs.clear();
+                return;
+            }
             if want_preview || want_full {
                 let full = !busy;
                 // большие сцены при перетаскивании — вполовину
-                let half = !full && e.last_ms > 60.0;
                 let (w, h) = (self.doc.width, self.doc.height);
+                let half = !full && (self.zoom <= 0.5 && u64::from(w) * u64::from(h) > 4_194_304 || e.last_ms > 60.0);
                 let (rw, rh) = if half { ((w / 2).max(1), (h / 2).max(1)) } else { (w, h) };
                 let (scene, models, gen) = (e.scene.clone(), e.models.clone(), e.gen);
                 let (tx, rx) = channel();
@@ -304,12 +364,9 @@ impl PaintApp {
                     let t = Instant::now();
                     let r = std::panic::catch_unwind(|| {
                         // тяжёлую сцену, пока её двигают, рисует видеокарта; итог — всегда процессор
-                        if let Some(img) = (!full).then(|| crate::gpu_3d::render(&scene, &models, w, h)).flatten() {
-                            return paint_3d::to_colormap(&img, w, h);
-                        }
-                        let img = paint_3d::render::render(&scene, &models, rw, rh, if full { 2 } else { 1 });
-                        let img = if half { paint_3d::render::upscale(&img, rw, rh, w, h) } else { img };
-                        paint_3d::to_colormap(&img, w, h)
+                        let img = (!full).then(|| crate::gpu_3d::render(&scene, &models, rw, rh)).flatten()
+                            .unwrap_or_else(|| paint_3d::render::render(&scene, &models, rw, rh, if full { 2 } else { 1 }));
+                        paint_3d::preview_colormap(&img, rw, rh, w, h)
                     });
                     let _ = tx.send((r.map_err(|_| "сбой отрисовки".to_string()), t.elapsed().as_secs_f32() * 1000.0));
                     c.request_repaint();
@@ -367,7 +424,12 @@ impl PaintApp {
             }
         };
         let name = files[0].0.clone();
-        let asset = Arc::new(Asset3d { id: paint_3d::new_asset_id(), name, files });
+        let Some(editor) = &self.s3d else { return };
+        let mut id = paint_3d::new_asset_id();
+        while editor.assets.iter().any(|a| a.id == id) || editor.scene.objects.iter().any(|o| o.asset == id) {
+            id = paint_3d::new_asset_id();
+        }
+        let asset = Arc::new(Asset3d { id, name, files });
         match paint_3d::model_of(&asset) {
             Ok(m) => {
                 let Some(e) = self.s3d.as_mut() else { return };
@@ -434,7 +496,7 @@ impl PaintApp {
         }
         let mut path = e.path.clone();
         let n = paths.len();
-        self.s3d_finish();
+        if !self.s3d_finish() { return; }
         if let Some(i) = path.last_mut() {
             *i += 1;
         }
@@ -602,7 +664,7 @@ impl PaintApp {
         let e = self.s3d.as_mut().unwrap();
         let mut changed = false;
         let mut msg: Option<String> = None;
-        egui::Window::new(format!("3D — {layer_name}")).id(egui::Id::new("window3d")).open(&mut open).default_width(330.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(crate::mobile_title(ctx, &format!("3D — {layer_name}"))).id(egui::Id::new("window3d")).open(&mut open).default_width(330.0).resizable(true).show_fitted(ctx, |ui| {
             ui.spacing_mut().slider_width = 170.0;
             ui.horizontal(|ui| {
                 ui.label(tr("Мышь на холсте:"));
@@ -731,6 +793,9 @@ impl PaintApp {
                 }
             });
             let Some(m) = e.models.get(e.obj).cloned() else { return };
+            if ui.button(tr("Конвертер 3D…")).clicked() {
+                self.convert_3d.open_editor(m.clone(), e.scene.clone(), e.models.clone());
+            }
             let Some(o) = e.scene.objects.get_mut(e.obj) else { return };
             let has_skin = m.nodes.iter().any(|n| n.joint);
             egui::CollapsingHeader::new(if has_skin { tr("Суставы и части") } else { tr("Части") }).default_open(true).show(ui, |ui| {
@@ -958,6 +1023,92 @@ mod persistence_tests {
     }
 
     #[test]
+    fn closing_scene_drops_pending_camera_before_replacing_canvas() {
+        let mut app = edited();
+        let first = app.doc.snapshot();
+        app.new_canvas(32, 32);
+        app.doc = first;
+        app.selected = vec![0];
+        app.s3d_begin(vec![0]);
+        let e = app.s3d.as_mut().unwrap();
+        e.scene.camera.distance += 12.;
+        e.changed();
+        app.close_tab(app.active_tab);
+        assert!(app.s3d.is_none() && !app.scene_pending());
+        assert_eq!(app.doc.undo_steps(), 1);
+        let expected = app.doc.layers[0].scene3d.as_ref().unwrap().state.clone();
+        app.s3d_sync();
+        assert_eq!(app.s3d.as_ref().unwrap().data().state, expected);
+        app.s3d.as_mut().unwrap().changed();
+        app.close_tab(0);
+        assert!(app.s3d.is_none() && !app.active_dirty());
+    }
+
+    #[test]
+    #[ignore = "requires CLIP_SAMPLE with an embedded model"]
+    fn clip_and_second_document_keep_separate_cameras() {
+        let root = std::env::temp_dir().join(format!("gs-clip-tabs-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("scene.clip");
+        let input = std::fs::read(std::env::var_os("CLIP_SAMPLE").unwrap()).unwrap();
+        std::fs::write(&path, &input).unwrap();
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.always_viewer = true;
+        app.open(path.clone());
+        let index = app.doc.layers.iter().position(|l| l.scene3d.is_some()).unwrap();
+        app.selected = vec![index];
+        app.s3d_sync();
+        let id = app.canvas.id;
+        let orig = app.s3d.as_ref().unwrap().orig.state.clone();
+        app.new_canvas(32, 32);
+        assert_eq!(app.tabs.len(), 2);
+        app.doc.layers[0].scene3d = Some(Box::new(Scene3dData { assets: vec![], state: Scene::parse("").to_text() }));
+        app.s3d_begin(vec![0]);
+        let e = app.s3d.as_mut().unwrap();
+        e.scene.camera.distance += 3.;
+        e.changed();
+        let second = e.data().state;
+        app.switch_view(0);
+        assert_eq!(app.canvas.id, id);
+        assert_eq!(app.file.as_ref(), Some(&path));
+        assert!(!app.active_dirty());
+        app.s3d_sync();
+        let e = app.s3d.as_mut().unwrap();
+        assert_eq!(e.orig.state, orig);
+        e.scene.camera.yaw += 0.25;
+        e.changed();
+        let expected = e.data().state;
+        app.switch_view(1);
+        assert_eq!(app.doc.layers[0].scene3d.as_ref().unwrap().state, second);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.switch_view(0);
+        assert_eq!(app.doc.undo_steps(), 1);
+        app.undo();
+        assert_eq!(app.doc.layers[index].scene3d.as_ref().unwrap().state, orig);
+        app.redo();
+        app.save();
+        assert!(app.viewer.take().is_some());
+        let saved = path.with_extension("sai2");
+        assert_eq!(std::path::Path::new(&app.save_path), saved);
+        app.save_to(saved.clone());
+        let doc = paint_formats::sai2_doc::load(&saved).unwrap().document;
+        let data = doc.layers.iter().find_map(|l| l.scene3d.as_deref()).unwrap();
+        assert_eq!(data.state, expected);
+        assert!(!data.assets.is_empty());
+        assert!(std::fs::read(path).unwrap() == input);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_visible_cancels_on_final_render_failure() {
+        let mut app = edited();
+        app.s3d.as_mut().unwrap().fail_finish = true;
+        app.merge_visible_layers();
+        assert!(app.doc.layers[0].scene3d.is_some());
+        assert!(!app.doc.can_undo() && !app.dirty);
+    }
+
+    #[test]
     fn finishing_after_layer_insertion_follows_scene_identity() {
         let mut app = edited();
         let expected = app.s3d.as_ref().unwrap().data().state;
@@ -983,10 +1134,102 @@ mod persistence_tests {
     }
 
     #[test]
+    fn idle_camera_reset_restores_original_without_render_or_undo() {
+        let mut app = edited();
+        let e = app.s3d.as_mut().unwrap();
+        let original = e.orig.state.clone();
+        app.doc.set_scene_quiet(&[0], Some(e.data()), ColorMap::new());
+        e.scene = Scene::parse(&original);
+        e.changed();
+        e.changed_at = Some(Instant::now() - Duration::from_secs(1));
+        app.s3d_tick(&egui::Context::default());
+        assert!(!app.s3d.as_ref().unwrap().blocks_history());
+        assert_eq!(app.doc.layers[0].scene3d.as_ref().unwrap().state, original);
+        assert!(!app.doc.can_undo());
+        assert!(!app.dirty);
+        app.s3d_tick(&egui::Context::default());
+        assert!(!app.s3d.as_ref().unwrap().blocks_history());
+    }
+
+    #[test]
+    fn recovery_catches_up_after_busy_scene_with_dirty_background_tab() {
+        let mut app = edited();
+        let expected = app.s3d.as_ref().unwrap().data().state;
+        let mut background = edited();
+        let tab = background.take_tab();
+        assert!(tab.dirty);
+        app.tabs.push(Some(tab));
+        let dir = std::env::temp_dir().join(format!("gs-scene-recovery-{}", std::process::id()));
+        let interval = Duration::from_secs(600);
+        app.autosave_to(&dir, interval);
+        assert!(app.recovery_job.take().unwrap().join().unwrap().is_empty());
+        assert!(app.canvas.slot.is_none() && app.canvas.deferred);
+        let deadline = app.recovery_at;
+        app.schedule_recovery(interval, || panic!("still busy"));
+        assert!(app.finish_pending_scene());
+        app.schedule_recovery(interval, || Some(dir.clone()));
+        assert!(app.recovery_job.take().unwrap().join().unwrap().is_empty());
+        assert!(!app.canvas.deferred);
+        assert_eq!(app.recovery_at, deadline);
+        let slot = &app.canvas.slot.as_ref().unwrap().file;
+        let saved = paint_formats::sai2_doc::load(slot).unwrap().document;
+        assert_eq!(saved.layers[0].scene3d.as_ref().unwrap().state, expected);
+        app.schedule_recovery(interval, || Some(dir.clone()));
+        assert!(app.recovery_job.is_none());
+        app.finish_recovery();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pending_camera_edit_prompts_before_close() {
         let mut app = edited();
         app.request_close_tab(0);
         assert_eq!(app.close_ask, Some(0));
+    }
+
+    #[test]
+    fn failed_scene_finish_preserves_existing_files_and_dirty_state() {
+        for ext in ["sai2", "png"] {
+            let mut app = edited();
+            app.dirty = true;
+            app.s3d.as_mut().unwrap().fail_finish = true;
+            let path = std::env::temp_dir().join(format!("gs-render-error-{}.{ext}", std::process::id()));
+            std::fs::write(&path, b"original").unwrap();
+            if ext == "png" {
+                app.export_to(path.clone(), ext);
+            } else {
+                app.save_to(path.clone());
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(bytes, b"original");
+            assert!(app.dirty && app.file.is_none());
+            assert!(!app.status.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_camera_only_save_cancels_exit() {
+        let mut app = edited();
+        app.s3d.as_mut().unwrap().fail_finish = true;
+        app.exit_saving = true;
+        app.exit_waiting = Some(app.active_tab);
+        app.save_to(std::env::temp_dir().join(format!("gs-failed-exit-{}.sai2", std::process::id())));
+        app.check_exit(&egui::Context::default());
+        assert!(!app.exit_ok && !app.exit_saving && app.exit_waiting.is_none());
+    }
+
+    #[test]
+    fn canvas_frame_finishes_pending_camera_before_resize() {
+        let mut app = edited();
+        let expected = app.s3d.as_ref().unwrap().data().state;
+        assert!(app.canvas_op(crate::CanvasEdit::Frame(48, 48, 8, 8)));
+        assert!(app.s3d.is_none());
+        app.undo();
+        assert_eq!(app.doc.width, 32);
+        assert_eq!(app.doc.layers[0].scene3d.as_ref().unwrap().state, expected);
+        app.undo();
+        assert_ne!(app.doc.layers[0].scene3d.as_ref().unwrap().state, expected);
     }
 
     #[test]
@@ -1000,6 +1243,30 @@ mod persistence_tests {
         assert_eq!(saved.layers[0].scene3d.as_ref().unwrap().state, expected);
         assert!(!app.active_dirty());
         assert!(app.doc.can_undo());
+    }
+
+    #[test]
+    fn failed_render_does_not_loop_or_commit_preview() {
+        let mut app = edited();
+        let ctx = egui::Context::default();
+        let e = app.s3d.as_mut().unwrap();
+        let original = e.orig.state.clone();
+        app.doc.set_scene_quiet(&[0], Some(e.data()), ColorMap::new());
+        let (tx, rx) = channel();
+        tx.send((Err("preview".into()), 0.0)).unwrap();
+        e.job = Some(Job { gen: e.gen, full: false, rx });
+        app.s3d_tick(&ctx);
+        let e = app.s3d.as_mut().unwrap();
+        assert!(e.job.is_none() && e.changed_at.is_some());
+        let (tx, rx) = channel();
+        drop(tx);
+        e.job = Some(Job { gen: e.gen, full: true, rx });
+        app.s3d_tick(&ctx);
+        app.s3d_tick(&ctx);
+        assert!(!app.s3d.as_ref().unwrap().blocks_history());
+        assert_eq!(app.doc.layers[0].scene3d.as_ref().unwrap().state, original);
+        assert!(!app.doc.can_undo());
+        assert!(!app.dirty);
     }
 
     #[test]

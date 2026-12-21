@@ -116,7 +116,7 @@ fn build(infos: &[LayerInfo], pos: &mut usize, depth: u8, file: &mut File, info:
             blend_fallback(&li.blend)
         });
         if let Some((id, rect, flags)) = li.mask {
-            match read_mask(file, info, id, rect) {
+            match read_mask(file, info, id, rect, &li.kind) {
                 Ok(hide) => layer.mask = Some(paint_core::layer::LayerMask { hide, flags }),
                 Err(e) => {
                     notes.insert(format!("маска слоя «{}» не прочитана: {e}", li.name));
@@ -183,8 +183,27 @@ fn build(infos: &[LayerInfo], pos: &mut usize, depth: u8, file: &mut File, info:
     Ok(top_down)
 }
 
+fn full_mask_rows(data: &[u8], width: u32, height: u32) -> bool {
+    let Some(data) = data.strip_prefix(b"dpcm") else { return false };
+    let rows = height.div_ceil(32) as usize;
+    let cols = width.div_ceil(32) as usize;
+    if rows == 0 || cols == 0 || rows > 8192 || cols > 8192 || data.len() < rows * 4 {
+        return false;
+    }
+    let (sizes, mut body) = data.split_at(rows * 4);
+    for size in sizes.as_chunks::<4>().0 {
+        let len = u32::from_le_bytes(*size) as usize;
+        let Some((row, rest)) = body.split_at_checked(len) else { return false };
+        if len < 6 || !row.ends_with(&[0xff, 0xf0 | (cols as u8 & 15)]) {
+            return false;
+        }
+        body = rest;
+    }
+    body.len() <= 3 && body.iter().all(|&b| b == 0)
+}
+
 /// Маска слоя из блока `mpix` с номером `id`.
-fn read_mask(file: &mut File, info: &Sai2Info, id: u32, rect: [i32; 4]) -> io::Result<paint_core::tile::MaskMap> {
+fn read_mask(file: &mut File, info: &Sai2Info, id: u32, rect: [i32; 4], kind: &str) -> io::Result<paint_core::tile::MaskMap> {
     let mut map = paint_core::tile::MaskMap::new();
     let Some(e) = info.entries.iter().find(|e| &e.tag == b"mpix" && e.id == id) else {
         return Ok(map);
@@ -195,6 +214,15 @@ fn read_mask(file: &mut File, info: &Sai2Info, id: u32, rect: [i32; 4]) -> io::R
     let mut data = vec![0u8; e.len as usize];
     file.seek(SeekFrom::Start(e.offset))?;
     file.read_exact(&mut data)?;
+    // Старые версии GrazySAI копировали пустую область слоя в lmsk.
+    // Восстанавливаем её только при совпадении таблицы строк с размером холста.
+    let rect = if rect == [0; 4] && matches!(kind, "text" | "pers" | "grid")
+        && full_mask_rows(&data, info.width, info.height)
+    {
+        [0, 0, info.width.div_ceil(32) as i32, info.height.div_ceil(32) as i32]
+    } else {
+        rect
+    };
     for ((bx, by), v) in sai2_pixels::decode_mpix(&data, rect)? {
         for y in 0..32 {
             for x in 0..32 {
@@ -286,9 +314,10 @@ pub fn render_linework(layer: &mut Layer, shapes: &[sai2_vector::Shape]) {
                 ..Default::default()
             };
             let mut stroke = Stroke::new(params);
-            for (q, pr) in sample_path(&nodes, p.closed, &weights, &pps, 0.25) {
-                stroke.add_point(InputPoint { x: q[0] as f32, y: q[1] as f32, pressure: pr as f32 });
-            }
+            let samples = sample_path(&nodes, p.closed, &weights, &pps, 0.25);
+            stroke.add_path(samples.into_iter().map(|(q, pr)| InputPoint {
+                x: q[0] as f32, y: q[1] as f32, pressure: pr as f32,
+            }));
             layer.apply_stroke(&stroke, [rgba[0], rgba[1], rgba[2]], &Default::default());
         }
     }
@@ -379,4 +408,14 @@ pub fn read_flattened(path: &Path) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(e.offset))?;
     file.read_exact(&mut data)?;
     sai2_pixels::decode_intg(&data, info.width, info.height)
+}
+
+#[test]
+fn legacy_mask_requires_matching_rows() {
+    let row = b"dpcm\x06\0\0\0\xff\0\x02\0\xff\xf3\0\0";
+    assert!(full_mask_rows(row, 65, 32));
+    assert!(!full_mask_rows(row, 64, 32));
+    assert!(!full_mask_rows(row, 65, 33));
+    assert!(!full_mask_rows(&row[..13], 65, 32));
+    assert!(!full_mask_rows(b"dpcm", 65, 32));
 }

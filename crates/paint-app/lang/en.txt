@@ -82,6 +82,7 @@ PSD (со слоями) = PSD (with layers)
 Отразить вид (H) = Flip View (H)
 Сглаживание = Stabilizer
 Цветовой круг = Color Wheel
+Ввод цвета по цифрам = Enter color by numbers
 Ползунки RGB = RGB Sliders
 Ползунки HSV = HSV Sliders
 Выделение (M): Shift — добавить, Alt — вычесть = Selection (M): Shift — add, Alt — subtract
@@ -1060,9 +1061,8 @@ Zip с паролем = Password-protected zip
 Добавить… = Add…
 Камера = Camera
 Меньше — «телеобъектив», плоская перспектива; больше — «широкий угол» = Smaller — “telephoto”, flat perspective; larger — “wide angle”
-Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE) = 3D models (glTF, VRM, OBJ, FBX, PMX, DAE)
 Модель 3D = 3D model
-Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX или COLLADA: камера, поза по суставам, вид = glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX or COLLADA model: camera, pose by joints, display
+Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид = glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX or COLLADA model: camera, pose by joints, display
 Модель слоя 3D не прочитана: {0} = The 3D layer's model could not be read: {0}
 Морфы (форма) = Morphs (shape)
 Мышь на холсте: = Mouse on canvas:
@@ -1426,6 +1426,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Расширить выделение на {0} px = Expand selection by {0} px
 С выбранного шага или с начала; отменяется одним шагом = From the selected step or from the start; undone in one step
 Слой коррекции: {0} = Correction layer: {0}
+Перед запуском действия остановите запись = Stop recording before running an action
 Стоп = Stop
 Сузить выделение на {0} px = Shrink selection by {0} px
 Удалить действие = Delete action
@@ -1435,6 +1436,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 
 Быстрый доступ = Quick access
 Действие: {0} = Action: {0}
+В наборе есть действия с одинаковым именем. Измените имя. = This set contains actions with the same name. Choose a different name.
 Действие «{0}» не найдено = Action “{0}” not found
 Добавить в быстрый доступ = Add to quick access
 Добавить команду = Add command
@@ -1606,3 +1608,38 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Color picker — wheel and recent colors
 Шрифт меню и окон = Menu and dialog font
+Вершины = Vertices
+Внутренний радиус = Inner radius
+Звезда = Star
+Кривая Безье = Bézier curve
+Ломаная = Polyline
+Основной цвет = Foreground color
+От центра (Ctrl) = From center (Ctrl)
+Правильный многоугольник = Regular polygon
+Произвольный многоугольник = Free polygon
+Равные стороны (Shift) = Equal width and height (Shift)
+Рисование на этом слое недоступно = Cannot draw on this layer
+Скругление = Corner radius
+Тяните узел для настройки ручек = Drag each anchor to set its handles
+Фигуры = Shapes
+Слишком большая область заливки = Fill area too large
+
+# 3D
+Конвертер 3D… = 3D converter…
+Только геометрия без материалов и скелета = Geometry only, no materials or rig
+Вся видимая сцена в текущей позе = Entire visible scene in the current pose
+Скелет, морфы и текстуры при наличии = Rig, morph targets and textures when available
+Без скелета и анимации = No rig or animation
+Исходная модель выбранного предмета = Original model of the selected object
+
+# CLIP
+Отдельные слои и 3D-модели = Separate layers and 3D models
+Каждый слой отдельно = Each layer separately
+Каждая 3D-модель отдельно = Each 3D model separately
+Весь рисунок = Whole drawing
+Единая 3D-сцена = Single 3D scene
+Встроенные 3D-модели не извлечены = No embedded 3D models extracted
+В наборе допускается до 256 кистей. Разделите набор на части. = A set can contain up to 256 brushes. Split the set into smaller parts.
+В одной кисти допускается до 256 отпечатков = A brush can contain up to 256 tips
+Слишком много файлов в ZIP. Разделите набор на части. = Too many files in the ZIP archive. Split the set into smaller parts.
+В палитре нет доступных цветов RGB = No usable RGB colors in the palette

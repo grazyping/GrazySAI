@@ -5,7 +5,7 @@
 **Ein kostenloses Malprogramm für Zeichnen und Animationen, mit einem Gefühl und
 einer Pinsel-Engine, die PaintTool SAI 2 nachgebildet sind.** Es läuft unter
 Windows, Linux, FreeBSD und Android, arbeitet mit Grafiktabletts, öffnet `.sai2`-
-Dateien und liest `.sai`-Dateien von PaintTool SAI 1. Version 1.5.1.
+Dateien und liest `.sai`-Dateien von PaintTool SAI 1. Version 1.5.2.
 
 ![GrazySAI: das Malefenster mit Navigator, Farbrad, Ebenen und Werkzeugen](../screenshot.png)
 
@@ -13,9 +13,9 @@ Dateien und liest `.sai`-Dateien von PaintTool SAI 1. Version 1.5.1.
 
 1. Öffnen Sie [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) und wählen Sie die Datei für Ihr System.
 2. Entpacken Sie auf dem Computer das Archiv und starten Sie das Programm. Installieren Sie unter Android die signierte APK.
-   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.2-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (für Windows 7 und 8 gibt es ein eigenes Archiv).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.flatpak).
    - **FreeBSD**: ein `.pkg`-Paket oder ein Archiv.
 3. **Computer** — Malen. Um eine Zeichnung zu öffnen, ziehen Sie die Datei ins Fenster.
 

@@ -161,6 +161,14 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// RGBA для сохранения PNG. У маски сохраняется только альфа на чёрном фоне.
+    pub fn to_rgba(&self) -> Vec<u8> {
+        self.alpha.iter().enumerate().flat_map(|(i, &a)| {
+            let [r, g, b] = self.color.as_ref().and_then(|colors| colors.get(i)).copied().unwrap_or_default();
+            [r, g, b, a]
+        }).collect()
+    }
+
     /// Значение в точке (u, v) картинки (в её пикселях, центр пикселя — +0,5), билинейно; за
     /// краем — 0.
     fn sample(&self, u: f32, v: f32) -> f32 {
@@ -803,9 +811,47 @@ impl Stroke {
     }
 
     pub fn add_point(&mut self, p: InputPoint) {
+        self.queue_point(p, None);
+        self.flush_dabs();
+    }
+
+    /// Готовый контур без промежуточного показа. Для linework общая жёсткая
+    /// маска отключена, поэтому соседние шаги можно наносить одной пачкой.
+    pub fn add_path(&mut self, points: impl IntoIterator<Item = InputPoint>) {
+        if !self.params.linework || self.params.mix.is_some() || self.params.scatter.is_some()
+            || self.params.binary || self.grain.is_some() || !self.dynamics.is_empty()
+            || self.dyn_hook.is_some() || self.mirror != Mirror::default()
+        {
+            for p in points {
+                self.add_point(p);
+            }
+            return;
+        }
+        let mut step = None;
+        let mut work = 0u64;
+        for p in points {
+            let start = self.queued.len();
+            let fixed = self.last.filter(|q| q.pressure == p.pressure).map(|_| {
+                *step.get_or_insert_with(|| self.step_at(p.pressure))
+            });
+            if fixed.is_none() {
+                step = None;
+            }
+            self.queue_point(p, fixed);
+            for d in &self.queued[start..] {
+                work += (d.x1 - d.x0 + 1) as u64 * (d.y1 - d.y0 + 1) as u64;
+            }
+            if self.queued.len() >= 4096 || work >= 4_000_000 {
+                self.flush_dabs();
+                work = 0;
+            }
+        }
+        self.flush_dabs();
+    }
+
+    fn queue_point(&mut self, p: InputPoint, fixed_step: Option<f32>) {
         let Some(prev) = self.last else {
             self.dab(p);
-            self.flush_dabs();
             self.last = Some(p);
             return;
         };
@@ -834,7 +880,7 @@ impl Stroke {
         let mut pressure = prev.pressure;
         loop {
             // шаг мог уменьшиться (нажим упал) — тогда следующий отпечаток сразу
-            let need = (self.step_at(pressure) - self.carry).max(0.0);
+            let need = (fixed_step.unwrap_or_else(|| self.step_at(pressure)) - self.carry).max(0.0);
             if pos + need > end {
                 self.carry += end - pos;
                 break;
@@ -843,10 +889,17 @@ impl Stroke {
             self.at = base + pos;
             let t = pos / len;
             pressure = prev.pressure + (p.pressure - prev.pressure) * t;
-            self.dab(InputPoint { x: prev.x + dx * t, y: prev.y + dy * t, pressure });
+            let point = InputPoint { x: prev.x + dx * t, y: prev.y + dy * t, pressure };
+            // При постоянном нажиме на обычном контуре меняется только центр.
+            if let Some(last) = self.queued.last().filter(|d| fixed_step.is_some() && d.p.pressure == pressure) {
+                let shape = last.shape.clone();
+                self.queued.push(Placed::new(point, shape, self.params.density_at(pressure).min(1.0), None));
+                self.dab_count += 1;
+            } else {
+                self.dab(point);
+            }
             self.carry = 0.0;
         }
-        self.flush_dabs();
         self.last = Some(if end < len {
             let t = end / len;
             InputPoint { x: prev.x + dx * t, y: prev.y + dy * t, pressure: prev.pressure + (p.pressure - prev.pressure) * t }
@@ -972,10 +1025,10 @@ impl Stroke {
             c => c,
         };
         for q in self.mirror.images(p, shape.outer() + 1.0) {
-            add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
             self.dab_count += 1;
             let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
             if self.is_mixing() {
+                add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
                 self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color });
             } else {
                 self.queued.push(Placed::new(q, shape.clone(), density, grain));
@@ -1037,8 +1090,7 @@ impl Stroke {
             let o = d.opacity(self.step_at(p.pressure));
             (p, Shape::Sai(d, o))
         };
-        // маска штриха — сразу: у образца её строят по окну отпечатков вокруг пачки, включая
-        // следующие, так что все известные отпечатки уже в ней
+        // До наложения пачки маска должна учитывать все известные отпечатки.
         let with_grain = self.grain.is_some();
         self.emit(p, shape, density, diameter, with_grain, None);
     }
@@ -1094,7 +1146,15 @@ impl Stroke {
         // плитка → номера отпечатков, задевающих её, по порядку
         let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
         let mut work = 0usize;
+        let mut masked = false;
         for (n, d) in dabs.iter().enumerate() {
+            if let Some((inner, edge, _)) = d.shape.mask() {
+                masked = true;
+                // Если маска шире самого отпечатка, нужны и соседние плитки.
+                if inner + edge + 1.0 > d.reach {
+                    add_to_hard_mask(&mut self.hard_mask, d.p.x, d.p.y, &d.shape);
+                }
+            }
             for ty in d.y0.div_euclid(TILE)..=d.y1.div_euclid(TILE) {
                 for tx in d.x0.div_euclid(TILE)..=d.x1.div_euclid(TILE) {
                     per_tile.entry((tx, ty)).or_default().push(n);
@@ -1102,14 +1162,37 @@ impl Stroke {
             }
             work += ((d.x1 - d.x0 + 1) * (d.y1 - d.y0 + 1)) as usize;
         }
-        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
-            per_tile.into_iter().map(|(k, list)| (k, self.mask.tiles.remove(&k), list)).collect();
-        let hard_mask = &self.hard_mask;
-        let run = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>)| -> bool {
-            let (key, tile, list) = job;
+        struct Job {
+            key: Key,
+            tile: Option<Tile<u16>>,
+            hard: Option<Tile<u16>>,
+            list: Vec<usize>,
+        }
+        let mut jobs: Vec<_> = per_tile.into_iter().map(|(key, list)| Job {
+            key, list, tile: self.mask.tiles.remove(&key),
+            hard: if masked { self.hard_mask.tiles.remove(&key) } else { None },
+        }).collect();
+        let run = |job: &mut Job| -> bool {
+            // Для всей пачки сначала строим общую маску, затем наносим
+            // отпечатки в исходном порядке. Каждая плитка независима.
+            if masked {
+                let mut keep = job.hard.is_some();
+                for &n in &job.list {
+                    let d = &dabs[n];
+                    if let Some(params) = d.shape.mask() {
+                        if params.0 + params.1 + 1.0 <= d.reach {
+                            let t = job.hard.get_or_insert_with(|| Tile::filled(0));
+                            keep |= paint_hard_tile(d.p.x, d.p.y, params, job.key, t);
+                        }
+                    }
+                }
+                if !keep {
+                    job.hard = None;
+                }
+            }
             let mut hit = false;
-            for &n in list.iter() {
-                hit |= dabs[n].paint_tile(*key, tile, hard_mask.tiles.get(key));
+            for &n in &job.list {
+                hit |= dabs[n].paint_tile(job.key, &mut job.tile, job.hard.as_ref());
             }
             hit
         };
@@ -1120,10 +1203,13 @@ impl Stroke {
             let chunk = jobs.len().div_ceil(threads);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs.chunks_mut(chunk).map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>())).collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                handles.into_iter().flat_map(|h| h.join().expect("stroke tile worker panicked")).collect()
             })
         };
-        for ((key, tile, _), hit) in jobs.into_iter().zip(hits) {
+        for (Job { key, tile, hard, .. }, hit) in jobs.into_iter().zip(hits) {
+            if let Some(t) = hard {
+                self.hard_mask.tiles.insert(key, t);
+            }
             if let Some(t) = tile {
                 self.mask.tiles.insert(key, t);
             }
@@ -2354,8 +2440,7 @@ fn water_blur(
 }
 
 /// Самая жёсткая ступень от 20 px: форма отпечатка в маску штриха — максимумом.
-fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
-    let Some((inner, edge, a)) = shape.mask() else { return };
+fn paint_hard_tile(px: f32, py: f32, (inner, edge, a): (f32, f32, f32), key: Key, t: &mut Tile<u16>) -> bool {
     let reach = inner + edge + 1.0;
     // В середине большого отпечатка покрытие точно равно максимуму. Небольшой запас у
     // границы сохраняет прежний результат округления при вычислении корня.
@@ -2365,41 +2450,47 @@ fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
     let (y0, y1) = ((py - reach).floor() as i32, (py + reach).ceil() as i32);
     // по плиткам: плитка берётся из таблицы один раз, строка — только в пределах круга (с
     // запасом); значения те же, что при обходе по точкам
-    let paint = |key: Key, t: &mut Tile<u16>| -> bool {
-        let (bx, by) = (key.0 * TILE, key.1 * TILE);
-        let mut hit = false;
-        for y in y0.max(by)..=y1.min(by + TILE - 1) {
-            let cy = y as f32 + 0.5 - py;
-            let w2 = (reach + 1.0) * (reach + 1.0) - cy * cy;
-            if w2 < 0.0 {
+    let (bx, by) = (key.0 * TILE, key.1 * TILE);
+    let mut hit = false;
+    for y in y0.max(by)..=y1.min(by + TILE - 1) {
+        let cy = y as f32 + 0.5 - py;
+        let w2 = (reach + 1.0) * (reach + 1.0) - cy * cy;
+        if w2 < 0.0 {
+            continue;
+        }
+        let w = w2.sqrt() + 1.0;
+        let (ra, rb) = (x0.max(bx).max((px - w).floor() as i32), x1.min(bx + TILE - 1).min((px + w).ceil() as i32));
+        let row = ((y - by) * TILE) as usize;
+        for x in ra..=rb {
+            let i = row + (x - bx) as usize;
+            if t.0[i] == 16384 {
+                hit = true;
                 continue;
             }
-            let w = w2.sqrt() + 1.0;
-            let (ra, rb) = (x0.max(bx).max((px - w).floor() as i32), x1.min(bx + TILE - 1).min((px + w).ceil() as i32));
-            let row = ((y - by) * TILE) as usize;
-            for x in ra..=rb {
-                let i = row + (x - bx) as usize;
-                if t.0[i] == 16384 {
-                    hit = true;
-                    continue;
-                }
-                let cx = x as f32 + 0.5 - px;
-                let d2 = cx * cx + cy * cy;
-                let v = if d2 <= flat2 {
-                    16384
-                } else {
-                    let e = (d2.sqrt() - inner).max(0.0);
-                    let f = (1.0 - e / edge).max(0.0);
-                    (((f * f * f - f) * a + f) * 16384.0) as i32
-                };
-                if v > 0 {
-                    t.0[i] = t.0[i].max(v as u16);
-                    hit = true;
-                }
+            let cx = x as f32 + 0.5 - px;
+            let d2 = cx * cx + cy * cy;
+            let v = if d2 <= flat2 {
+                16384
+            } else {
+                let e = (d2.sqrt() - inner).max(0.0);
+                let f = (1.0 - e / edge).max(0.0);
+                (((f * f * f - f) * a + f) * 16384.0) as i32
+            };
+            if v > 0 {
+                t.0[i] = t.0[i].max(v as u16);
+                hit = true;
             }
         }
-        hit
-    };
+    }
+    hit
+}
+
+fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
+    let Some((inner, edge, a)) = shape.mask() else { return };
+    let reach = inner + edge + 1.0;
+    let (x0, x1) = ((px - reach).floor() as i32, (px + reach).ceil() as i32);
+    let (y0, y1) = ((py - reach).floor() as i32, (py + reach).ceil() as i32);
+    let paint = |key, t: &mut Tile<u16>| paint_hard_tile(px, py, (inner, edge, a), key, t);
     let keys: Vec<Key> = (y0.div_euclid(TILE)..=y1.div_euclid(TILE)).flat_map(|ty| (x0.div_euclid(TILE)..=x1.div_euclid(TILE)).map(move |tx| (tx, ty))).collect();
     let threads = crate::threads();
     if keys.len() < 64 || threads < 2 {
@@ -2639,5 +2730,48 @@ mod radial_tests {
         // без отражения — только повороты; 1 часть без отражения — сама точка
         assert_eq!(Radial { mirror: false, ..r }.copies(130.0, 60.0).len(), 3);
         assert_eq!(Radial { n: 1, mirror: false, ..r }.copies(130.0, 60.0), vec![(130.0, 60.0)]);
+    }
+}
+
+#[cfg(test)]
+mod hard_mask_tests {
+    use super::*;
+
+    #[test]
+    fn batched_hard_mask_matches_individual_dabs_across_tiles() {
+        let mut stroke = Stroke::new(BrushParams {
+            size: 96.0, hardness: 1.0, ..Default::default()
+        });
+        stroke.mirror.x = Some(256.0);
+        let mut expected = MaskMap::new();
+        let mut coverage = MaskMap::new();
+        for start in [-75.5, 23.0, 400.25] {
+            for i in 0..64 {
+                stroke.dab(InputPoint {
+                    x: start + i as f32 * 4.5,
+                    y: 63.5 + i as f32 * 0.25,
+                    pressure: 1.0 - (i % 8) as f32 * 0.1,
+                });
+            }
+            for d in &stroke.queued {
+                add_to_hard_mask(&mut expected, d.p.x, d.p.y, &d.shape);
+            }
+            assert!(!expected.tiles.is_empty());
+            for d in &stroke.queued {
+                for ty in d.y0.div_euclid(TILE)..=d.y1.div_euclid(TILE) {
+                    for tx in d.x0.div_euclid(TILE)..=d.x1.div_euclid(TILE) {
+                        let k = (tx, ty);
+                        let mut tile = coverage.tiles.remove(&k);
+                        d.paint_tile(k, &mut tile, expected.tiles.get(&k));
+                        if let Some(t) = tile {
+                            coverage.tiles.insert(k, t);
+                        }
+                    }
+                }
+            }
+            stroke.flush_dabs();
+            assert!(stroke.hard_mask == expected);
+            assert!(stroke.mask == coverage);
+        }
     }
 }

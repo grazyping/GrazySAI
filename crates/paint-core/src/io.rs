@@ -1,5 +1,6 @@
 //! Чтение и запись картинок.
 
+use image::metadata::Orientation;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -42,10 +43,34 @@ pub fn replace_with(tmp: &Path, path: &Path) -> std::io::Result<()> {
 
 /// Записать файл целиком так, что прежний не пострадает при сбое (`replace_with`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+/// Запись по частям с той же гарантией замены, что у write_atomic.
+pub fn write_atomic_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
     let tmp = reserve_tmp(path)?;
-    std::fs::write(&tmp, bytes).and_then(|_| replace_with(&tmp, path)).inspect_err(|_| {
+    File::create(&tmp).and_then(|mut file| write(&mut file)).and_then(|_| replace_with(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+#[test]
+fn failed_atomic_stream_preserves_original_and_other_temporary_files() {
+    let dir = std::env::temp_dir().join(format!("gs-atomic-stream-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("doc.sai2");
+    let other = dir.join("doc.sai2.tmp");
+    std::fs::write(&path, b"original").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let error = write_atomic_with(&path, |file| {
+        file.write_all(b"partial")?;
+        Err(std::io::ErrorKind::WriteZero.into())
+    }).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert_eq!(std::fs::read(other).unwrap(), b"other");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -72,9 +97,9 @@ pub fn load_png(path: &Path) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::
 /// Буфер под картинку PNG — только если размер правдоподобен: не больше 2^29 точек и не больше,
 /// чем могут дать сжатые данные (Deflate — до ~1032:1). Иначе испорченный заголовок требует
 /// гигабайты (в Windows это сразу падение программы).
-fn png_buffer<R: std::io::Read>(reader: &png::Reader<R>, data_len: usize) -> Res<Vec<u8>> {
+fn png_buffer<R: std::io::BufRead + std::io::Seek>(reader: &png::Reader<R>, data_len: usize) -> Res<Vec<u8>> {
     let info = reader.info();
-    let need = reader.output_buffer_size();
+    let need = reader.output_buffer_size().ok_or("PNG: слишком большой")?;
     if info.width as u64 * info.height as u64 > 1 << 29 || need > data_len.saturating_mul(1100).saturating_add(1 << 16) {
         return Err(format!("PNG: неверный размер {}×{}", info.width, info.height).into());
     }
@@ -83,12 +108,25 @@ fn png_buffer<R: std::io::Read>(reader: &png::Reader<R>, data_len: usize) -> Res
 
 /// Прочитать JPEG как RGBA по 8 бит.
 pub fn load_jpeg(path: &Path) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
-    let data = std::fs::read(path)?;
+    decode_jpeg(&std::fs::read(path)?)
+}
+
+fn orient(w: u32, h: u32, pixels: Vec<u8>, orientation: Option<Orientation>) -> Res<Image> {
+    let Some(transform) = orientation.filter(|v| *v != Orientation::NoTransforms) else {
+        return Ok((w, h, pixels));
+    };
+    let rgba = image::RgbaImage::from_raw(w, h, pixels).ok_or("Неверный размер изображения")?;
+    let mut image = image::DynamicImage::ImageRgba8(rgba);
+    image.apply_orientation(transform);
+    Ok((image.width(), image.height(), image.into_rgba8().into_raw()))
+}
+
+fn decode_jpeg(data: &[u8]) -> Res<Image> {
     let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGBA);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(&data, opts);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(data, opts);
     let pixels = dec.decode()?;
     let (w, h) = dec.dimensions().ok_or("JPEG: нет размеров")?;
-    Ok((w as u32, h as u32, pixels))
+    orient(w as u32, h as u32, pixels, dec.exif().and_then(|exif| Orientation::from_exif_chunk(exif)))
 }
 
 type Image = (u32, u32, Vec<u8>);
@@ -115,21 +153,9 @@ pub fn decode_image(data: &[u8]) -> Res<Image> {
     if data.starts_with(b"\x89PNG") {
         decode_png(data)
     } else if data.starts_with(&[0xFF, 0xD8]) {
-        let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGBA);
-        let mut dec = zune_jpeg::JpegDecoder::new_with_options(data, opts);
-        let pixels = dec.decode()?;
-        let (w, h) = dec.dimensions().ok_or("JPEG: нет размеров")?;
-        Ok((w as u32, h as u32, pixels))
+        decode_jpeg(data)
     } else if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(data))?;
-        let (w, h) = dec.dimensions();
-        let need = dec.output_buffer_size().ok_or("WebP: слишком большой")?;
-        if w as u64 * h as u64 > 1 << 29 || need > data.len().saturating_mul(1100).saturating_add(1 << 20) {
-            return Err(format!("WebP: неверный размер {w}×{h}").into());
-        }
-        let mut buf = vec![0u8; need];
-        dec.read_image(&mut buf)?;
-        Ok((w, h, if dec.has_alpha() { buf } else { buf.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect() }))
+        decode_webp(std::io::Cursor::new(data), data.len())
     } else if data.starts_with(b"BM") {
         decode_bmp(data)
     } else if data.starts_with(b"qoif") {
@@ -197,7 +223,8 @@ pub fn decode_png(data: &[u8]) -> Res<Image> {
     let mut buf = png_buffer(&reader, data.len())?;
     let info = reader.next_frame(&mut buf)?;
     buf.truncate(info.buffer_size());
-    Ok((info.width, info.height, expand(info.color_type, buf)?))
+    let orientation = reader.info().exif_metadata.as_deref().and_then(Orientation::from_exif_chunk);
+    orient(info.width, info.height, expand(info.color_type, buf)?, orientation)
 }
 
 fn expand(color: png::ColorType, buf: Vec<u8>) -> Res<Vec<u8>> {
@@ -262,7 +289,11 @@ pub fn decode_bmp(d: &[u8]) -> Res<Image> {
     } else {
         [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0]
     };
-    let chan = |v: u32, m: u32| if m == 0 { 255 } else { ((v & m) >> m.trailing_zeros()) as u8 };
+    // Only a missing alpha mask means opaque. An explicit zero sample is transparent.
+    let channels = masks.map(|mask| {
+        let shift = if mask == 0 { 0 } else { mask.trailing_zeros() };
+        (shift, mask >> shift)
+    });
     let palette = |i: u8| -> [u8; 4] {
         let p = 14 + hsize as usize + i as usize * 4;
         d.get(p..p + 3).map_or([0, 0, 0, 255], |c| [c[2], c[1], c[0], 255])
@@ -273,7 +304,6 @@ pub fn decode_bmp(d: &[u8]) -> Res<Image> {
         return Err("BMP: обрезан".into());
     }
     let mut out = vec![0u8; w * h * 4];
-    let mut any_alpha = false;
     for y in 0..h {
         let src = off + row * if top_down { y } else { h - 1 - y };
         let line = d.get(src..src + row).ok_or("BMP: обрезан")?;
@@ -283,17 +313,18 @@ pub fn decode_bmp(d: &[u8]) -> Res<Image> {
                 24 => [line[x * 3 + 2], line[x * 3 + 1], line[x * 3], 255],
                 _ => {
                     let v = u32::from_le_bytes(line[x * 4..x * 4 + 4].try_into()?);
-                    let a = chan(v, masks[3]);
-                    any_alpha |= masks[3] != 0 && a != 0;
-                    [chan(v, masks[0]), chan(v, masks[1]), chan(v, masks[2]), a]
+                    channels.map(|(shift, max)| {
+                        let sample = (v >> shift) & max;
+                        match max {
+                            0 => 255,
+                            255 => sample as u8,
+                            _ => ((u64::from(sample) * 255 + u64::from(max / 2)) / u64::from(max)) as u8,
+                        }
+                    })
                 }
             };
             out[(y * w + x) * 4..][..4].copy_from_slice(&px);
         }
-    }
-    // 32 бита, где альфа вся нулевая, — на деле без альфы
-    if bpp == 32 && masks[3] != 0 && !any_alpha {
-        out.chunks_mut(4).for_each(|p| p[3] = 255);
     }
     Ok((w as u32, h as u32, out))
 }
@@ -361,11 +392,13 @@ pub fn decode_tga(d: &[u8]) -> Res<Image> {
         px.extend_from_slice(d.get(i..i + w * h * bytes).ok_or("TGA: обрезан")?);
     }
     let top = desc & 0x20 != 0;
+    let right = desc & 0x10 != 0;
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         let sy = if top { y } else { h - 1 - y };
         for x in 0..w {
-            let p = &px[(sy * w + x) * bytes..][..bytes];
+            let sx = if right { w - 1 - x } else { x };
+            let p = &px[(sy * w + sx) * bytes..][..bytes];
             let c = match bytes {
                 1 => [p[0], p[0], p[0], 255],
                 3 => [p[2], p[1], p[0], 255],
@@ -377,6 +410,20 @@ pub fn decode_tga(d: &[u8]) -> Res<Image> {
     Ok((w as u32, h as u32, out))
 }
 
+// Undo association before reducing 16-bit samples, especially near zero alpha.
+fn straight_tiff_rgba<T: Copy + Into<u32>>(samples: &[T], shift: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len());
+    for pixel in samples.as_chunks::<4>().0 {
+        let a = pixel[3].into();
+        for &channel in &pixel[..3] {
+            let value = (channel.into() * 255).checked_div(a).unwrap_or(0);
+            out.push(value.min(255) as u8);
+        }
+        out.push((a >> shift) as u8);
+    }
+    out
+}
+
 /// TIFF: RGBA 8 бит, сжатие Deflate.
 pub fn save_tiff(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res<()> {
     atomic_output(path, |tmp| write_tiff(tmp, width, height, rgba))
@@ -385,7 +432,11 @@ pub fn save_tiff(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res<()> {
 fn write_tiff(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res<()> {
     let mut out = BufWriter::new(File::create(path)?);
     let mut enc = tiff::encoder::TiffEncoder::new(&mut out)?;
-    enc.write_image_with_compression::<tiff::encoder::colortype::RGBA8, _>(width, height, tiff::encoder::compression::Deflate::default(), rgba)?;
+    let mut image = enc.new_image_with_compression::<tiff::encoder::colortype::RGBA8, _>(
+        width, height, tiff::encoder::compression::Deflate::default(),
+    )?;
+    image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, 2u16)?;
+    image.write_data(rgba)?;
     out.flush()?;
     Ok(())
 }
@@ -397,7 +448,13 @@ pub fn load_tiff(path: &Path) -> Res<Image> {
     let mut dec = Decoder::new(std::io::BufReader::new(File::open(path)?))?;
     let (w, h) = dec.dimensions()?;
     let color = dec.colortype()?;
+    let orientation = dec.find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation).ok().flatten().and_then(Orientation::from_exif);
+    // Older GrazySAI files have straight alpha without an ExtraSamples tag.
+    let associated = matches!(color, ColorType::RGBA(_))
+        && dec.find_tag_unsigned::<u16>(tiff::tags::Tag::ExtraSamples)? == Some(1);
     let samples: Vec<u8> = match dec.read_image()? {
+        DecodingResult::U8(v) if associated => straight_tiff_rgba(&v, 0),
+        DecodingResult::U16(v) if associated => straight_tiff_rgba(&v, 8),
         DecodingResult::U8(v) => v,
         DecodingResult::U16(v) => v.iter().map(|x| (x >> 8) as u8).collect(),
         _ => return Err("TIFF: такая глубина не поддержана".into()),
@@ -412,7 +469,7 @@ pub fn load_tiff(path: &Path) -> Res<Image> {
     if out.len() != (w * h * 4) as usize {
         return Err("TIFF: размер данных не сходится".into());
     }
-    Ok((w, h, out))
+    orient(w, h, out, orientation)
 }
 
 /// WebP без потерь.
@@ -429,18 +486,28 @@ fn write_webp(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Res<()> {
 }
 
 pub fn load_webp(path: &Path) -> Res<Image> {
-    let mut dec = image_webp::WebPDecoder::new(std::io::BufReader::new(File::open(path)?))?;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len() as usize;
+    decode_webp(std::io::BufReader::new(file), len)
+}
+
+fn decode_webp<R: std::io::BufRead + std::io::Seek>(reader: R, len: usize) -> Res<Image> {
+    let mut dec = image_webp::WebPDecoder::new(reader)?;
     let (w, h) = dec.dimensions();
     let need = dec.output_buffer_size().ok_or("WebP: слишком большой")?;
     // 42-байтный файл, заявивший 16383×16383, разбирался 46 с: размер должен сходиться с данными
-    let len = std::fs::metadata(path)?.len() as usize;
     if w as u64 * h as u64 > 1 << 29 || need > len.saturating_mul(1100).saturating_add(1 << 20) {
         return Err(format!("WebP: неверный размер {w}×{h}").into());
     }
     let mut buf = vec![0u8; need];
     dec.read_image(&mut buf)?;
     let out = if dec.has_alpha() { buf } else { buf.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
-    Ok((w, h, out))
+    // Limit optional metadata independently of the already decoded pixels.
+    dec.set_memory_limit(len.min(16 << 20));
+    let orientation = dec.exif_metadata().ok().flatten().and_then(|data| {
+        Orientation::from_exif_chunk(data.strip_prefix(b"Exif\0\0").unwrap_or(&data))
+    });
+    orient(w, h, out, orientation)
 }
 
 fn qoi_hash(p: [u8; 4]) -> usize {
@@ -503,6 +570,10 @@ pub fn decode_qoi(d: &[u8]) -> Res<Image> {
     }
     let w = u32::from_be_bytes(d[4..8].try_into()?);
     let h = u32::from_be_bytes(d[8..12].try_into()?);
+    if w == 0 || h == 0 || !matches!(d[12], 3 | 4) || d[13] > 1 {
+        return Err("QOI: неверный заголовок".into());
+    }
+    let d = d[14..].strip_suffix(&[0, 0, 0, 0, 0, 0, 0, 1]).ok_or("QOI: нет метки конца")?;
     let n = (w as usize).checked_mul(h as usize).filter(|n| *n <= 1 << 28).ok_or("QOI: слишком большой")?;
     // байт данных даёт не больше 62 точек (QOI_OP_RUN) — иначе размер ложный
     if n > d.len().saturating_mul(62) {
@@ -511,7 +582,7 @@ pub fn decode_qoi(d: &[u8]) -> Res<Image> {
     let mut out = Vec::with_capacity(n * 4);
     let mut seen = [[0u8; 4]; 64];
     let mut p = [0u8, 0, 0, 255];
-    let mut i = 14;
+    let mut i = 0;
     while out.len() < n * 4 {
         let b = *d.get(i).ok_or("QOI: обрезан")?;
         i += 1;
@@ -544,9 +615,15 @@ pub fn decode_qoi(d: &[u8]) -> Res<Image> {
             },
         }
         seen[qoi_hash(p)] = p;
-        for _ in 0..run.min(n - out.len() / 4) {
+        if run > n - out.len() / 4 {
+            return Err("QOI: слишком много пикселей".into());
+        }
+        for _ in 0..run {
             out.extend(p);
         }
+    }
+    if i != d.len() {
+        return Err("QOI: лишние данные после пикселей".into());
     }
     Ok((w, h, out))
 }
@@ -625,6 +702,162 @@ mod tests {
         }
         for ext in ["png", "jpg", "webp", "tiff"] {
             assert!(save_image_as(full, Some(ext), 2, 2, &[255; 16]).is_err(), "{ext}");
+        }
+    }
+
+    #[test]
+    fn bmp_zero_alpha_depends_on_explicit_mask() {
+        let rgba = [200, 40, 50, 0, 0, 0, 0, 0];
+        let mut bmp = encode_bmp(2, 1, &rgba);
+        assert_eq!(decode_image(&bmp).unwrap(), (2, 1, rgba.to_vec()));
+        bmp[66..70].fill(0); // BI_BITFIELDS with RGB masks only
+        let opaque = [200, 40, 50, 255, 0, 0, 0, 255];
+        assert_eq!(decode_bmp(&bmp).unwrap().2, opaque);
+        bmp[30..34].fill(0); // BI_RGB with unused high bytes
+        assert_eq!(decode_bmp(&bmp).unwrap().2, opaque);
+    }
+
+    #[test]
+    fn bmp_scales_bitfields_to_eight_bits() {
+        let mut bmp = encode_bmp(1, 1, &[0; 4]);
+        let masks = [0x3ff0_0000_u32, 0x000f_fc00, 0x0000_03ff, 0xc000_0000];
+        for (slot, mask) in bmp[54..70].as_chunks_mut::<4>().0.iter_mut().zip(masks) {
+            slot.copy_from_slice(&mask.to_le_bytes());
+        }
+        let pixel = (2_u32 << 30) | (512 << 20) | (1023 << 10) | 256;
+        bmp[122..126].copy_from_slice(&pixel.to_le_bytes());
+        assert_eq!(decode_bmp(&bmp).unwrap().2, [128, 255, 64, 170]);
+    }
+
+    #[test]
+    fn png_webp_exif_preserves_alpha_and_ignores_invalid_metadata() {
+        // Little-endian TIFF with Orientation = 6.
+        let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let pixels = [10, 20, 30, 128, 40, 50, 60, 255];
+        for metadata in [exif.as_slice(), b"invalid"] {
+            let mut png = Vec::new();
+            let mut info = png::Info::with_size(2, 1);
+            info.color_type = png::ColorType::Rgba;
+            info.exif_metadata = Some(metadata.into());
+            let enc = png::Encoder::with_info(&mut png, info).unwrap();
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+            let mut webp = Vec::new();
+            let mut enc = image_webp::WebPEncoder::new(&mut webp);
+            enc.set_exif_metadata([b"Exif\0\0", metadata].concat());
+            enc.encode(&pixels, 2, 1, image_webp::ColorType::Rgba8).unwrap();
+            let (w, h) = if metadata == exif { (1, 2) } else { (2, 1) };
+            for data in [png, webp] {
+                assert_eq!(decode_image(&data).unwrap(), (w, h, pixels.to_vec()));
+            }
+        }
+    }
+
+    #[test]
+    fn tiff_orientation_maps_all_corners() {
+        let path = std::env::temp_dir().join(format!("gs-orient-{}.tif", std::process::id()));
+        for (tag, order) in [
+            (1u16, [1, 2, 3, 4, 5, 6]), (2, [3, 2, 1, 6, 5, 4]),
+            (3, [6, 5, 4, 3, 2, 1]), (4, [4, 5, 6, 1, 2, 3]),
+            (5, [1, 4, 2, 5, 3, 6]), (6, [4, 1, 5, 2, 6, 3]),
+            (7, [6, 3, 5, 2, 4, 1]), (8, [3, 6, 2, 5, 1, 4]),
+        ] {
+            let mut enc = tiff::encoder::TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut image = enc.new_image::<tiff::encoder::colortype::Gray8>(3, 2).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::Orientation, tag).unwrap();
+            image.write_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+            let (w, h, pixels) = load_tiff(&path).unwrap();
+            assert_eq!((w, h), if tag < 5 { (3, 2) } else { (2, 3) });
+            assert_eq!(pixels.iter().step_by(4).copied().collect::<Vec<_>>(), order, "tag={tag}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn jpeg_exif_rotation_from_file_and_memory() {
+        let path = std::env::temp_dir().join(format!("gs-orient-{}.jpg", std::process::id()));
+        save_jpeg(&path, 3, 2, &[255; 24], 95).unwrap();
+        let mut data = std::fs::read(&path).unwrap();
+        // APP1, big-endian TIFF, one SHORT entry: Orientation = 6.
+        data.splice(2..2, *b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+        std::fs::write(&path, &data).unwrap();
+        let image = load_jpeg(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!((image.0, image.1), (2, 3));
+        assert_eq!(decode_image(&data).unwrap(), image);
+    }
+
+    #[test]
+    fn tiff_distinguishes_associated_and_straight_alpha() {
+        use tiff::encoder::{colortype, TiffEncoder};
+        use tiff::tags::Tag;
+        let path = std::env::temp_dir().join(format!("gs-alpha-{}.tif", std::process::id()));
+        let raw = [100, 50, 25, 128];
+        for tag in [None, Some(2u16), Some(1)] {
+            let mut enc = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut image = enc.new_image::<colortype::RGBA8>(1, 1).unwrap();
+            if let Some(value) = tag {
+                image.encoder().write_tag(Tag::ExtraSamples, value).unwrap();
+            }
+            image.write_data(&raw).unwrap();
+            let expected = if tag == Some(1) { [199, 99, 49, 128] } else { raw };
+            assert_eq!(load_tiff(&path).unwrap().2, expected);
+        }
+        {
+            let mut enc = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut image = enc.new_image::<colortype::RGBA16>(2, 1).unwrap();
+            image.encoder().write_tag(Tag::ExtraSamples, 1u16).unwrap();
+            image.write_data(&[128, 64, 256, 256, 0, 0, 0, 0]).unwrap();
+        }
+        assert_eq!(load_tiff(&path).unwrap().2, [127, 63, 255, 1, 0, 0, 0, 0]);
+        save_tiff(&path, 1, 1, &raw).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(dec.find_tag_unsigned::<u16>(Tag::ExtraSamples).unwrap(), Some(2));
+        drop(dec);
+        assert_eq!(load_tiff(&path).unwrap().2, raw);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn qoi_checks_header_and_exact_pixel_stream() {
+        let valid = encode_qoi(1, 1, &[0, 0, 0, 255]);
+        for body in [&[][..], &[0xff, 17], &[0xfe, 17], &[0x80], &[0xc1], &[0xc0, 0xc0]] {
+            let mut data = valid[..14].to_vec();
+            data.extend_from_slice(body);
+            data.extend_from_slice(&valid[valid.len() - 8..]);
+            assert!(decode_qoi(&data).is_err(), "body={body:?}");
+        }
+        for (offset, value) in [(7, 0), (11, 0), (12, 2), (13, 2), (valid.len() - 1, 0)] {
+            let mut data = valid.clone();
+            data[offset] = value;
+            assert!(decode_qoi(&data).is_err(), "offset={offset}");
+        }
+        let pixels = [0, 0, 0, 255].repeat(63);
+        let mut rgb = encode_qoi(63, 1, &pixels);
+        rgb[12..14].copy_from_slice(&[3, 1]);
+        assert_eq!(decode_qoi(&rgb).unwrap(), (63, 1, pixels));
+    }
+
+    #[test]
+    fn tga_respects_all_four_origins_with_and_without_rle() {
+        // Grayscale rows in file order: [1, 1, 2], [3, 3, 4].
+        for (origin, expected) in [
+            (0x20, [1, 1, 2, 3, 3, 4]),
+            (0x30, [2, 1, 1, 4, 3, 3]),
+            (0x00, [3, 3, 4, 1, 1, 2]),
+            (0x10, [4, 3, 3, 2, 1, 1]),
+        ] {
+            for kind in [3, 11] {
+                let mut data = vec![0; 18];
+                data[2] = kind;
+                data[12..].copy_from_slice(&[3, 0, 2, 0, 8, origin]);
+                if kind == 3 {
+                    data.extend_from_slice(&[1, 1, 2, 3, 3, 4]);
+                } else {
+                    data.extend_from_slice(&[0x81, 1, 0, 2, 0x81, 3, 0, 4]);
+                }
+                let rgba = expected.into_iter().flat_map(|v| [v, v, v, 255]).collect();
+                assert_eq!(decode_tga(&data).unwrap(), (3, 2, rgba), "origin={origin:#x}, kind={kind}");
+            }
         }
     }
 

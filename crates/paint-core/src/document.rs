@@ -18,6 +18,9 @@ thread_local! {
 
 /// Шаг истории. Обратный шаг получается при выполнении (`Document::apply_op`).
 enum Op {
+    Background { code: u8, color: [u8; 3] },
+    EffectColor([u8; 4]),
+    Rename { path: Vec<usize>, name: String },
     Visibility { path: Vec<usize>, visible: bool },
     /// Вернуть плитки слоя к сохранённому виду.
     Tiles { path: Vec<usize>, tiles: TileBackup },
@@ -66,7 +69,8 @@ pub struct StepInfo {
 
 /// Одно действие пользователя: шаги выполняются по порядку, отмена — обратными шагами в обратном
 /// порядке.
-struct HistoryEntry(Vec<Op>);
+/// Второе поле — номер первой операции группы, сохраняемый при отмене и повторе.
+struct HistoryEntry(Vec<Op>, u64);
 
 /// Шагов отмены не больше этого — как в SAI (100).
 pub const HISTORY_STEPS: usize = 100;
@@ -105,9 +109,10 @@ impl HistoryEntry {
                 Op::Selection { mask } => mask.tiles.len() * TILE_LEN * 2,
                 Op::Vector { vector, .. } => vector.as_ref().map_or(0, |v| v.raw.len()),
                 Op::Scene { scene, .. } => scene.as_ref().map_or(0, |s| s.state.len()),
+                Op::Rename { name, .. } => name.len(),
                 Op::Anim { anim, .. } => anim.as_ref().map_or(0, |a| a.keys.len() * 16),
                 Op::Puppet { puppet, .. } => puppet.as_ref().map_or(0, |p| p.source.tiles.len() * TILE_LEN * 8 + p.pins.len() * 64),
-                Op::Visibility { .. } | Op::Remove { .. } | Op::TilesOnDisk { .. } => 0,
+                Op::Background { .. } | Op::EffectColor(_) | Op::Visibility { .. } | Op::Remove { .. } | Op::TilesOnDisk { .. } => 0,
                 Op::Mask { mask, .. } => mask.as_ref().map_or(0, |m| m.hide.tiles.len() * TILE_LEN * 2),
             })
             .sum::<usize>()
@@ -117,6 +122,7 @@ impl HistoryEntry {
 
 /// Штрих, который ещё рисуется: слой уже показывает его, но отмена пока не записана.
 pub struct LiveStroke {
+    uid: Option<u64>,
     pub path: Vec<usize>,
     pub stroke: Stroke,
     pub rgb: [u8; 3],
@@ -125,7 +131,26 @@ pub struct LiveStroke {
 
 impl LiveStroke {
     pub fn new(path: Vec<usize>, stroke: Stroke, rgb: [u8; 3]) -> Self {
-        Self { path, stroke, rgb, originals: HashMap::new() }
+        Self { uid: None, path, stroke, rgb, originals: HashMap::new() }
+    }
+
+    /// Bind before the first dab, including deferred straight lines.
+    pub fn on_layer(path: Vec<usize>, uid: u64, stroke: Stroke, rgb: [u8; 3]) -> Self {
+        Self { uid: Some(uid), ..Self::new(path, stroke, rgb) }
+    }
+
+    fn resolve(&mut self, doc: &Document) -> bool {
+        let current = doc.layer(&self.path).map(|l| l.uid);
+        let Some(uid) = self.uid else {
+            self.uid = current;
+            return current.is_some();
+        };
+        if current == Some(uid) { return true; }
+        let Some(path) = doc.picked_roots(&std::collections::HashSet::from([uid])).pop() else {
+            return false;
+        };
+        self.path = path;
+        true
     }
 }
 
@@ -167,7 +192,7 @@ pub struct Document {
     undo: Vec<HistoryEntry>,
     /// Сколько шагов записано в историю с начала (метки автодействий).
     pushes: u64,
-    grouping_history: bool,
+    history_group_depth: usize,
     redo: Vec<HistoryEntry>,
 }
 
@@ -210,6 +235,23 @@ impl TransformSource {
 }
 
 impl Document {
+    /// Check every enclosing folder without changing the child's own lock flags.
+    pub fn parent_locked(&self, path: &[usize]) -> bool {
+        let Some((_, parents)) = path.split_last() else { return false };
+        self.stack_locked(parents)
+    }
+
+    fn stack_locked(&self, parents: &[usize]) -> bool {
+        let mut stack = self.layers.as_slice();
+        for &index in parents {
+            let Some(folder) = stack.get(index) else { return true };
+            if folder.lock_all { return true; }
+            let Some(children) = folder.children.as_deref() else { return true };
+            stack = children;
+        }
+        false
+    }
+
     /// Walk in stack order. Moving a folder already moves its descendants.
     pub fn picked_roots(&self, ids: &std::collections::HashSet<u64>) -> Vec<Vec<usize>> {
         fn visit(rows: &[Layer], ids: &std::collections::HashSet<u64>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
@@ -231,7 +273,7 @@ impl Document {
     pub fn delete_picked(&mut self, ids: &std::collections::HashSet<u64>) -> Option<(Vec<usize>, Vec<Key>)> {
         let roots = self.picked_roots(ids);
         let first = roots.first()?.clone();
-        if roots.iter().any(|p| self.layer(p).is_none_or(|l| l.lock_all)) { return None; }
+        if roots.iter().any(|p| self.parent_locked(p) || self.layer(p).is_none_or(|l| l.lock_all)) { return None; }
         let mut undo = Vec::new();
         let mut keys = Vec::new();
         // Compute cel changes against the updated timeline after each removal.
@@ -264,7 +306,7 @@ impl Document {
             let (i, stack) = src.split_last()?;
             let to = i.checked_add_signed(delta)?;
             let layer = self.layer(&src)?;
-            if stack != parent || to >= len || layer.lock_all || layer.lock_move { return None; }
+            if stack != parent || to >= len || self.stack_locked(parent) || layer.lock_all || layer.lock_move { return None; }
             let mut dst = parent.to_vec();
             dst.push(to);
             ops.push(Op::Remove { path: src });
@@ -280,13 +322,13 @@ impl Document {
     {
         let roots = self.picked_roots(ids);
         let len = if parent.is_empty() { self.layers.len() } else { self.layer(parent)?.children.as_ref()?.len() };
-        if roots.is_empty() || index > len { return None; }
+        if roots.is_empty() || index > len || self.stack_locked(parent) { return None; }
         let mut dst = parent.to_vec();
         let mut at = index;
         for path in &roots {
             let (i, src) = path.split_last()?;
             let layer = self.layer(path)?;
-            if parent.starts_with(path) || layer.lock_all || layer.lock_move { return None; }
+            if parent.starts_with(path) || self.stack_locked(src) || layer.lock_all || layer.lock_move { return None; }
             if src != parent && [src, parent].iter().any(|p| self.layer(p).is_some_and(|l| l.anim.is_some())) {
                 return None;
             }
@@ -343,7 +385,7 @@ impl Document {
             selection: Selection::default(),
             undo: Vec::new(),
             pushes: 0,
-            grouping_history: false,
+            history_group_depth: 0,
             redo: Vec::new(),
         }
     }
@@ -364,7 +406,7 @@ impl Document {
             selection: self.selection.clone(),
             undo: Vec::new(),
             pushes: 0,
-            grouping_history: false,
+            history_group_depth: 0,
             redo: Vec::new(),
         }
     }
@@ -460,6 +502,7 @@ impl Document {
 
     /// Показывает на слое новые отпечатки незавершённого штриха. Возвращает изменившиеся плитки.
     pub fn live_update(&mut self, live: &mut LiveStroke) -> Vec<Key> {
+        if !live.resolve(self) { return Vec::new(); }
         self.live_paint(live, false)
     }
 
@@ -477,7 +520,17 @@ impl Document {
             live.stroke.take_touched();
             return keys;
         }
-        let touched: Vec<Key> = live.stroke.take_touched().into_iter().collect();
+        let mut touched = live.stroke.take_touched();
+        if live.stroke.params.erase {
+            // На пустом участке ластику нечего менять. Не создаём прозрачные
+            // плитки, снимки для отмены и задания на перерисовку.
+            let Some(layer) = self.layer(&live.path) else { return Vec::new() };
+            touched.retain(|k| layer.pixels.tiles.contains_key(k) || live.originals.contains_key(k));
+        }
+        if touched.is_empty() {
+            return Vec::new();
+        }
+        let touched: Vec<Key> = touched.into_iter().collect();
         let sel: HashMap<Key, Option<Tile<u16>>> = touched.iter().map(|k| (*k, self.selection.tile(*k))).collect();
         let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
         // Плитку возвращаем к исходному виду и накладываем покрытие штриха заново целиком;
@@ -519,7 +572,8 @@ impl Document {
     }
 
     /// Убрать штрих, который ещё рисуется: плитки слоя — как до него, в историю ничего.
-    pub fn live_cancel(&mut self, live: LiveStroke) -> Vec<Key> {
+    pub fn live_cancel(&mut self, mut live: LiveStroke) -> Vec<Key> {
+        if !live.resolve(self) { return Vec::new(); }
         let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
         let keys: Vec<Key> = live.originals.keys().copied().collect();
         for (key, original) in live.originals {
@@ -537,7 +591,23 @@ impl Document {
 
     /// Перо поднято: записывает штрих в историю.
     pub fn live_finish(&mut self, mut live: LiveStroke) -> Vec<Key> {
+        if !live.resolve(self) { return Vec::new(); }
         let keys = self.live_paint(&mut live, true);
+        // Unchanged tiles (including an empty eraser or a stroke outside
+        // the selection) must not consume undo or discard redo.
+        if let Some(layer) = self.layer_mut(&live.path) {
+            live.originals.retain(|key, original| {
+                let current = layer.pixels.tiles.get(key);
+                if current == original.as_ref() {
+                    return false;
+                }
+                if original.is_none() && current.is_some_and(|t| t.0.iter().all(|px| *px == [0; 4])) {
+                    layer.pixels.tiles.remove(key);
+                    return false;
+                }
+                true
+            });
+        }
         if !live.originals.is_empty() {
             self.push(vec![Op::Tiles { path: live.path, tiles: live.originals.into_iter().collect() }]);
         }
@@ -558,7 +628,7 @@ impl Document {
                         out.push(Change::Tiles { uid: l.uid, keys: tiles.iter().map(|(k, _)| *k).collect() });
                     }
                 }
-                Op::Visibility { path, .. } | Op::TilesOnDisk { path, .. } | Op::Vector { path, .. } | Op::Scene { path, .. } | Op::Anim { path, .. } | Op::Puppet { path, .. } | Op::Mask { path, .. } => {
+                Op::Rename { path, .. } | Op::Visibility { path, .. } | Op::TilesOnDisk { path, .. } | Op::Vector { path, .. } | Op::Scene { path, .. } | Op::Anim { path, .. } | Op::Puppet { path, .. } | Op::Mask { path, .. } => {
                     if let Some(l) = self.layer(path) {
                         out.push(Change::Layer(l.uid));
                     }
@@ -589,10 +659,10 @@ impl Document {
 
     fn push_raw(&mut self, ops: Vec<Op>) {
         self.pushes += 1;
-        self.undo.push(HistoryEntry(ops));
+        self.undo.push(HistoryEntry(ops, self.pushes));
         self.redo.clear();
         // Count completed user actions, not intermediate macro steps.
-        if !self.grouping_history {
+        if self.history_group_depth == 0 {
             self.trim_history_count();
         }
         // сверх бюджета памяти — старые плитки на диск, начиная с самых старых шагов
@@ -625,12 +695,14 @@ impl Document {
     /// Defer the entry count limit until the caller has squashed the action.
     /// Disk spill and the hard memory limit stay active during playback.
     pub fn begin_history_group(&mut self) {
-        self.grouping_history = true;
+        self.history_group_depth += 1;
     }
 
     pub fn end_history_group(&mut self) {
-        self.grouping_history = false;
-        self.trim_history_count();
+        self.history_group_depth = self.history_group_depth.saturating_sub(1);
+        if self.history_group_depth == 0 {
+            self.trim_history_count();
+        }
     }
 
     /// Сколько шагов отмены сейчас доступно.
@@ -670,6 +742,19 @@ impl Document {
                     layers: std::mem::replace(&mut self.layers, layers),
                     selection: std::mem::replace(&mut self.selection.mask, selection),
                 };
+                // With unchanged bounds, only tiles covered before or after
+                // the operation can change. Include old styles on undo, too.
+                if (self.width, self.height) == (width, height) {
+                    let mut affected = std::collections::HashSet::new();
+                    let (tw, th) = (width.div_ceil(TILE as u32) as i32, height.div_ceil(TILE as u32) as i32);
+                    if let Op::Canvas { layers, .. } = &back {
+                        collect_composite_keys(layers, tw, th, &mut affected);
+                    }
+                    collect_composite_keys(&self.layers, tw, th, &mut affected);
+                    let mut keys: Vec<_> = affected.into_iter().collect();
+                    keys.sort_unstable();
+                    return Some((back, keys));
+                }
                 let mut keys: Vec<Key> = Vec::new();
                 for (w, h) in [(self.width, self.height), (width, height)] {
                     for ty in 0..(h as i32 + TILE - 1) / TILE {
@@ -699,6 +784,19 @@ impl Document {
                 let old = std::mem::replace(&mut layer.puppet, puppet);
                 let keys = layer_keys(layer);
                 Some((Op::Puppet { path, puppet: old }, keys))
+            }
+            Op::Background { code, color } => {
+                let back = Op::Background { code: self.bg_code, color: self.bg_color };
+                self.set_background(code, color);
+                Some((back, Vec::new()))
+            }
+            Op::EffectColor(tag) => {
+                let old = std::mem::replace(&mut self.effect_color, tag);
+                Some((Op::EffectColor(old), Vec::new()))
+            }
+            Op::Rename { path, name } => {
+                let old = std::mem::replace(&mut self.layer_mut(&path)?.name, name);
+                Some((Op::Rename { path, name: old }, Vec::new()))
             }
             Op::Anim { path, anim } => {
                 let layer = self.layer_mut(&path)?;
@@ -769,30 +867,33 @@ impl Document {
 
     /// Слить шаги истории, записанные после метки `mark`, в один (автодействие отменяется целиком).
     pub fn squash_since(&mut self, mark: u64) {
-        let k = (self.pushes.saturating_sub(mark) as usize).min(self.undo.len());
-        if k < 2 {
+        // A nested squash or undo can leave fewer entries than pushes.
+        // Never extend the group backwards into an earlier user action.
+        let start = self.undo.partition_point(|entry| entry.1 <= mark);
+        if self.undo.len() - start < 2 {
             return;
         }
-        let tail = self.undo.split_off(self.undo.len() - k);
+        let tail = self.undo.split_off(start);
+        let first = tail[0].1;
         // обратные шаги — от последнего к первому
         let ops: Vec<Op> = tail.into_iter().rev().flat_map(|e| e.0).collect();
-        self.undo.push(HistoryEntry(ops));
+        self.undo.push(HistoryEntry(ops, first));
     }
 
     /// Отменяет последнее действие; возвращает плитки, которые изменились.
     pub fn undo(&mut self) -> Option<Vec<Key>> {
         self.undo.last_mut()?.load_tiles()?;
-        let HistoryEntry(ops) = self.undo.pop()?;
+        let HistoryEntry(ops, first) = self.undo.pop()?;
         let (back, keys) = self.apply_entry(ops);
-        self.redo.push(HistoryEntry(back));
+        self.redo.push(HistoryEntry(back, first));
         Some(keys)
     }
 
     pub fn redo(&mut self) -> Option<Vec<Key>> {
         self.redo.last_mut()?.load_tiles()?;
-        let HistoryEntry(ops) = self.redo.pop()?;
+        let HistoryEntry(ops, first) = self.redo.pop()?;
         let (back, keys) = self.apply_entry(ops);
-        self.undo.push(HistoryEntry(back));
+        self.undo.push(HistoryEntry(back, first));
         Some(keys)
     }
 
@@ -803,7 +904,7 @@ impl Document {
 
     /// Удаляет слой (с отменой).
     pub fn delete_layer(&mut self, path: &[usize]) -> Vec<Key> {
-        if self.layer(path).is_none_or(|layer| layer.lock_all) { return Vec::new(); }
+        if self.parent_locked(path) || self.layer(path).is_none_or(|layer| layer.lock_all) { return Vec::new(); }
         let mut ops = self.cel_leaves(path);
         ops.push(Op::Remove { path: path.to_vec() });
         self.perform(ops)
@@ -874,7 +975,9 @@ impl Document {
                 (TILE, TILE)
             };
             if whole && w == TILE && h == TILE {
-                tiles.push((key, None));
+                if tile.0.iter().any(|px| *px != [0; 4]) {
+                    tiles.push((key, None));
+                }
                 continue;
             }
             let mask = self.selection.mask.tiles.get(&key);
@@ -891,8 +994,11 @@ impl Document {
                     }
                 }
             }
-            tiles.push((key, Some(t)));
+            if t.0 != tile.0 {
+                tiles.push((key, Some(t)));
+            }
         }
+        if tiles.is_empty() { return Vec::new(); }
         self.perform(vec![Op::Tiles { path: path.to_vec(), tiles }])
     }
 
@@ -1105,12 +1211,7 @@ impl Document {
     /// «Обрезать по выделению» (Trim Canvas by Selection в SAI 2017): холст — прямоугольник
     /// выделения. Без выделения ничего не делает.
     pub fn trim_to_selection(&mut self) -> Vec<Key> {
-        let Some((x0, y0, x1, y1)) = self.selection.bounds() else { return Vec::new() };
-        let (x0, y0) = (x0.max(0), y0.max(0));
-        let (x1, y1) = (x1.min(self.width as i32), y1.min(self.height as i32));
-        if x0 >= x1 || y0 >= y1 {
-            return Vec::new();
-        }
+        let Some((x0, y0, x1, y1)) = self.selection.canvas_bounds(self.width, self.height) else { return Vec::new() };
         self.reframe_canvas((x1 - x0) as u32, (y1 - y0) as u32, -x0, -y0)
     }
 
@@ -1165,8 +1266,8 @@ impl Document {
     }
 
     /// Повернуть слой на 90° (`cw` — по часовой) вокруг середины его рисунка, как «Rotate Layer
-    /// 90deg.» SAI 2017 (с выделением — выделенное, вокруг его середины). Середина — целая точка,
-    /// чтобы пиксели легли на сетку.
+    /// 90deg.» SAI 2017 (с выделением — выделенное, вокруг его середины). При разной чётности сторон
+    /// сохраняем координаты середины, округлённые вниз.
     pub fn rotate_layer(&mut self, path: &[usize], cw: bool) -> Vec<Key> {
         let Some(layer) = self.layer(path) else { return Vec::new() };
         if layer.children.is_some() {
@@ -1175,12 +1276,32 @@ impl Document {
         let sel = self.selection.clone();
         let bounds = if sel.mask.tiles.is_empty() { crate::selection::content_bounds(&layer.pixels) } else { sel.bounds() };
         let Some((x0, y0, x1, y1)) = bounds else { return Vec::new() };
-        let (cx, cy) = (((x0 + x1) / 2) as f64, ((y0 + y1) / 2) as f64);
-        // по часовой (y вниз): (dx, dy) → (−dy, dx)
-        let m = if cw { [0.0, -1.0, cx + cy, 1.0, 0.0, cy - cx] } else { [0.0, 1.0, cx - cy, -1.0, 0.0, cx + cy] };
+        // После обмена ширины и высоты сдвиг меняет знак, поэтому обратный
+        // поворот вернёт исходные границы даже при разной чётности сторон.
+        let shift = (x1 - x0) / 2 - (y1 - y0) / 2;
+        let (left, top) = (x0 + shift, y0 - shift);
+        self.remap_layer(path, sel, |x, y| {
+            if cw {
+                (left + (y1 - 1 - y), top + (x - x0))
+            } else {
+                (left + (y - y0), top + (x1 - 1 - x))
+            }
+        })
+    }
+
+    // Целочисленные повороты и отражения не требуют буфера на весь прямоугольник рисунка.
+    fn remap_layer(&mut self, path: &[usize], sel: Selection, map: impl Fn(i32, i32) -> (i32, i32)) -> Vec<Key> {
+        let Some(layer) = self.layer(path) else { return Vec::new() };
         let original = layer.pixels.clone();
         let mask = self.mask_snapshot(path);
-        let keys = self.transform_preview(path, &original, mask.as_ref(), &sel, m, crate::resample::Mode::Nearest);
+        let (pixels, moved_mask) = if sel.mask.tiles.is_empty() {
+            (crate::canvas_ops::remap(&original, &map), mask.as_ref().map(|m| crate::canvas_ops::remap(m, &map)))
+        } else {
+            let selected = |src: &ColorMap| crate::selection::remap_selected(src, &sel, &map);
+            self.selection.mask = crate::canvas_ops::remap(&sel.mask, &map);
+            (selected(&original), mask.as_ref().map(|m| color_as_mask(&selected(&mask_as_color(m)))))
+        };
+        let keys = self.replace_preview(path, pixels, moved_mask);
         self.move_commit(path, original, mask, sel);
         keys
     }
@@ -1190,16 +1311,7 @@ impl Document {
     pub fn merge_visible(&mut self, name: &str) -> Option<(usize, Vec<Key>)> {
         let top = self.layers.iter().rposition(|l| l.visible)?;
         let mut merged = Layer::new(name);
-        let (tw, th) = ((self.width as i32 + TILE - 1) / TILE, (self.height as i32 + TILE - 1) / TILE);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut buf = vec![[0f32; 4]; TILE_LEN];
-                render_group(&self.layers, (tx, ty), &mut buf, &self.rcx());
-                if buf.iter().any(|p| p[3] > 0.0) {
-                    merged.pixels.tiles.insert((tx, ty), Tile(buf.iter().map(|p| from_f32(*p)).collect()));
-                }
-            }
-        }
+        merged.pixels = self.merged_pixels();
         let mut layers = Vec::new();
         let mut index = 0;
         for (i, l) in self.layers.iter().enumerate() {
@@ -1228,16 +1340,9 @@ impl Document {
         } else {
             sel.bounds().unwrap_or((0, 0, self.width as i32, self.height as i32))
         };
-        let m = if horizontal {
-            [-1.0, 0.0, (x0 + x1) as f64, 0.0, 1.0, 0.0]
-        } else {
-            [1.0, 0.0, 0.0, 0.0, -1.0, (y0 + y1) as f64]
-        };
-        let original = layer.pixels.clone();
-        let mask = self.mask_snapshot(path);
-        let keys = self.transform_preview(path, &original, mask.as_ref(), &sel, m, crate::resample::Mode::Nearest);
-        self.move_commit(path, original, mask, sel);
-        keys
+        self.remap_layer(path, sel, |x, y| {
+            if horizontal { (x0 + (x1 - 1 - x), y) } else { (x, y0 + (y1 - 1 - y)) }
+        })
     }
 
     /// «Обводка» слоя, как в SAI 2017 (сверено с живой SAI, docs/31-gradient-selection.md):
@@ -1266,27 +1371,35 @@ impl Document {
         if x0 >= x1 || y0 >= y1 {
             return Vec::new();
         }
-        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let alpha: Vec<u16> = (0..bw * bh).map(|i| src.get(x0 + (i % bw) as i32, y0 + (i / bw) as i32)[3]).collect();
-        let grown = crate::selection::morph(alpha.clone(), bw, bh, outside, true, 0);
-        // за краем карты, но внутри холста — пустой запас (pad), так что `edge` действует только у края холста
-        let edge = if canvas_edges { 0 } else { ONE as u16 };
-        let shrunk = crate::selection::morph(alpha, bw, bh, inside, false, edge);
         let mut tiles: std::collections::HashMap<Key, Tile<Px>> = std::collections::HashMap::new();
-        for (i, (&g, &s)) in grown.iter().zip(&shrunk).enumerate() {
-            let band = g.saturating_sub(s) as u32;
-            if band == 0 {
-                continue;
+        let regions = crate::selection::morph_regions(src.tiles.keys(), [x0, y0, x1, y1], outside as i32, outside.max(inside) as i32);
+        for ([l, t, r, b], [x0, y0, x1, y1]) in regions {
+            let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let alpha: Vec<u16> = src.read_rect(x0, y0, bw, bh).into_iter().map(|px| px[3]).collect();
+            let grown = crate::selection::morph(alpha.clone(), bw, bh, outside, true, 0);
+            // за краем карты, но внутри холста — пустой запас (pad), так что `edge` действует только у края холста
+            let edge = if canvas_edges { 0 } else { ONE as u16 };
+            let shrunk = crate::selection::morph(alpha, bw, bh, inside, false, edge);
+            for (i, (&g, &s)) in grown.iter().zip(&shrunk).enumerate() {
+                let band = g.saturating_sub(s) as u32;
+                if band == 0 {
+                    continue;
+                }
+                let (x, y) = (x0 + (i % bw) as i32, y0 + (i / bw) as i32);
+                if x < l || x >= r || y < t || y >= b { continue; }
+                let m = (band * self.selection.amount(x, y) + ONE / 2) / ONE;
+                if m == 0 {
+                    continue;
+                }
+                let key = crate::tile::key_of(x, y);
+                let j = crate::tile::index_of(x, y);
+                let old = src.tiles.get(&key).map_or([0; 4], |tile| tile.0[j]);
+                let new = blend_paint(old, rgb, m, preserve);
+                if new != old {
+                    let tile = tiles.entry(key).or_insert_with(|| src.tiles.get(&key).cloned().unwrap_or_else(|| Tile::filled([0; 4])));
+                    tile.0[j] = new;
+                }
             }
-            let (x, y) = (x0 + (i % bw) as i32, y0 + (i / bw) as i32);
-            let m = (band * self.selection.amount(x, y) + ONE / 2) / ONE;
-            if m == 0 {
-                continue;
-            }
-            let key = crate::tile::key_of(x, y);
-            let t = tiles.entry(key).or_insert_with(|| src.tiles.get(&key).cloned().unwrap_or_else(|| Tile::filled([0; 4])));
-            let j = crate::tile::index_of(x, y);
-            t.0[j] = blend_paint(t.0[j], rgb, m, preserve);
         }
         tiles.into_iter().collect()
     }
@@ -1299,35 +1412,75 @@ impl Document {
 
     /// То же; `clip` — только в пределах выделения (иначе выделение не учитывается).
     pub fn fill_with(&mut self, path: &[usize], area: &MaskMap, rgb: [u8; 3], clip: bool) -> Vec<Key> {
+        self.fill_tiles(path, Some(area), rgb, clip)
+    }
+
+    /// Fill the canvas clipped by the selection, without allocating a canvas-sized mask.
+    pub fn fill_selection(&mut self, path: &[usize], rgb: [u8; 3]) -> Vec<Key> {
+        self.fill_tiles(path, None, rgb, true)
+    }
+
+    fn fill_tiles(&mut self, path: &[usize], area: Option<&MaskMap>, rgb: [u8; 3], clip: bool) -> Vec<Key> {
         let Some(layer) = self.layer(path) else { return Vec::new() };
         if layer.children.is_some() || !layer.paintable() {
             return Vec::new();
         }
+        let selection = (clip && !self.selection.mask.tiles.is_empty()).then_some(&self.selection.mask);
         let mut tiles: TileBackup = Vec::new();
-        for (key, a) in &area.tiles {
-            let sel = if clip && !self.selection.mask.tiles.is_empty() {
-                let Some(tile) = self.selection.mask.tiles.get(key) else { continue };
-                Some(tile)
-            } else { None };
-            if sel.is_none() && !layer.preserve_opacity && a.0.iter().all(|&v| v as u32 == ONE) {
-                tiles.push((*key, Some(Tile::filled(blend_paint([0; 4], rgb, ONE, false)))));
-                continue;
-            }
-            let mut t = layer.pixels.tiles.get(key).cloned().unwrap_or_else(|| Tile::filled([0; 4]));
-            let mut any = false;
-            for (i, px) in t.0.iter_mut().enumerate() {
-                let m = match &sel {
-                    Some(s) => crate::selection::limit(a.0[i] as u32, s.0[i]),
-                    None => a.0[i] as u32,
-                };
-                if m == 0 {
-                    continue;
+        let solid = blend_paint([0; 4], rgb, ONE, false);
+        let mut visit = |key: Key| {
+            let original = layer.pixels.tiles.get(&key);
+            if layer.preserve_opacity && original.is_none() { return; }
+            let mask = area.and_then(|a| a.tiles.get(&key));
+            let sel = selection.and_then(|s| s.tiles.get(&key));
+            if (area.is_some() && mask.is_none()) || (selection.is_some() && sel.is_none()) { return; }
+            // Explicit masks retain their existing semantics. The implicit full
+            // mask ends at the canvas edge even when a selection extends past it.
+            let (w, h) = if area.is_some() {
+                (TILE, TILE)
+            } else {
+                if key.0 < 0 || key.1 < 0 { return; }
+                let w = (self.width as i32 - key.0 * TILE).min(TILE);
+                let h = (self.height as i32 - key.1 * TILE).min(TILE);
+                if w <= 0 || h <= 0 { return; }
+                (w, h)
+            };
+            if w == TILE && h == TILE && !layer.preserve_opacity && sel.is_none()
+                && mask.is_none_or(|a| a.0.iter().all(|&v| v as u32 == ONE))
+            {
+                if !original.is_some_and(|t| t.0.iter().all(|&p| p == solid)) {
+                    tiles.push((key, Some(Tile::filled(solid))));
                 }
-                any = true;
-                *px = blend_paint(*px, rgb, m, layer.preserve_opacity);
+                return;
             }
-            if any {
-                tiles.push((*key, Some(t)));
+            let mut changed = None;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * TILE as usize + x;
+                    let mut m = mask.map_or(ONE, |a| a.0[i] as u32);
+                    if let Some(s) = sel { m = crate::selection::limit(m, s.0[i]); }
+                    if m == 0 { continue; }
+                    let old = original.map_or([0; 4], |t| t.0[i]);
+                    let new = blend_paint(old, rgb, m, layer.preserve_opacity);
+                    if new != old {
+                        let tile = changed.get_or_insert_with(|| original.cloned().unwrap_or_else(|| Tile::filled([0; 4])));
+                        tile.0[i] = new;
+                    }
+                }
+            }
+            if changed.is_some() { tiles.push((key, changed)); }
+        };
+        let mut candidates = area;
+        if let Some(sel) = selection {
+            if candidates.is_none_or(|m| m.tiles.len() > sel.tiles.len()) { candidates = Some(sel); }
+        }
+        if layer.preserve_opacity && candidates.is_none_or(|m| m.tiles.len() > layer.pixels.tiles.len()) {
+            layer.pixels.tiles.keys().copied().for_each(visit);
+        } else if let Some(mask) = candidates {
+            mask.tiles.keys().copied().for_each(visit);
+        } else {
+            for y in 0..self.height.div_ceil(TILE as u32) as i32 {
+                for x in 0..self.width.div_ceil(TILE as u32) as i32 { visit((x, y)); }
             }
         }
         let keys = tiles.iter().map(|(k, _)| *k).collect();
@@ -1366,31 +1519,27 @@ impl Document {
         }
         let mut layers = self.layers.clone();
         hide_others(&mut layers);
-        let mut out = ColorMap::new();
-        let (tw, th) = ((self.width as i32 + TILE - 1) / TILE, (self.height as i32 + TILE - 1) / TILE);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut buf = vec![[0f32; 4]; TILE_LEN];
-                render_group(&layers, (tx, ty), &mut buf, &self.rcx());
-                if buf.iter().any(|p| p[3] > 0.0) {
-                    out.tiles.insert((tx, ty), Tile(buf.iter().map(|p| from_f32(*p)).collect()));
-                }
-            }
-        }
-        Cow::Owned(out)
+        Cow::Owned(self.composite_pixels(&layers))
     }
 
     /// Сведённое изображение всех видимых слоёв (без фона холста) — плитками.
     pub fn merged_pixels(&self) -> ColorMap {
+        self.composite_pixels(&self.layers)
+    }
+
+    fn composite_pixels(&self, layers: &[Layer]) -> ColorMap {
+        // Without a background, masks and adjustment layers cannot create
+        // opacity. Styles can, including from pixels just outside the canvas.
+        let mut keys = std::collections::HashSet::new();
+        collect_composite_keys(layers, self.width.div_ceil(TILE as u32) as i32, self.height.div_ceil(TILE as u32) as i32, &mut keys);
         let mut out = ColorMap::new();
-        let (tw, th) = ((self.width as i32 + TILE - 1) / TILE, (self.height as i32 + TILE - 1) / TILE);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut buf = vec![[0f32; 4]; TILE_LEN];
-                render_group(&self.layers, (tx, ty), &mut buf, &self.rcx());
-                if buf.iter().any(|p| p[3] > 0.0) {
-                    out.tiles.insert((tx, ty), Tile(buf.iter().map(|p| from_f32(*p)).collect()));
-                }
+        let cx = self.rcx();
+        let mut buf = vec![[0f32; 4]; TILE_LEN];
+        for key in keys {
+            buf.fill([0.0; 4]);
+            render_group(layers, key, &mut buf, &cx);
+            if buf.iter().any(|p| p[3] > 0.0) {
+                out.tiles.insert(key, Tile(buf.iter().map(|p| from_f32(*p)).collect()));
             }
         }
         out
@@ -1516,10 +1665,19 @@ impl Document {
                 k += 1;
             }
         }
-        self.layer_mut(path)?.name = name.clone();
-        if let Some(a) = self.layer_mut(parent).and_then(|p| p.anim.as_mut()) {
-            a.rename(&old, &name);
+        if name == old || name.trim().is_empty() {
+            return Some(old);
         }
+        let mut ops = vec![Op::Rename { path: path.to_vec(), name: name.clone() }];
+        if let Some(track) = self.layer(parent).and_then(|p| p.anim.as_ref()) {
+            // Empty keys represent blank frames, even if an imported layer has no name.
+            if !old.is_empty() && track.keys.values().any(|key| *key == old) {
+                let mut updated = track.clone();
+                updated.rename(&old, &name);
+                ops.push(Op::Anim { path: parent.to_vec(), anim: Some(updated) });
+            }
+        }
+        self.perform(ops);
         Some(name)
     }
 
@@ -1645,16 +1803,7 @@ impl Document {
     /// «Свести всё»: все слои в один обычный слой (фон холста не входит).
     pub fn flatten_layers(&mut self) -> Vec<Key> {
         let mut layer = Layer::new("Слой 1");
-        let (tw, th) = ((self.width as i32 + TILE - 1) / TILE, (self.height as i32 + TILE - 1) / TILE);
-        for ty in 0..th {
-            for tx in 0..tw {
-                let mut buf = vec![[0f32; 4]; TILE_LEN];
-                render_group(&self.layers, (tx, ty), &mut buf, &self.rcx());
-                if buf.iter().any(|p| p[3] > 0.0) {
-                    layer.pixels.tiles.insert((tx, ty), Tile(buf.iter().map(|p| from_f32(*p)).collect()));
-                }
-            }
-        }
+        layer.pixels = self.merged_pixels();
         let selection = self.selection.mask.clone();
         self.perform(vec![Op::Canvas { width: self.width, height: self.height, layers: vec![layer], selection }])
     }
@@ -1710,7 +1859,7 @@ impl Document {
         let (last, parent) = path.split_last()?;
         let len = if parent.is_empty() { self.layers.len() } else { self.layer(parent)?.children.as_ref()?.len() };
         let to = *last as isize + delta;
-        if to < 0 || to >= len as isize || delta == 0 {
+        if to < 0 || to >= len as isize || delta == 0 || self.stack_locked(parent) {
             return None;
         }
         let layer = self.layer(path).filter(|l| !l.lock_all && !l.lock_move)?.clone();
@@ -1728,7 +1877,7 @@ impl Document {
             return None; // папку в саму себя
         }
         let len = if parent.is_empty() { self.layers.len() } else { self.layer(parent)?.children.as_ref()?.len() };
-        if index > len {
+        if index > len || self.stack_locked(from_parent) || self.stack_locked(parent) {
             return None;
         }
         // после изъятия слоя номера за ним в той же стопке сдвигаются на один
@@ -1763,7 +1912,7 @@ impl Document {
 
     /// Задать или убрать маску слоя (с отменой).
     pub fn set_mask(&mut self, path: &[usize], mask: Option<crate::layer::LayerMask>) -> Vec<Key> {
-        if self.layer(path).is_none() {
+        if self.parent_locked(path) || self.layer(path).is_none_or(|layer| layer.lock_all) {
             return Vec::new();
         }
         self.perform(vec![Op::Mask { path: path.to_vec(), mask }])
@@ -1782,7 +1931,7 @@ impl Document {
     pub fn apply_mask(&mut self, path: &[usize]) -> Vec<Key> {
         let Some(layer) = self.layer(path) else { return Vec::new() };
         let Some(mask) = &layer.mask else { return Vec::new() };
-        if !layer.can_apply_mask() {
+        if self.parent_locked(path) || !layer.can_apply_mask() {
             return Vec::new();
         }
         let mut pixels = layer.pixels.clone();
@@ -1813,15 +1962,17 @@ impl Document {
 
     fn mask_stroke_tiles(&mut self, path: &[usize], orig: &MaskMap, cover: &MaskMap, target: u16, changed: impl IntoIterator<Item = Key>) -> Vec<Key> {
         let Some(mask) = self.layer_mut(path).and_then(|l| l.mask.as_mut()) else { return Vec::new() };
-        let target = target.min(0x4000) as i32;
+        let target = target.min(0x4000) as u32;
         let mut keys = Vec::new();
         for key in changed {
             let Some(c) = cover.tiles.get(&key) else { continue };
             let base = orig.tiles.get(&key);
             let tile = mask.hide.tile_mut(key);
             for (i, &cv) in c.0.iter().enumerate() {
-                let o = base.map_or(0, |t| t.0[i]) as i32;
-                tile.0[i] = (o + ((target - o) * cv as i32 + (ONE as i32) / 2) / ONE as i32).clamp(0, 0x4000) as u16;
+                // Округляем итог, чтобы при осветлении не смещать отрицательную разницу к нулю.
+                let o = base.map_or(0, |t| t.0[i].min(0x4000)) as u32;
+                let weight = u32::from(cv).min(ONE);
+                tile.0[i] = ((o * (ONE - weight) + target * weight + ONE / 2) / ONE) as u16;
             }
             keys.push(key);
         }
@@ -1857,7 +2008,7 @@ impl Document {
         below.push(last - 1);
         let upper = self.layer(path)?;
         let lower = self.layer(&below)?;
-        if [upper, lower].iter().any(|layer| layer.lock_all || layer.lock_paint) {
+        if self.stack_locked(parent) || [upper, lower].iter().any(|layer| layer.lock_all || layer.lock_paint) {
             return None;
         }
         // слой 3D рисует сам себя: в него не сливают, и «перенести» его нельзя (сцена осталась бы)
@@ -1944,10 +2095,10 @@ impl Document {
                 Op::Selection { .. } => (StepKind::Selection, None),
                 Op::Vector { path, .. } => (StepKind::Vector, Some(path)),
                 Op::Visibility { path, .. } | Op::Puppet { path, .. } => (StepKind::Other, Some(path)),
-                Op::Anim { path, .. } => (StepKind::Other, Some(path)),
+                Op::Rename { path, .. } | Op::Anim { path, .. } => (StepKind::Other, Some(path)),
                 Op::Scene { path, .. } => (StepKind::Scene3d, Some(path)),
                 Op::Mask { path, .. } => (StepKind::Mask, Some(path)),
-                Op::Canvas { .. } => (StepKind::Canvas, None),
+                Op::Background { .. } | Op::EffectColor(_) | Op::Canvas { .. } => (StepKind::Canvas, None),
             };
             // главное действие шага: холст и слои важнее рисования и выделения
             if kind == StepKind::Other || (k as u8) < (kind as u8) {
@@ -1982,11 +2133,33 @@ impl Document {
         (self.width as i32, self.height as i32)
     }
 
-    /// Задать фон холста кодом SAI (`bg_code`) и цветом; неизвестный код — белый непрозрачный.
-    pub fn set_background(&mut self, code: u8, color: [u8; 3]) {
+    /// User edits are undoable. File loading uses set_background directly.
+    pub fn edit_background(&mut self, code: u8, color: [u8; 3]) -> bool {
+        let code = Self::background_code(code);
+        if (self.bg_code, self.bg_color) == (code, color) {
+            return false;
+        }
+        self.perform(vec![Op::Background { code, color }]);
+        true
+    }
+
+    pub fn edit_effect_color(&mut self, fx: u8) -> bool {
+        if fx > 4 || self.fx() == fx {
+            return false;
+        }
+        self.perform(vec![Op::EffectColor(crate::paper::fx_tag(fx))]);
+        true
+    }
+
+    fn background_code(code: u8) -> u8 {
         let (opaque, kind) = (code & 0xf != 0, code >> 4);
         let ok = if opaque { kind <= 2 } else { kind <= 4 };
-        self.bg_code = if ok { code } else { 0x01 };
+        if ok { code } else { 0x01 }
+    }
+
+    /// Задать фон холста кодом SAI (`bg_code`) и цветом; неизвестный код — белый непрозрачный.
+    pub fn set_background(&mut self, code: u8, color: [u8; 3]) {
+        self.bg_code = Self::background_code(code);
         self.bg_color = color;
         self.background = match (self.bg_code & 0xf != 0, self.bg_code >> 4) {
             (false, _) => None,
@@ -2169,6 +2342,13 @@ impl Document {
         self.flatten_on(self.background_f32())
     }
 
+    /// Сведение одной плитки без фона холста, в предумноженных цветах.
+    pub fn render_clear_tile_into(&self, key: Key, out: &mut [[f32; 4]]) {
+        assert_eq!(out.len(), TILE_LEN);
+        out.fill([0.0; 4]);
+        render_group(&self.layers, key, out, &self.rcx());
+    }
+
     /// Сведение без подложки фона (прозрачное остаётся прозрачным).
     pub fn flatten_clear(&self) -> Vec<u8> {
         self.flatten_on([0.0; 4])
@@ -2316,6 +2496,23 @@ fn all(l: &Layer, out: &mut std::collections::HashSet<Key>) -> bool {
     l.children.iter().flatten().all(|c| all(c, out))
 }
 
+fn collect_composite_keys(layers: &[Layer], tw: i32, th: i32, keys: &mut std::collections::HashSet<Key>) {
+    for layer in layers.iter().filter(|l| l.visible) {
+        if let Some(children) = &layer.children {
+            collect_composite_keys(children, tw, th, keys);
+            continue;
+        }
+        let n = layer.styles.as_deref().map_or(0, |s| (s.reach() + TILE - 1) / TILE);
+        for &(tx, ty) in layer.pixels.tiles.keys() {
+            for y in (ty - n).max(0)..=(ty + n).min(th - 1) {
+                for x in (tx - n).max(0)..=(tx + n).min(tw - 1) {
+                    keys.insert((x, y));
+                }
+            }
+        }
+    }
+}
+
 fn touches(layer: &Layer, key: Key) -> bool {
     match &layer.children {
         Some(children) => children.iter().any(|c| c.visible && touches(c, key)),
@@ -2416,11 +2613,11 @@ fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx) -> Option
         skins.extend(after.iter().enumerate().map(|(k, n)| (*n, k, o.color_after)));
         skins.sort_by_key(|s| std::cmp::Reverse(s.1));
         for (name, k, color) in skins {
-            let Some(src) = one(name) else { continue };
             let a = (o.opacity - o.step * k as f32).clamp(0.0, 1.0);
             if a <= 0.0 {
                 continue;
             }
+            let Some(src) = one(name) else { continue };
             let c = color.map(|v| v as f32 / 255.0);
             let dst = out.get_or_insert_with(|| vec![[0.0f32; 4]; TILE_LEN]);
             for (d, s) in dst.iter_mut().zip(&src) {
@@ -2512,8 +2709,11 @@ fn render_group(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx)
             }
             let mut inner = backdrop.to_vec();
             render_group(base.children.as_deref().unwrap_or(&[]), key, &mut inner, cx);
-            let k = base.opacity.clamp(0.0, 1.0);
-            for (dst, src) in backdrop.iter_mut().zip(inner.iter()) {
+            // Сквозная папка уже содержит фон. Маска ослабляет только разницу с ним.
+            let opacity = base.opacity.clamp(0.0, 1.0);
+            let mask = base.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
+            for (i, (dst, src)) in backdrop.iter_mut().zip(inner.iter()).enumerate() {
+                let k = opacity * mask.map_or(1.0, |t| 1.0 - t.0[i].min(0x4000) as f32 / 16384.0);
                 for c in 0..4 {
                     dst[c] += (src[c] - dst[c]) * k;
                 }
@@ -2604,7 +2804,7 @@ fn unreadable_history_does_not_partially_change_the_document() {
         let entry = HistoryEntry(vec![
             Op::Visibility { path: vec![0], visible: false },
             Op::TilesOnDisk { path: vec![0], spill },
-        ]);
+        ], 1);
         if redo {
             doc.redo.push(entry);
             assert!(doc.redo().is_none());
@@ -2667,4 +2867,78 @@ fn combine_down_respects_paint_and_full_locks_on_both_layers() {
             assert!(!doc.can_undo());
         }
     }
+}
+
+#[test]
+fn locked_ancestor_rejects_stack_changes_atomically() {
+    let mut doc = Document::new(32, 32);
+    let inner = Layer::folder("Inner", vec![Layer::new("A"), Layer::new("B"), Layer::new("C")]);
+    doc.layers.push(Layer::folder("Outer", vec![inner]));
+    doc.insert_layer(&[2], Layer::new("Free"));
+    doc.undo().unwrap();
+    doc.layers[1].lock_all = true;
+    let mark = doc.history_mark();
+    let a = doc.layer(&[1, 0, 0]).unwrap().uid;
+    let b = doc.layer(&[1, 0, 1]).unwrap().uid;
+    let free = doc.layers[0].uid;
+    let mixed = [free, a].into_iter().collect();
+    let inside = [a, b].into_iter().collect();
+    assert!(doc.delete_picked(&mixed).is_none());
+    assert!(doc.move_picked_to(&mixed, &[], 2).is_none());
+    assert!(doc.step_picked(&inside, true).is_none());
+    assert!(doc.move_layer(&[1, 0, 0], 1).is_none());
+    assert!(doc.move_layer_to(&[1, 0, 0], &[], 0).is_none());
+    assert!(doc.move_layer_to(&[0], &[1, 0], 0).is_none());
+    assert!(doc.move_picked_to(&[free].into_iter().collect(), &[1], 0).is_none());
+    assert!(doc.merge_down(&[1, 0, 1]).is_none());
+    assert!(doc.transfer_down(&[1, 0, 1]).is_none());
+    doc.delete_layer(&[1, 0, 0]);
+    assert_eq!(doc.history_mark(), mark);
+    assert!(doc.can_redo());
+    assert_eq!(doc.layers[0].uid, free);
+    assert_eq!(doc.layer(&[1, 0, 0]).unwrap().uid, a);
+    doc.layers[1].lock_all = false;
+    doc.delete_picked(&mixed).unwrap();
+    assert_eq!(doc.layer(&[0, 0, 0]).unwrap().uid, b);
+    doc.undo().unwrap();
+    assert_eq!(doc.layers[0].uid, free);
+    assert_eq!(doc.layer(&[1, 0, 0]).unwrap().uid, a);
+    doc.redo().unwrap();
+    assert_eq!(doc.layer(&[0, 0, 0]).unwrap().uid, b);
+}
+
+#[test]
+fn trim_uses_only_selected_pixels_on_canvas_and_restores_masks() {
+    let mut doc = Document::new(67, 35);
+    let mut ink = Layer::new("Ink");
+    let red = crate::pixel::from_rgba8([255, 0, 0, 255]);
+    ink.pixels.set(64, 33, red);
+    let mut hide = MaskMap::new();
+    hide.set(64, 33, 0x2000);
+    ink.mask = Some(crate::layer::LayerMask { hide, flags: [1, 1, 1, 0] });
+    doc.layers = vec![Layer::folder("Group", vec![ink])];
+    for (x, y) in [(-1, 5), (67, 34), (63, -1), (65, 35)] {
+        doc.selection.mask.set(x, y, 0x4000);
+    }
+    doc.trim_to_selection();
+    assert!(!doc.can_undo());
+    doc.selection.mask.set(63, 32, 1);
+    doc.selection.mask.set(65, 34, 0x4000);
+    let original = doc.selection.clone();
+    let check = |doc: &Document, x, y| {
+        let layer = doc.layer(&[0, 0]).unwrap();
+        assert_eq!(layer.pixels.get(x, y), red);
+        assert_eq!(layer.mask.as_ref().unwrap().hide.get(x, y), 0x2000);
+    };
+    doc.trim_to_selection();
+    assert_eq!((doc.width, doc.height), (3, 3));
+    assert!(doc.selection.is_empty());
+    check(&doc, 1, 1);
+    doc.undo().unwrap();
+    assert_eq!((doc.width, doc.height), (67, 35));
+    assert!(doc.selection == original);
+    check(&doc, 64, 33);
+    doc.redo().unwrap();
+    assert_eq!((doc.width, doc.height), (3, 3));
+    check(&doc, 1, 1);
 }

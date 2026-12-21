@@ -81,6 +81,7 @@ PSD (со слоями) = PSD (avec calques)
 Отразить вид (H) = Retourner la vue (H)
 Сглаживание = Stabilisateur
 Цветовой круг = Roue chromatique
+Ввод цвета по цифрам = Saisir la couleur par chiffres
 Ползунки RGB = Curseurs RVB
 Ползунки HSV = Curseurs TSV
 Выделение (M): Shift — добавить, Alt — вычесть = Sélection (M) : Maj — ajouter, Alt — soustraire
@@ -1059,9 +1060,8 @@ Zip с паролем = Zip protégé par mot de passe
 Добавить… = Ajouter…
 Камера = Caméra
 Меньше — «телеобъектив», плоская перспектива; больше — «широкий угол» = Plus petit — « téléobjectif », perspective plate ; plus grand — « grand angle »
-Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE) = Modèles 3D (glTF, VRM, OBJ, FBX, PMX, DAE)
 Модель 3D = Modèle 3D
-Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX или COLLADA: камера, поза по суставам, вид = Modèle glTF (.glb, .gltf, .vrm), OBJ, FBX, PMX ou COLLADA : caméra, pose par articulations, affichage
+Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид = Modèle glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX ou COLLADA : caméra, pose par articulations, affichage
 Модель слоя 3D не прочитана: {0} = Le modèle du calque 3D n’a pas pu être lu : {0}
 Морфы (форма) = Morphes (forme)
 Мышь на холсте: = Souris sur la toile :
@@ -1425,6 +1425,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Расширить выделение на {0} px = Étendre la sélection de {0} px
 С выбранного шага или с начала; отменяется одним шагом = Depuis l'étape choisie ou depuis le début ; s'annule en une fois
 Слой коррекции: {0} = Calque de correction : {0}
+Перед запуском действия остановите запись = Arrêtez l’enregistrement avant de lancer une action
 Стоп = Arrêter
 Сузить выделение на {0} px = Réduire la sélection de {0} px
 Удалить действие = Supprimer l'action
@@ -1434,6 +1435,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 
 Быстрый доступ = Accès rapide
 Действие: {0} = Action : {0}
+В наборе есть действия с одинаковым именем. Измените имя. = Des actions de cet ensemble portent le même nom. Choisissez un autre nom.
 Действие «{0}» не найдено = Action « {0} » introuvable
 Добавить в быстрый доступ = Ajouter à l'accès rapide
 Добавить команду = Ajouter une commande
@@ -1605,3 +1607,38 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 # i18n: кнопка дока — образец текущего цвета (открывает выбор цвета: круг + недавние)
 Выбор цвета — круг и недавние = Sélecteur de couleur — roue et couleurs récentes
 Шрифт меню и окон = Police des menus et fenêtres
+Вершины = Sommets
+Внутренний радиус = Rayon intérieur
+Звезда = Étoile
+Кривая Безье = Courbe de Bézier
+Ломаная = Ligne brisée
+Основной цвет = Couleur de premier plan
+От центра (Ctrl) = Depuis le centre (Ctrl)
+Правильный многоугольник = Polygone régulier
+Произвольный многоугольник = Polygone libre
+Равные стороны (Shift) = Largeur et hauteur égales (Shift)
+Рисование на этом слое недоступно = Impossible de dessiner sur ce calque
+Скругление = Rayon des angles
+Тяните узел для настройки ручек = Faites glisser le nœud pour régler les poignées
+Фигуры = Formes
+Слишком большая область заливки = Zone de remplissage trop grande
+
+# 3D
+Конвертер 3D… = Convertisseur 3D…
+Только геометрия без материалов и скелета = Géométrie seule, sans matériaux ni squelette
+Вся видимая сцена в текущей позе = Toute la scène visible dans la pose actuelle
+Скелет, морфы и текстуры при наличии = Squelette, cibles de morphing et textures si disponibles
+Без скелета и анимации = Sans squelette ni animation
+Исходная модель выбранного предмета = Modèle original de l’objet sélectionné
+
+# CLIP
+Отдельные слои и 3D-модели = Calques et modèles 3D séparés
+Каждый слой отдельно = Chaque calque séparément
+Каждая 3D-модель отдельно = Chaque modèle 3D séparément
+Весь рисунок = Dessin entier
+Единая 3D-сцена = Scène 3D unique
+Встроенные 3D-модели не извлечены = Aucun modèle 3D intégré extrait
+В наборе допускается до 256 кистей. Разделите набор на части. = Un ensemble peut contenir jusqu’à 256 pinceaux. Divisez-le en plusieurs parties.
+В одной кисти допускается до 256 отпечатков = Un pinceau peut contenir jusqu’à 256 empreintes
+Слишком много файлов в ZIP. Разделите набор на части. = Trop de fichiers dans l’archive ZIP. Divisez l’ensemble en plusieurs parties.
+В палитре нет доступных цветов RGB = La palette ne contient aucune couleur RVB utilisable

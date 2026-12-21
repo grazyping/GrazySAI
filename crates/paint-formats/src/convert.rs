@@ -6,7 +6,7 @@ use std::path::Path;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Форматы со слоями, которые можно прочитать.
-pub const LAYERED: [&str; 5] = ["sai2", "psd", "psb", "ora", "clip"];
+pub const LAYERED: [&str; 6] = ["sai2", "psd", "psb", "ora", "clip", "kra"];
 
 fn ext(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -27,6 +27,7 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
         }
         "psd" | "psb" => (crate::psd::load(path)?, Vec::new()),
         "ora" => (crate::ora::load(path)?, Vec::new()),
+        "kra" => crate::kra::load_with_warnings(path)?,
         "clip" => crate::clip_doc::load(path)?,
         _ => {
             let (w, h, rgba) = paint_core::io::load_image(path)?;

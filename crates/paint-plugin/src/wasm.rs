@@ -21,6 +21,43 @@ struct Data {
     limits: StoreLimits,
 }
 
+const TIMEOUT: &str = "фильтр работает слишком долго — остановлен";
+
+// Fuel bounds the total work, but its cost varies between machines and builds.
+// Yield periodically to check the same wall-clock limit across all workers.
+fn timed_call<P: wasmi::WasmParams, R: wasmi::WasmResults>(
+    store: &mut Store<Data>, func: &wasmi::TypedFunc<P, R>, args: P,
+    started: Instant, limits: Limits, budget: u64,
+) -> Result<R, String> {
+    use wasmi::TypedResumableCall;
+    const SLICE: u64 = 32_768;
+    if started.elapsed() >= limits.time {
+        return Err(TIMEOUT.into());
+    }
+    let mut remaining = budget - SLICE;
+    store.set_fuel(SLICE).map_err(|e| e.to_string())?;
+    let mut call = func.call_resumable(&mut *store, args);
+    loop {
+        if started.elapsed() >= limits.time {
+            return Err(TIMEOUT.into());
+        }
+        match call.map_err(|e| e.to_string())? {
+            TypedResumableCall::Finished(value) => return Ok(value),
+            TypedResumableCall::HostTrap(trap) => return Err(trap.host_error().to_string()),
+            TypedResumableCall::OutOfFuel(resume) => {
+                let available = store.get_fuel().map_err(|e| e.to_string())?;
+                let grant = SLICE.max(resume.required_fuel()).min(remaining);
+                if grant == 0 || available + grant < resume.required_fuel() {
+                    return Err(TIMEOUT.into());
+                }
+                remaining -= grant;
+                store.set_fuel(available + grant).map_err(|e| e.to_string())?;
+                call = resume.resume(&mut *store);
+            }
+        }
+    }
+}
+
 /// Выполнить команду с `wasm=` над текущим слоем.
 pub fn run(plugin: &Plugin, command: &Command, params: &[(String, f64)], canvas: &mut dyn Canvas, limits: Limits) -> Result<Report, String> {
     let started = Instant::now();
@@ -28,6 +65,8 @@ pub fn run(plugin: &Plugin, command: &Command, params: &[(String, f64)], canvas:
     let bytes = plugin.files.iter().find(|(n, _)| n == file).map(|(_, d)| d.as_slice()).ok_or_else(|| format!("в пакете нет {file}"))?;
     let mut cfg = Config::default();
     cfg.consume_fuel(true);
+    // Lazy translation can consume a whole execution slice before the first instruction.
+    cfg.compilation_mode(wasmi::CompilationMode::Eager);
     let engine = Engine::new(&cfg);
     let module = Module::new(&engine, bytes).map_err(|e| format!("{file}: {e}"))?;
     if module.imports().len() > 0 {
@@ -45,6 +84,7 @@ pub fn run(plugin: &Plugin, command: &Command, params: &[(String, f64)], canvas:
     let bw = (bx1 - bx0) as usize;
     let mut src = vec![0u8; bw * (by1 - by0) as usize * 4];
     for y in by0..by1 {
+        if started.elapsed() >= limits.time { return Err(TIMEOUT.into()); }
         for x in bx0..bx1 {
             let i = ((y - by0) as usize * bw + (x - bx0) as usize) * 4;
             src[i..i + 4].copy_from_slice(&canvas.get(x, y));
@@ -73,11 +113,12 @@ pub fn run(plugin: &Plugin, command: &Command, params: &[(String, f64)], canvas:
                     let alloc = inst.get_typed_func::<u32, u32>(&store, "gs_alloc").map_err(|_| "модуль не экспортирует gs_alloc(u32) -> u32".to_string())?;
                     let f = inst.get_typed_func::<(u32, u32, u32, u32, u32), ()>(&store, command.function.as_str()).map_err(|_| format!("модуль не экспортирует {}(ptr, w, h, params, n)", command.function))?;
                     let max = ((TILE + 2 * m) * (TILE + 2 * m) * 4) as u32;
-                    store.set_fuel(fuel).map_err(|e| e.to_string())?;
-                    let pbuf = alloc.call(&mut store, max + values.len() as u32 * 8).map_err(|e| format!("gs_alloc: {e}"))?;
-                    let vbuf = pbuf + max;
-                    if (vbuf as usize + values.len() * 8) > memory.data_size(&store) {
-                        return Err("gs_alloc вернул память за пределами модуля".to_string());
+                    let pbuf = timed_call(&mut store, &alloc, max + values.len() as u32 * 8, started, limits, fuel)
+                        .map_err(|e| format!("gs_alloc: {e}"))?;
+                    let invalid = "gs_alloc вернул память за пределами модуля";
+                    let vbuf = pbuf.checked_add(max).ok_or(invalid)?;
+                    if memory.data_size(&store).saturating_sub(vbuf as usize) < values.len() * 8 || vbuf as usize > memory.data_size(&store) {
+                        return Err(invalid.into());
                     }
                     let pbytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                     let mut out = Vec::new();
@@ -94,11 +135,9 @@ pub fn run(plugin: &Plugin, command: &Command, params: &[(String, f64)], canvas:
                         }
                         memory.write(&mut store, pbuf as usize, &px).map_err(|e| e.to_string())?;
                         memory.write(&mut store, vbuf as usize, &pbytes).map_err(|e| e.to_string())?;
-                        store.set_fuel(fuel).map_err(|e| e.to_string())?;
-                        f.call(&mut store, (pbuf, tw as u32, (y1 - y0) as u32, vbuf, values.len() as u32)).map_err(|e| {
-                            let s = e.to_string();
-                            if s.contains("fuel") { "фильтр работает слишком долго — остановлен".to_string() } else { format!("{}: {s}", command.function) }
-                        })?;
+                        let args = (pbuf, tw as u32, (y1 - y0) as u32, vbuf, values.len() as u32);
+                        timed_call(&mut store, &f, args, started, limits, fuel)
+                            .map_err(|e| format!("{}: {e}", command.function))?;
                         memory.read(&store, pbuf as usize, &mut px).map_err(|e| e.to_string())?;
                         // внутренняя часть плитки (без полей)
                         let iw = (t[2] - t[0]) as usize;

@@ -19,7 +19,7 @@ export CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=$M/bin/x86_64-w64-mingw32-cla
 export CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static -L native=$M/x86_64-w64-mingw32/lib -L native=$PWD/$STUBS"
 export CC_x86_64_win7_windows_gnu=$M/bin/x86_64-w64-mingw32-clang CXX_x86_64_win7_windows_gnu=$M/bin/x86_64-w64-mingw32-clang++
 export AR_x86_64_win7_windows_gnu=$M/bin/llvm-ar CXXSTDLIB_x86_64_win7_windows_gnu=static=c++
-cargo +$NIGHTLY build --release -p paint-app --target $T -Zbuild-std=std,panic_abort --target-dir target/win7
+RUSTUP_HOME="${WIN7_RUSTUP_HOME:-${RUSTUP_HOME:-$HOME/.rustup}}" cargo +$NIGHTLY build --locked --release -p paint-app --target $T -Zbuild-std=std,panic_abort --target-dir target/win7
 cp target/win7/$T/release/GrazySAI.exe dist/win7/GrazySAI.exe
 python3 tools/win7/patch_imports.py dist/win7/GrazySAI.exe
 $M/bin/x86_64-w64-mingw32-clang -O2 -shared -o dist/win7/gspathcch.dll tools/win7/gspathcch.c

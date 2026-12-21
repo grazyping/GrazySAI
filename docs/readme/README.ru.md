@@ -4,7 +4,7 @@
 
 **Бесплатная программа для рисования и анимации: ощущение и кисти — как в PaintTool SAI 2.**
 Работает в Windows, Linux, FreeBSD и Android, дружит с графическими планшетами и открывает файлы
-`.sai2` и читает файлы PaintTool SAI 1 `.sai`. Версия 1.5.1.
+`.sai2` и читает файлы PaintTool SAI 1 `.sai`. Версия 1.5.2.
 
 ![GrazySAI: окно рисования с навигатором, цветовым кругом, слоями и инструментами](../screenshot.png)
 
@@ -12,9 +12,9 @@
 
 1. Откройте [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) и выберите файл для своей системы.
 2. На компьютере распакуйте архив и запустите программу. На Android установите подписанный APK.
-   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.1-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-android-arm64-signed.apk)
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.2-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (для Windows 7 и 8 есть свой архив).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.1/GrazySAI-1.5.1-x86_64.flatpak).
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.flatpak).
    - **FreeBSD**: пакет `.pkg` или архив.
 3. На компьютере можно перетащить рисунок в окно программы. На Android откройте его через системное окно выбора файлов.
 

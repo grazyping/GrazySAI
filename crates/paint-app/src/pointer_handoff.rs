@@ -7,7 +7,7 @@ pub(crate) struct Handoff {
     mouse: Option<Pos2>,
     pen: Option<Pos2>,
     sample: Option<Instant>,
-    contact: bool,
+    contact: Option<(eframe::egui::TouchDeviceId, eframe::egui::TouchId)>,
 }
 
 impl Handoff {
@@ -21,10 +21,23 @@ impl Handoff {
         let mut lifted = None;
         for e in &raw.events {
             if let Event::Touch {
-                phase, force, pos, ..
+                device_id,
+                id,
+                phase,
+                force,
+                pos,
             } = e
             {
-                if force.is_some() || self.contact {
+                // Pressure can disappear on lift. Only the owning contact
+                // may complete the handoff, even if another device reuses its ID.
+                let key = (*device_id, *id);
+                let active = matches!(
+                    phase,
+                    eframe::egui::TouchPhase::Start | eframe::egui::TouchPhase::Move
+                );
+                if self.contact == Some(key)
+                    || (self.contact.is_none() && active && force.is_some())
+                {
                     tablet = true;
                     lifted = if *phase == eframe::egui::TouchPhase::End {
                         Some(*pos)
@@ -35,10 +48,7 @@ impl Handoff {
                         self.mouse = None;
                         self.pen = None;
                     }
-                    self.contact = matches!(
-                        phase,
-                        eframe::egui::TouchPhase::Start | eframe::egui::TouchPhase::Move
-                    );
+                    self.contact = active.then_some(key);
                 }
             }
         }
@@ -51,7 +61,7 @@ impl Handoff {
                     correction = None;
                 }
                 Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
-                    if tablet || self.contact {
+                    if tablet || self.contact.is_some() {
                         self.pen = Some(*pos);
                         continue;
                     }
@@ -92,6 +102,41 @@ impl Handoff {
 mod tests {
     use super::*;
     use eframe::egui::{pos2, Modifiers, PointerButton};
+
+    #[test]
+    fn secondary_touch_cannot_lift_or_cancel_pen() {
+        use eframe::egui::{Rect, TouchDeviceId, TouchId, TouchPhase};
+        let pen = pos2(300.0, 200.0);
+        let finger = pos2(80.0, 70.0);
+        let touch = |(device, id), phase, force, pos| Event::Touch {
+            device_id: TouchDeviceId(device),
+            id: TouchId(id),
+            phase,
+            force,
+            pos,
+        };
+        for other in [(2, 1), (1, 2)] {
+            for phase in [TouchPhase::End, TouchPhase::Cancel] {
+                for force in [None, Some(0.2)] {
+                    let mut h = Handoff::default();
+                    let mut raw = RawInput {
+                        focused: true,
+                        screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0))),
+                        ..Default::default()
+                    };
+                    raw.events = vec![
+                        touch((1, 1), TouchPhase::Start, Some(0.5), pen),
+                        touch(other, TouchPhase::Start, force, finger),
+                    ];
+                    assert_eq!(h.process(&mut raw, None), None);
+                    raw.events = vec![touch(other, phase, force, finger)];
+                    assert_eq!(h.process(&mut raw, None), None);
+                    raw.events = vec![touch((1, 1), TouchPhase::End, None, pen)];
+                    assert_eq!(h.process(&mut raw, None), Some(pen));
+                }
+            }
+        }
+    }
 
     #[test]
     fn ink_lift_synchronizes_even_before_the_first_mouse_event() {

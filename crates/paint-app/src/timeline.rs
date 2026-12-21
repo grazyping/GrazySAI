@@ -1,6 +1,7 @@
 //! Таймлайн и анимация как в Clip Studio Paint: меню «Анимация», окно «Таймлайн» (дорожки папок
 //! анимации, кадры, проигрывание, Onion skin), вывод в GIF, APNG, PNG-кадры и видео (ffmpeg).
 
+use crate::FittedWindow as _;
 use crate::i18n::{tr, trf};
 use crate::{fit_win_w, files, menu_icons, sai_ui, MenuScrollExt, PaintApp};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -129,7 +130,7 @@ impl PaintApp {
     }
 
     /// Кадр сменился: пересчитать только рисунок папок анимации и марионетки, не весь холст.
-    fn frame_changed(&mut self) {
+    pub(super) fn frame_changed(&mut self) {
         match paint_core::document::anim_tiles(&self.doc.layers) {
             Some(keys) => self.invalidate(keys),
             None => self.refresh_all(),
@@ -167,6 +168,7 @@ impl PaintApp {
         }
         let name = n.to_string();
         let count = names.len();
+        self.doc.begin_history_group();
         let mark = self.doc.history_mark();
         let mut at = folder.clone();
         at.push(count);
@@ -177,6 +179,7 @@ impl PaintApp {
         keys.extend(self.doc.set_anim(&folder, Some(track)));
         // новый слой и метка — одна отмена
         self.doc.squash_since(mark);
+        self.doc.end_history_group();
         self.selected = at;
         self.after_structure(keys);
         self.refresh_all();
@@ -184,7 +187,7 @@ impl PaintApp {
 
     /// Поставить метку в кадр `f` дорожки `folder`: cel (`Some("")` — пустой кадр) или убрать (`None`).
     fn set_key(&mut self, folder: &[usize], f: u32, cel: Option<String>) {
-        let mut track = self.doc.layer(folder).and_then(|l| l.anim.as_deref().cloned()).unwrap_or_default();
+        let Some(mut track) = self.doc.layer(folder).and_then(|l| l.anim.as_deref().cloned()) else { return };
         match cel {
             Some(c) => {
                 track.keys.insert(f, c);
@@ -193,21 +196,25 @@ impl PaintApp {
                 track.keys.remove(&f);
             }
         }
-        let keys = self.doc.set_anim(folder, Some(track));
-        self.invalidate(keys);
-        self.dirty = true;
-        self.set_frame(f);
+        self.apply_track_edit(folder, track, f);
     }
 
     /// Перенести метку дорожки `folder` из кадра `a` в `b` (`copy` — оставить и там).
     fn move_key(&mut self, folder: &[usize], a: u32, b: u32, copy: bool) {
-        let mut track = self.doc.layer(folder).and_then(|l| l.anim.as_deref().cloned()).unwrap_or_default();
+        let Some(mut track) = self.doc.layer(folder).and_then(|l| l.anim.as_deref().cloned()) else { return };
         let Some(c) = (if copy { track.keys.get(&a).cloned() } else { track.keys.remove(&a) }) else { return };
         track.keys.insert(b, c);
-        let keys = self.doc.set_anim(folder, Some(track));
-        self.invalidate(keys);
-        self.dirty = true;
-        self.set_frame(b);
+        self.apply_track_edit(folder, track, b);
+    }
+
+    fn apply_track_edit(&mut self, folder: &[usize], track: paint_core::anim::AnimTrack, frame: u32) {
+        // Selecting an existing key should move the playhead without clearing redo.
+        if self.doc.layer(folder).and_then(|l| l.anim.as_deref()) != Some(&track) {
+            let keys = self.doc.set_anim(folder, Some(track));
+            self.invalidate(keys);
+            self.dirty = true;
+        }
+        self.set_frame(frame);
     }
 
     fn copy_cel(&mut self, folder: &[usize], name: &str) {
@@ -243,12 +250,14 @@ impl PaintApp {
             suffix += 1;
         }
         let new_name = layer.name.clone();
+        self.doc.begin_history_group();
         let mark = self.doc.history_mark();
         let mut keys = self.doc.insert_layer(&copy, layer);
         track.keys.insert(f, new_name);
         keys.extend(self.doc.set_anim(folder, Some(track)));
         // копия слоя и метка — одна отмена
         self.doc.squash_since(mark);
+        self.doc.end_history_group();
         self.selected = copy;
         self.after_structure(keys);
         self.dirty = true;
@@ -346,6 +355,9 @@ impl PaintApp {
     pub(crate) fn anim_export_default(&self, kind: u8) -> PathBuf {
         let ext = EXPORTS[kind.min(4) as usize].1;
         let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("animation"));
+        if cfg!(target_os = "android") && matches!(kind, 2 | 4) {
+            return base.with_extension(if kind == 2 { "frames.zip" } else { "sheet.zip" });
+        }
         let suffix = if kind == 1 { "apng.png".to_string() } else { ext.to_string() };
         base.with_extension(suffix)
     }
@@ -370,6 +382,8 @@ impl PaintApp {
                 return;
             }
         }
+        if !self.finish_pending_scene() { return; }
+        self.finish_drawing_for_write();
         let doc = &mut self.doc;
         // у марионеток пиксели — кадр таймлайна: пересчитать для каждого кадра
         let frames = range.map(|f| {
@@ -378,10 +392,11 @@ impl PaintApp {
             doc.flatten_frame(f)
         });
         let res = match kind {
-            0 => ex::gif(&path, w, h, t.fps, t.looped, frames).map(|_| path.display().to_string()),
-            1 => ex::apng_stream(&path, w, h, t.fps, t.looped, n, frames).map(|_| path.display().to_string()),
+            0 => ex::gif(&path, w, h, t.fps, t.looped, frames).map(|_| files::display_path(&path)),
+            1 => ex::apng_stream(&path, w, h, t.fps, t.looped, n, frames).map(|_| files::display_path(&path)),
+            2 | 4 if cfg!(target_os = "android") => ex::animation_zip(&path, kind == 4, w, h, t.fps, t.start, frames).map(|_| files::display_path(&path)),
             2 => ex::png_sequence(&path, w, h, frames).map(|v| v.first().map_or(String::new(), |p| p.display().to_string())),
-            3 => ex::video(&path, w, h, t.fps, frames).map(|_| path.display().to_string()),
+            3 => ex::video(&path, w, h, t.fps, frames).map(|_| files::display_path(&path)),
             _ => {
                 let json = path.with_extension("json");
                 ex::sprite_sheet(&path, &json, w, h, 0, 0, t.fps, t.start, frames).map(|(aw, ah, _)| format!("{aw}×{ah} px: {} + {}", path.display(), json.display()))
@@ -390,6 +405,13 @@ impl PaintApp {
         self.doc.timeline.frame = keep;
         let keys = self.doc.update_puppets();
         self.invalidate(keys);
+        // Only a successfully encoded single output can be copied to its URI.
+        if res.is_ok() && (kind != 2 || cfg!(target_os = "android")) {
+            if let Err(e) = files::saf_flush(&path) {
+                self.status = trf("Не удалось сохранить {0}: {1}", &[&files::display_path(&path), &e]);
+                return;
+            }
+        }
         self.status = match res {
             Ok(p) if kind == 4 => trf("Спрайт-лист выведен: {0}", &[&p]),
             Ok(p) => trf("Анимация выведена ({0} кадров): {1}", &[&n, &p]),
@@ -404,7 +426,7 @@ impl PaintApp {
         if self.timeline.onion_settings {
             let mut open = true;
             let mut changed = false;
-            egui::Window::new(tr("Настройки Onion skin")).open(&mut open).resizable(false).show(ctx, |ui| {
+            egui::Window::new(tr("Настройки Onion skin")).open(&mut open).resizable(false).show_fitted(ctx, |ui| {
                 let o = &mut self.doc.timeline.onion;
                 changed |= ui.add(egui::Slider::new(&mut o.before, 0..=10).text(tr("кадров до"))).changed();
                 changed |= ui.add(egui::Slider::new(&mut o.after, 0..=10).text(tr("кадров после"))).changed();
@@ -434,7 +456,7 @@ impl PaintApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).resizable(true).show(ctx, |ui| self.timeline_panel(ui));
+        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).resizable(true).show_fitted(ctx, |ui| self.timeline_panel(ui));
         if !open {
             self.timeline.show = false;
         }
@@ -799,4 +821,53 @@ fn paste_cel_rejects_a_different_canvas_with_the_same_track_names() {
     app.new_anim_folder();
     app.paste_cel(&[0], 1);
     assert_eq!(app.doc.layers[0].children.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn creating_and_pasting_cels_preserve_full_undo_depth() {
+    use paint_core::document::HISTORY_STEPS;
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    for _ in 0..HISTORY_STEPS {
+        app.doc.insert_layer(&[1], Layer::new("previous"));
+    }
+    app.copy_cel(&[0], "1");
+    app.doc.timeline.frame = 1;
+    app.new_cel();
+    assert_eq!(app.doc.undo_depth(), HISTORY_STEPS);
+    assert!(app.doc.layer(&[0, 1]).is_some());
+    app.paste_cel(&[0], 2);
+    assert_eq!(app.doc.undo_depth(), HISTORY_STEPS);
+    assert!(app.doc.layer(&[0, 2]).is_some());
+    app.undo();
+    assert!(app.doc.layer(&[0, 2]).is_none());
+    assert!(app.doc.layer(&[0, 1]).is_some());
+    app.undo();
+    assert!(app.doc.layer(&[0, 1]).is_none());
+    assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().cel_at(2), Some("1"));
+}
+
+#[test]
+fn unchanged_animation_keys_preserve_redo_and_clean_state() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.set_key(&[0], 2, Some(String::new()));
+    app.undo();
+    assert!(app.doc.can_redo());
+    app.dirty = false;
+    let mark = app.doc.history_mark();
+    app.set_key(&[0], 2, None);
+    assert_eq!(app.doc.timeline.frame, 2);
+    app.set_key(&[0], 0, Some("1".into()));
+    app.move_key(&[0], 0, 0, false);
+    assert_eq!(app.doc.history_mark(), mark);
+    assert!(!app.dirty);
+    app.redo();
+    assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().keys.get(&2).map(String::as_str), Some(""));
 }

@@ -644,6 +644,27 @@ mod wasm_tests {
 
     /// Зацикленный модуль останавливается топливом, модуль с импортами не принимается.
     #[test]
+    fn invalid_or_stalled_allocator_leaves_canvas_unchanged() {
+        for (body, expected) in [
+            ("(loop br 0) i32.const 0", "долго"),
+            ("i32.const -1", "за пределами"),
+        ] {
+            let wasm = wat::parse_str(format!(r#"(module (memory (export "memory") 8)
+                (func (export "gs_alloc") (param i32) (result i32) {body})
+                (func (export "f") (param i32 i32 i32 i32 i32)))"#)).unwrap();
+            let m = "id=t.alloc\ncommand.0.menu=x\ncommand.0.function=f\ncommand.0.wasm=f.wasm\n";
+            let p = from_files(vec![("plugin.txt".into(), m.as_bytes().to_vec()), ("f.wasm".into(), wasm)]).unwrap();
+            let mut c = MemoryCanvas::new(4, 4, [1, 2, 3, 255]);
+            let start = std::time::Instant::now();
+            let limits = Limits { time: std::time::Duration::from_millis(200), ..Default::default() };
+            let err = run(&p, &p.commands[0], &[], &mut c, limits).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            assert_eq!(c.get(0, 0), [1, 2, 3, 255]);
+        }
+    }
+
+    #[test]
     fn endless_or_importing_modules_are_refused() {
         let wasm = wat::parse_str(r#"(module (memory (export "memory") 8)
             (func (export "gs_alloc") (param i32) (result i32) i32.const 0)
@@ -651,7 +672,9 @@ mod wasm_tests {
         let m = "id=t.loop\ncommand.0.menu=x\ncommand.0.function=f\ncommand.0.wasm=f.wasm\n";
         let p = from_files(vec![("plugin.txt".into(), m.as_bytes().to_vec()), ("f.wasm".into(), wasm)]).unwrap();
         let mut c = MemoryCanvas::new(4, 4, [0; 4]);
+        let start = std::time::Instant::now();
         let e = run(&p, &p.commands[0], &[], &mut c, Limits { time: std::time::Duration::from_millis(500), ..Default::default() }).unwrap_err();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
         assert!(e.contains("долго"), "{e}");
         // модуль, которому нужен импорт: (module (import "env" "x" (func)))
         let imp = wat::parse_str(r#"(module (import "env" "x" (func)))"#).unwrap();

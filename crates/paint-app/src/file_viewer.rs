@@ -7,6 +7,7 @@
 //! настроек (`thumbnails/`), как у SAI. Удаление в Linux — в корзину рабочего стола
 //! (freedesktop.org Trash), в Windows — навсегда, после вопроса.
 
+use crate::FittedWindow as _;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -100,7 +101,8 @@ pub struct FileViewer {
     thumbs: HashMap<PathBuf, Thumb>,
     /// Очередь миниатюр и сигнал «появилась работа или обозреватель закрыт».
     queue: Arc<ThumbQueue>,
-    rx: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
+    generation: u64,
+    rx: mpsc::Receiver<(u64, PathBuf, Option<egui::ColorImage>)>,
     alive: Arc<AtomicBool>,
     name: String,
     save_fmt: usize,
@@ -114,7 +116,8 @@ pub struct FileViewer {
 }
 
 /// Файлы, ждущие миниатюры (путь, время изменения, размер), и сигнал для потоков.
-type ThumbQueue = (Mutex<VecDeque<(PathBuf, u64, u64)>>, Condvar);
+type ThumbTask = (u64, PathBuf, SystemTime, u64);
+type ThumbQueue = (Mutex<VecDeque<ThumbTask>>, Condvar);
 
 impl Drop for FileViewer {
     fn drop(&mut self) {
@@ -131,14 +134,14 @@ fn cache_dir() -> Option<PathBuf> {
     crate::settings::dir().map(|d| d.join("thumbnails"))
 }
 
-fn cache_file(path: &Path, mtime: u64, size: u64) -> Option<PathBuf> {
+fn cache_file(path: &Path, mtime: SystemTime, size: u64) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (path, mtime, size).hash(&mut h);
     cache_dir().map(|d| d.join(format!("{:016x}.png", h.finish())))
 }
 
-fn load_thumb(path: &Path, mtime: u64, size: u64) -> Option<egui::ColorImage> {
+fn load_thumb(path: &Path, mtime: SystemTime, size: u64) -> Option<egui::ColorImage> {
     let cached = cache_file(path, mtime, size);
     let img = cached
         .as_ref()
@@ -187,10 +190,10 @@ impl FileViewer {
                             g = q.1.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let (p, mtime, size) = job;
+                    let (generation, p, mtime, size) = job;
                     // битый файл не должен останавливать поток: у него просто нет миниатюры
                     let img = std::panic::catch_unwind(|| load_thumb(&p, mtime, size)).ok().flatten();
-                    if tx.send((p, img)).is_err() {
+                    if tx.send((generation, p, img)).is_err() {
                         break;
                     }
                 }
@@ -235,6 +238,7 @@ impl FileViewer {
             all_files: mode == Mode::Browse,
             thumbs: HashMap::new(),
             queue,
+            generation: 0,
             rx,
             alive,
             name,
@@ -289,7 +293,12 @@ impl FileViewer {
     }
 
     fn reload(&mut self) {
+        let selected = self.selected.take().and_then(|i| self.items.get(i)).map(|it| it.path.clone());
         self.items.clear();
+        // In-flight thumbnail decodes may finish after a refresh, even for the same path.
+        self.generation = self.generation.wrapping_add(1);
+        self.thumbs.clear();
+        self.subdirs.remove(&self.dir);
         self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             self.status = trf("Папка недоступна: {0}", &[&self.dir.display()]);
@@ -313,18 +322,28 @@ impl FileViewer {
             self.items.push(Item { path, name, dir, size: meta.len(), modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
         }
         self.sort_items();
-        self.subdirs.remove(&self.dir);
+        self.selected = selected.and_then(|path| self.items.iter().position(|it| it.path == path));
+    }
+
+    pub(crate) fn restore_view(&mut self, (view, sort): (u8, u8)) {
+        self.view = view;
+        if self.sort != sort {
+            self.sort = sort;
+            self.sort_items();
+        }
     }
 
     fn sort_items(&mut self) {
+        let selected = self.selected.take().and_then(|i| self.items.get(i)).map(|it| it.path.clone());
         let sort = self.sort;
         self.items.sort_by(|a, b| {
             b.dir.cmp(&a.dir).then_with(|| match sort {
                 1 => b.modified.cmp(&a.modified),
                 2 => b.size.cmp(&a.size),
                 _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            })
+            }).then_with(|| a.path.cmp(&b.path))
         });
+        self.selected = selected.and_then(|path| self.items.iter().position(|it| it.path == path));
     }
 
     fn subdirs_of(&mut self, p: &Path) -> Vec<PathBuf> {
@@ -350,8 +369,8 @@ impl FileViewer {
             Some(Thumb::Ready(t)) => Some(t.id()),
             Some(_) => None,
             None => {
-                let mtime = it.modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).push_back((it.path.clone(), mtime, it.size));
+                let job = (self.generation, it.path.clone(), it.modified, it.size);
+                self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
                 self.queue.1.notify_one();
                 self.thumbs.insert(it.path.clone(), Thumb::Loading);
                 let _ = ctx;
@@ -361,7 +380,10 @@ impl FileViewer {
     }
 
     fn take_ready(&mut self, ctx: &egui::Context) {
-        while let Ok((p, img)) = self.rx.try_recv() {
+        while let Ok((generation, p, img)) = self.rx.try_recv() {
+            if generation != self.generation {
+                continue;
+            }
             let t = match img {
                 Some(img) => Thumb::Ready(ctx.load_texture(format!("fv-{}", p.display()), img, egui::TextureOptions::LINEAR)),
                 None => Thumb::Failed,
@@ -379,7 +401,7 @@ impl FileViewer {
     /// Путь для сохранения из поля имени и выбранного формата.
     fn save_path(&self) -> Option<PathBuf> {
         let name = self.name.trim();
-        if name.is_empty() {
+        if !leaf_name(name) {
             return None;
         }
         Some(self.dir.join(save_name(name, self.save_fmt)))
@@ -413,7 +435,7 @@ impl FileViewer {
             .resizable(true)
             .default_size(screen.size() * 0.8)
             .default_pos(screen.center() - screen.size() * 0.4)
-            .show(ctx, |ui| out = self.contents(ui));
+            .show_fitted(ctx, |ui| out = self.contents(ui));
         if !open {
             out = Some(Outcome::Cancel);
         }
@@ -492,6 +514,8 @@ impl FileViewer {
                 }
                 Err(e) => self.status = trf("Не удалось импортировать: {0}", &[&e]),
             },
+            #[cfg(any(test, target_os = "android"))]
+            files::Answer::Failed(error) => self.status = error,
             files::Answer::Cancelled | files::Answer::Unavailable | files::Answer::Many(_) => {}
         }
     }
@@ -505,6 +529,8 @@ impl FileViewer {
                 }
                 Err(e) => self.status = trf("Не удалось экспортировать: {0}", &[&e]),
             },
+            #[cfg(any(test, target_os = "android"))]
+            files::Answer::Failed(error) => self.status = error,
             files::Answer::Cancelled | files::Answer::Unavailable | files::Answer::Many(_) => {}
         }
     }
@@ -621,7 +647,7 @@ impl FileViewer {
             if self.mode == Mode::Browse {
                 ui.label(tr("Все файлы"));
             } else {
-                let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai, *.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").to_string() };
+                let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai, *.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").replace("*.ora", "*.ora, *.kra") };
                 let before = self.all_files;
                 egui::ComboBox::from_id_salt("fv_type").selected_text(label(self.all_files)).width(420.0).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.all_files, false, label(false));
@@ -707,7 +733,7 @@ impl FileViewer {
             }
             Mode::Save => {
                 let p = self.save_path()?;
-                if p.exists() {
+                if occupied(&p).unwrap_or(true) {
                     self.overwrite_ask = Some(p);
                     None
                 } else {
@@ -840,7 +866,6 @@ impl FileViewer {
                 }
             }
             if sai_ui::icon_button(ui, b, false, true, tr("Обновить"), |p, r, c| sai_ui::glyph(p, r, c, "cw")).clicked() {
-                self.thumbs.clear();
                 self.reload();
             }
             if self.mode != Mode::Browse {
@@ -894,7 +919,6 @@ impl FileViewer {
                 }
             });
             if before != self.sort {
-                self.selected = None;
                 self.sort_items();
             }
         });
@@ -1054,11 +1078,15 @@ impl FileViewer {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut name) = self.new_folder.take() {
             let mut keep = true;
-            egui::Window::new(tr("Новая папка")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            egui::Window::new(tr("Новая папка")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if !leaf_name(name.trim()) {
+                            self.status = std::io::ErrorKind::InvalidInput.to_string();
+                            return;
+                        }
                         match std::fs::create_dir(self.dir.join(name.trim())) {
                             Ok(()) => self.reload(),
                             Err(e) => self.status = e.to_string(),
@@ -1076,17 +1104,20 @@ impl FileViewer {
         }
         if let Some((path, mut name)) = self.rename.take() {
             let mut keep = true;
-            egui::Window::new(tr("Переименовать")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            egui::Window::new(tr("Переименовать")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
                 ui.text_edit_singleline(&mut name).request_focus();
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if !leaf_name(name.trim()) {
+                            self.status = std::io::ErrorKind::InvalidInput.to_string();
+                            return;
+                        }
                         let to = path.with_file_name(name.trim());
-                        if to.exists() {
+                        if occupied(&to).unwrap_or(true) {
                             self.status = trf("Уже есть: {0}", &[&to.display()]);
                         } else if let Err(e) = std::fs::rename(&path, &to) {
                             self.status = e.to_string();
                         } else {
-                            self.thumbs.remove(&path);
                             self.reload();
                         }
                         keep = false;
@@ -1101,17 +1132,14 @@ impl FileViewer {
             }
         }
         if let Some(path) = self.delete_ask.clone() {
-            egui::Window::new(tr("Удалить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            egui::Window::new(tr("Удалить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
                 let msg = if cfg!(xdg) { tr("Переместить в корзину:") } else { tr("Удалить навсегда:") };
                 ui.label(msg);
                 ui.label(path.display().to_string());
                 ui.horizontal(|ui| {
                     if ui.button(tr("Удалить")).clicked() {
                         match delete(&path) {
-                            Ok(()) => {
-                                self.thumbs.remove(&path);
-                                self.reload();
-                            }
+                            Ok(()) => self.reload(),
                             Err(e) => self.status = e,
                         }
                         self.delete_ask = None;
@@ -1131,7 +1159,7 @@ impl FileViewer {
     pub fn overwrite_window(&mut self, ctx: &egui::Context) -> Option<Outcome> {
         let path = self.overwrite_ask.clone()?;
         let mut out = None;
-        egui::Window::new(tr("Сохранить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Сохранить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
             ui.label(trf("Файл уже есть: {0}. Заменить?", &[&path.display()]));
             ui.horizontal(|ui| {
                 if ui.button(tr("Заменить")).clicked() {
@@ -1170,12 +1198,25 @@ fn is_hidden_cache(show_cache: bool, cache: Option<&Path>, path: &Path) -> bool 
     !show_cache && cache.is_some_and(|c| path.starts_with(c))
 }
 
+fn leaf_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
+// A dangling link occupies its name even when its target is missing.
+fn occupied(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Имя для импорта: сохраняем имя, а при совпадении добавляем « (2)», « (3)»…
-fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    let Some(name) = Path::new(name).file_name() else { return dir.join("imported"); };
+fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let Some(name) = Path::new(name).file_name() else { return Err("missing file name".into()); };
     let first = dir.join(name);
-    if !first.exists() {
-        return first;
+    if !occupied(&first)? {
+        return Ok(first);
     }
     let stem = Path::new(name).file_stem().unwrap_or(name).to_string_lossy();
     let ext = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned());
@@ -1186,8 +1227,8 @@ fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
             candidate.push_str(ext);
         }
         let path = dir.join(candidate);
-        if !path.exists() {
-            return path;
+        if !occupied(&path)? {
+            return Ok(path);
         }
     }
     unreachable!()
@@ -1195,12 +1236,13 @@ fn unique_destination(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
 
 fn import_file(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
-    let dest = unique_destination(dir, name);
-    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    let dest = unique_destination(dir, name)?;
+    copy_path(src, &dest).map_err(|e| e.to_string())?;
     Ok(dest)
 }
 
 fn ensure_paste_target(src: &Path, dir: &Path) -> Result<(), String> {
+    if src.is_symlink() { return Ok(()); }
     let src = src.canonicalize().map_err(|e| e.to_string())?;
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
     if src.is_dir() && dir.starts_with(&src) {
@@ -1209,40 +1251,62 @@ fn ensure_paste_target(src: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_path(src: &Path, dest: &Path) -> Result<(), String> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            copy_path(&entry.path(), &dest.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        std::fs::copy(src, dest).map_err(|e| e.to_string())?;
-        Ok(())
+fn copy_path(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let meta = src.symlink_metadata()?;
+    if meta.is_symlink() {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(fs::read_link(src)?, dest);
+        #[cfg(not(unix))]
+        return Err(std::io::ErrorKind::Unsupported.into());
     }
+    if meta.is_dir() {
+        fs::create_dir(dest)?;
+        let result = fs::read_dir(src).and_then(|mut entries| entries.try_for_each(|entry| {
+            let entry = entry?;
+            copy_path(&entry.path(), &dest.join(entry.file_name()))
+        }));
+        if result.is_err() {
+            let _ = fs::remove_dir_all(dest);
+        }
+        return result;
+    }
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create_new(dest)?;
+    let result = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.set_permissions(meta.permissions()));
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
 }
 
 fn copy_into(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     ensure_paste_target(src, dir)?;
     let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
-    let dest = unique_destination(dir, name);
-    copy_path(src, &dest)?;
+    let dest = unique_destination(dir, name)?;
+    copy_path(src, &dest).map_err(|e| e.to_string())?;
     Ok(dest)
 }
 
 fn move_into(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     ensure_paste_target(src, dir)?;
     let Some(name) = src.file_name() else { return Err("missing file name".to_string()) };
-    let dest = unique_destination(dir, name);
-    if std::fs::rename(src, &dest).is_ok() {
-        return Ok(dest);
+    if src.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| dir.canonicalize().ok() == Some(p)) {
+        return Ok(src.to_owned());
     }
-    if let Err(e) = copy_path(src, &dest) {
-        let _ = if dest.is_dir() { std::fs::remove_dir_all(&dest) } else { std::fs::remove_file(&dest) };
-        return Err(e);
+    let dest = unique_destination(dir, name)?;
+    match std::fs::rename(src, &dest) {
+        Ok(()) => return Ok(dest),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(e) => return Err(e.to_string()),
     }
-    let removed = if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
+    copy_path(src, &dest).map_err(|e| e.to_string())?;
+    let removed = if !src.is_symlink() && src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
     if let Err(e) = removed {
         return Err(format!("copied to {}, but could not remove source: {e}", dest.display()));
     }
@@ -1339,17 +1403,21 @@ fn delete_to_trash(path: &Path, base: &Path) -> Result<(), String> {
     let name = path.file_name().ok_or("нет имени")?.to_string_lossy().into_owned();
     let mut target = name.clone();
     let mut n = 1;
-    while files.join(&target).exists() || info.join(format!("{target}.trashinfo")).exists() {
+    while occupied(&files.join(&target))? || occupied(&info.join(format!("{target}.trashinfo")))? {
         n += 1;
         target = format!("{name}.{n}");
     }
-    let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let when = date(now).replace(' ', "T");
-    let enc: String = abs.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    std::fs::write(info.join(format!("{target}.trashinfo")), format!("[Trash Info]\nPath={enc}\nDeletionDate={when}\n")).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(path, files.join(&target)) {
-        let _ = std::fs::remove_file(info.join(format!("{target}.trashinfo")));
+    let enc: String = abs.as_os_str().as_encoded_bytes().iter().copied().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    use std::io::Write;
+    let record = info.join(format!("{target}.trashinfo"));
+    let mut out = std::fs::File::create_new(&record).map_err(|e| e.to_string())?;
+    let written = writeln!(out, "[Trash Info]\nPath={enc}\nDeletionDate={when}").and_then(|_| out.sync_all());
+    drop(out);
+    if let Err(e) = written.and_then(|_| std::fs::rename(path, files.join(&target))) {
+        let _ = std::fs::remove_file(record);
         return Err(trf("Не удалось переместить в корзину: {0}", &[&e]));
     }
     Ok(())
@@ -1410,6 +1478,64 @@ mod tests {
         assert_eq!(v.dir, sub);
         assert!(v.items.is_empty());
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn saved_sort_applies_to_first_listing_and_follows_selection() {
+        let root = std::env::temp_dir().join(format!("gs-view-sort-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.png"), b"x").unwrap();
+        std::fs::write(root.join("b.png"), b"larger").unwrap();
+        let mut v = FileViewer::new(Mode::Browse, root.clone(), String::new(), Vec::new());
+        v.selected = Some(0);
+        v.restore_view((1, 2));
+        assert_eq!(v.items[0].name, "b.png");
+        assert_eq!(v.items[v.selected.unwrap()].name, "a.png");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refreshed_view_rejects_old_thumbnail_for_same_path() {
+        let root = std::env::temp_dir().join(format!("gs-view-late-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("same.png");
+        std::fs::write(&path, b"x").unwrap();
+        let mut v = FileViewer::new(Mode::Browse, root.clone(), String::new(), Vec::new());
+        let (tx, rx) = mpsc::channel();
+        v.rx = rx;
+        let old = v.generation;
+        v.reload();
+        v.thumbs.insert(path.clone(), Thumb::Loading);
+        let ctx = egui::Context::default();
+        tx.send((old, path.clone(), None)).unwrap();
+        v.take_ready(&ctx);
+        assert!(matches!(v.thumbs.get(&path), Some(Thumb::Loading)));
+        tx.send((v.generation, path.clone(), None)).unwrap();
+        v.take_ready(&ctx);
+        assert!(matches!(v.thumbs.get(&path), Some(Thumb::Failed)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reload_follows_selected_path_and_drops_cancelled_thumbnails() {
+        let root = std::env::temp_dir().join(format!("gs-view-refresh-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let chosen = root.join("b.png");
+        std::fs::write(&chosen, b"b").unwrap();
+        std::fs::write(root.join("c.png"), b"c").unwrap();
+        let mut v = FileViewer::new(Mode::Browse, root.clone(), String::new(), Vec::new());
+        v.selected = Some(0);
+        v.thumbs.insert(chosen.clone(), Thumb::Loading);
+        std::fs::create_dir(root.join("folder")).unwrap();
+        v.reload();
+        let selected = v.items[v.selected.unwrap()].path.clone();
+        let loading = v.thumbs.contains_key(&chosen);
+        std::fs::remove_file(&chosen).unwrap();
+        v.reload();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(selected, chosen);
+        assert!(v.selected.is_none());
+        assert!(!loading);
     }
 
     #[test]
@@ -1491,6 +1617,61 @@ mod tests {
         assert!(is_hidden_cache(false, Some(&cache), &cache.join("drawing.sai2")));
         assert!(!is_hidden_cache(true, Some(&cache), &cache.join("drawing.sai2")));
         assert!(!is_hidden_cache(false, Some(&cache), &cache.parent().unwrap().join("cache")));
+    }
+
+    #[test]
+    fn viewer_names_stay_inside_the_selected_folder() {
+        for name in ["", ".", "..", "../a", "/tmp/file", "folder/name", "folder/"] {
+            assert!(!leaf_name(name));
+        }
+        assert!(leaf_name("Рисунок 1.sai2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_preserves_links_and_cleans_up_failed_copies() {
+        use std::fs;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let root = std::env::temp_dir().join(format!("gs-links-{}", std::process::id()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        symlink(".", src.join("loop")).unwrap();
+        symlink("missing", dst.join("src")).unwrap();
+        let copy = copy_into(&src, &dst).unwrap();
+        assert_eq!(copy, dst.join("src (2)"));
+        assert_eq!(fs::read_link(copy.join("loop")).unwrap(), Path::new("."));
+        assert!(!dst.join("missing").exists());
+        assert_eq!(move_into(&src, &root).unwrap(), src);
+        let socket = UnixListener::bind(src.join("socket")).unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        assert!(!dst.join("src (3)").exists());
+        assert!(src.join("socket").exists());
+        drop(socket);
+        let original = src.join("file");
+        fs::write(&original, b"original").unwrap();
+        let other = dst.join("file");
+        fs::write(&other, b"other").unwrap();
+        assert!(copy_path(&original, &other).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"other");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(xdg)]
+    #[test]
+    fn trash_records_link_path_even_for_dangling_links() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("gs-link-trash-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let link = root.join("alias");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        delete_to_trash(&link, &root.join("trash")).unwrap();
+        let info = fs::read_to_string(root.join("trash/info/alias.trashinfo")).unwrap();
+        assert!(info.contains("/alias\n"));
+        assert_eq!(fs::read_link(root.join("trash/files/alias")).unwrap(), Path::new("missing"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
