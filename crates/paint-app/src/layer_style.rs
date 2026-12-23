@@ -66,7 +66,6 @@ impl PaintApp {
         let keys = self.doc.insert_layer(&path, layer);
         self.selected = path;
         self.after_structure(keys);
-        self.refresh_all();
         self.show_style = true;
     }
 
@@ -77,6 +76,7 @@ impl PaintApp {
         let mut open = true;
         let mut changed = false;
         let mut bake = false;
+        let mut old_ring = 0;
         let path = self.selected.clone();
         egui::Window::new(tr("Стиль и коррекция слоя")).id(egui::Id::new("layer_style")).open(&mut open).default_width(320.0).resizable(true).show_fitted(ctx, |ui| {
             let Some(layer) = self.doc.layer_mut(&path) else { return };
@@ -155,6 +155,7 @@ impl PaintApp {
                 ui.label(tr("Стили — только у обычных слоёв"));
                 return;
             }
+            old_ring = paint_core::document::style_ring(std::slice::from_ref(layer));
             let st = layer.styles.get_or_insert_with(Default::default);
             let section = |ui: &mut egui::Ui, on: bool, name: &'static str| -> (bool, bool) {
                 let mut v = on;
@@ -223,9 +224,7 @@ impl PaintApp {
             self.thumbs.clear();
             self.dirty = true;
         } else if changed {
-            self.refresh_all();
-            self.thumbs.clear();
-            self.dirty = true;
+            self.refresh_style(&path, old_ring);
         }
     }
 }

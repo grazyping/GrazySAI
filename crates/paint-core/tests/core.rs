@@ -208,6 +208,44 @@ fn live_stroke_matches_committed_stroke_and_undoes() {
 }
 
 #[test]
+fn changing_clip_base_invalidates_the_old_and_new_result() {
+    let mut doc = Document::new(192, 64);
+    doc.layers[0].pixels.set(130, 20, from_rgba8([255, 0, 0, 255]));
+    let mut clip = Layer::new("clip");
+    clip.clipping = true;
+    clip.pixels.set(130, 20, from_rgba8([0, 0, 255, 255]));
+    doc.layers.push(clip);
+    let blue = doc.render_tile((2, 0));
+    let keys = doc.insert_layer(&[1], Layer::new("empty"));
+    let red = doc.render_tile((2, 0));
+    assert_ne!(red, blue);
+    assert!(keys.contains(&(2, 0)));
+    assert!(doc.delete_layer(&[1]).contains(&(2, 0)));
+    assert_eq!(doc.render_tile((2, 0)), blue);
+    assert!(doc.undo().unwrap().contains(&(2, 0)));
+    assert_eq!(doc.render_tile((2, 0)), red);
+    assert!(doc.redo().unwrap().contains(&(2, 0)));
+    assert_eq!(doc.render_tile((2, 0)), blue);
+    assert!(doc.insert_layer(&[2], Layer::new("unrelated")).is_empty());
+}
+
+#[test]
+fn clipped_adjustment_in_folder_refreshes_its_base_when_split() {
+    let mut doc = Document::new(192, 64);
+    let mut base = Layer::new("base");
+    base.pixels.set(130, 20, from_rgba8([255, 0, 0, 255]));
+    let mut adjustment = Layer::new("invert");
+    adjustment.clipping = true;
+    adjustment.adjust = Some(paint_core::adjust::Adjust::Invert);
+    doc.layers = vec![Layer::folder("group", vec![base, adjustment])];
+    let before = doc.render_tile((2, 0));
+    assert!(doc.insert_layer(&[0, 1], Layer::new("empty")).contains(&(2, 0)));
+    assert_ne!(doc.render_tile((2, 0)), before);
+    assert!(doc.undo().unwrap().contains(&(2, 0)));
+    assert_eq!(doc.render_tile((2, 0)), before);
+}
+
+#[test]
 fn folders_and_clipping() {
     let brush = BrushParams { size: 30.0, size_by_pressure: false, ..Default::default() };
     let dot = |x: f32| {
@@ -2600,4 +2638,62 @@ fn pass_through_folder_mask_scales_only_the_group_contribution() {
     doc.layers.remove(0);
     let clear = doc.flatten_clear();
     assert_eq!([clear[63 * 4 + 3], clear[64 * 4 + 3], clear[128 * 4 + 3]], [0, 64, 128]);
+}
+
+#[test]
+fn removing_styled_layer_clears_neighbor_tiles() {
+    use paint_core::style::{Paint, Styles};
+    let mut doc = Document::new(8192, 8192);
+    let mut layer = Layer::new("edge");
+    let ink = Paint { color: [0, 0, 255], opacity: 100 };
+    layer.pixels.set(63, 63, from_rgba8([255, 0, 0, 255]));
+    layer.styles = Some(Box::new(Styles {
+        stroke: Some((4, ink)),
+        shadow: Some((0, 30, 0, ink)),
+        ..Styles::default()
+    }));
+    doc.layers.push(layer);
+    let neighbors = [(1, 0), (0, 1)];
+    let before = neighbors.map(|key| doc.render_tile(key));
+    let keys = doc.delete_layer(&[1]);
+    for (i, key) in neighbors.into_iter().enumerate() {
+        assert_ne!(doc.render_tile(key), before[i]);
+        assert!(keys.contains(&key));
+    }
+    assert_eq!(keys.len(), 4);
+    doc.undo().unwrap();
+    assert_eq!(neighbors.map(|key| doc.render_tile(key)), before);
+    let redo = doc.redo().unwrap();
+    assert!(neighbors.iter().all(|key| redo.contains(key)));
+    doc.undo().unwrap();
+    let child = doc.layers.pop().unwrap();
+    doc.layers.push(Layer::folder("group", vec![child]));
+    let group = doc.delete_layer(&[1]);
+    assert!(neighbors.iter().all(|key| group.contains(key)));
+}
+
+#[test]
+fn growing_8k_frame_preserves_layer_samples_across_display_seam() {
+    let mut doc = Document::new(7680, 4320);
+    doc.layers.push(Layer::new("over"));
+    for (i, l) in doc.layers.iter_mut().enumerate() {
+        for y in 2016..2080 {
+            for x in 3808..3872 {
+                l.pixels.set(x, y, from_rgba8([x as u8, y as u8, i as u8, 179]));
+            }
+        }
+    }
+    // Compare the four tiles around the 2048 px boundary after adding 50% paper.
+    let original = [(59, 31), (60, 31), (59, 32), (60, 32)].map(|k| doc.render_tile(k));
+    let before = doc.layers.clone();
+    doc.reframe_canvas(11520, 6480, 1920, 1080);
+    for (a, b) in before.iter().zip(&doc.layers) {
+        for y in 1984..2112 {
+            for x in 3776..3904 {
+                assert_eq!(a.pixels.get(x, y), b.pixels.get(x + 1920, y + 1080));
+            }
+        }
+    }
+    doc.undo().unwrap();
+    assert_eq!(original, [(59, 31), (60, 31), (59, 32), (60, 32)].map(|k| doc.render_tile(k)));
 }

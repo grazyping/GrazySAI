@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | [中文](README.zh.md) | **한국어**
 
-**PaintTool SAI 2를 모델로 한 느낌과 브러시 엔진을 갖춘 무료 드로잉·애니메이션 프로그램.** Windows, Linux, FreeBSD, Android에서 동작하며 그래픽 태블릿을 지원합니다. `.sai2` 파일을 열고 PaintTool SAI 1의 `.sai` 파일도 읽을 수 있습니다. 버전 1.5.2.
+**PaintTool SAI 2를 모델로 한 느낌과 브러시 엔진을 갖춘 무료 드로잉·애니메이션 프로그램.** Windows, Linux, FreeBSD, Android에서 동작하며 그래픽 태블릿을 지원합니다. `.sai2` 파일을 열고 PaintTool SAI 1의 `.sai` 파일도 읽을 수 있습니다. 버전 1.5.3.
 
 ![GrazySAI: 내비게이터, 컬러 휠, 레이어, 도구가 있는 드로잉 창](../screenshot.png)
 
@@ -10,9 +10,9 @@
 
 1. [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) 페이지에서 운영체제에 맞는 파일을 선택하세요.
 2. 컴퓨터에서는 압축을 풀고 프로그램을 실행하세요. Android에서는 서명된 APK를 설치하세요.
-   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.2-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-android-arm64-signed.apk)
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.3-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-android-arm64-signed.apk)
    - **Windows**: `GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe` (Windows 7과 8은 전용 파일이 있습니다).
-   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.flatpak).
+   - **Linux**: `GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.flatpak).
    - **FreeBSD**: `.pkg` 패키지 또는 파일.
 3. **컴퓨터** — 드로잉하세요. 드로잉 파일을 열려면 파일을 창으로 드래그하세요.
 

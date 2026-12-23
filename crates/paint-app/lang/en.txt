@@ -1476,6 +1476,7 @@ PNG-кадры… = PNG frames…
 Спрайт-лист выведен: {0} = Sprite sheet exported: {0}
 Спрайт-лист {0}×{1} слишком велик: нужно больше 2 ГБ памяти разом = Sprite sheet {0}×{1} is too large: needs more than 2 GB of memory at once
 Новая папка анимации = New animation folder
+Нет свободного кадра. Увеличьте число кадров на таймлайне. = No free frame ahead. Increase the frame count on the timeline.
 Новый кадр (cel) = New cel
 Нужен ffmpeg: установите его и перезапустите программу = Needs ffmpeg: install it and restart the program
 Окно «Таймлайн» = “Timeline” window

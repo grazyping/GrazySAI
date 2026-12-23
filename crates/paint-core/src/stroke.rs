@@ -454,6 +454,34 @@ struct Placed {
     grain: Option<DabGrain>,
 }
 
+#[inline]
+fn radial_distances(x: i32, px: f32, cy: f32) -> ([f32; 4], [f32; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. Both unaligned stores write
+        // exactly four floats into separate four-element arrays.
+        unsafe {
+            let xs = _mm_cvtepi32_ps(_mm_setr_epi32(x, x + 1, x + 2, x + 3));
+            let dx = _mm_sub_ps(_mm_add_ps(xs, _mm_set1_ps(0.5)), _mm_set1_ps(px));
+            let d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_set1_ps(cy * cy));
+            let mut squared = [0.0; 4];
+            let mut distances = [0.0; 4];
+            _mm_storeu_ps(squared.as_mut_ptr(), d2);
+            _mm_storeu_ps(distances.as_mut_ptr(), _mm_sqrt_ps(d2));
+            (squared, distances)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let squared = [0, 1, 2, 3].map(|lane| {
+            let dx = (x + lane) as f32 + 0.5 - px;
+            dx * dx + cy * cy
+        });
+        (squared, squared.map(f32::sqrt))
+    }
+}
+
 impl Placed {
     fn new(p: InputPoint, shape: Shape, density: f32, grain: Option<DabGrain>) -> Self {
         let opacity = shape.opacity();
@@ -493,9 +521,29 @@ impl Placed {
     /// Накладывает отпечаток на одну плитку покрытия (создаёт её при первом попадании).
     /// Возвращает, было ли попадание.
     fn paint_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
+        self.paint_tile_impl::<true>(key, tile, mask)
+    }
+
+    fn paint_tile_impl<const GROUPED: bool>(
+        &self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>,
+    ) -> bool {
         let masked = self.shape.mask().is_some();
         let p = self.p;
         let (tx, ty) = key;
+        if self.flat_r2 > 0.0 && self.flat_cov > 0.0
+            && farthest_pixel_squared(key, p.x, p.y) < self.flat_r2
+        {
+            if self.cap == 0 { return false; }
+            let t = tile.get_or_insert_with(|| Tile::filled(0));
+            let mut hit = false;
+            for value in &mut t.0 {
+                let old = *value as u32;
+                hit |= old < self.cap;
+                let sum = old + ((ONE - old) * self.flat_a + ONE / 2) / ONE;
+                *value = sum.min(self.cap).max(old) as u16;
+            }
+            return hit;
+        }
         let (ya, yb) = ((ty * TILE).max(self.y0), (ty * TILE + TILE - 1).min(self.y1));
         let (xa, xb) = ((tx * TILE).max(self.x0), (tx * TILE + TILE - 1).min(self.x1));
         let mut hit = false;
@@ -512,6 +560,34 @@ impl Placed {
                 rb = rb.min((p.x - 0.5 + w).ceil() as i32);
             }
             let row = (y - ty * TILE) * TILE - tx * TILE;
+            // Group radial distance calculations independently of the blend.
+            if GROUPED && self.grain.is_none() && self.cap > 0 && rb - ra >= 7 {
+                if let (Shape::Sai(dab, _), Some(dst), Some(limit)) = (&self.shape, tile.as_mut(), mask) {
+                    if masked {
+                        let end = ra + (rb - ra + 1) / 4 * 4;
+                        for x in (ra..end).step_by(4) {
+                            let start = (row + x) as usize;
+                            let pixels = &mut dst.0[start..start + 4];
+                            let limits = &limit.0[start..start + 4];
+                            let (squared, distances) = radial_distances(x, p.x, cy);
+                            let coverage = dab.coverage_four(distances);
+                            for lane in 0..4 {
+                                let old = pixels[lane] as u32;
+                                let cov = if squared[lane] < self.flat_r2 {
+                                    self.flat_cov
+                                } else {
+                                    coverage[lane].min(limits[lane] as f32 / 16384.0)
+                                };
+                                hit |= old < self.cap && cov > 0.0;
+                                let a = (cov * self.opacity * ONE as f32 + 0.5) as u32;
+                                let sum = old + ((ONE - old) * a + ONE / 2) / ONE;
+                                pixels[lane] = sum.min(self.cap).max(old) as u16;
+                            }
+                        }
+                        ra = end;
+                    }
+                }
+            }
             for x in ra..=rb {
                 let i = (row + x) as usize;
                 let old = tile.as_ref().map_or(0, |t| t.0[i] as u32);
@@ -722,6 +798,13 @@ impl Stroke {
             None => None,
         };
         Some(DabGrain { blot, tex })
+    }
+
+    /// A straight segment already spaces dabs by distance. Binary brushes trim
+    /// each segment, and dynamics can use per-sample speed or heading.
+    pub fn can_skip_resampling(&self) -> bool {
+        !self.params.binary && self.params.scatter.is_none() && !self.is_mixing()
+            && self.dynamics.is_empty() && self.dyn_hook.is_none()
     }
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
@@ -1182,6 +1265,12 @@ impl Stroke {
                     if let Some(params) = d.shape.mask() {
                         if params.0 + params.1 + 1.0 <= d.reach {
                             let t = job.hard.get_or_insert_with(|| Tile::filled(0));
+                            let flat = params.0 - 0.01;
+                            if flat > 0.0 && farthest_pixel_squared(job.key, d.p.x, d.p.y) <= flat * flat {
+                                t.0.fill(16384);
+                                keep = true;
+                                break;
+                            }
                             keep |= paint_hard_tile(d.p.x, d.p.y, params, job.key, t);
                         }
                     }
@@ -2439,6 +2528,17 @@ fn water_blur(
     WATER_BUF.with(|b| *b.borrow_mut() = std::mem::take(&mut prep.buf));
 }
 
+/// Maximum squared distance to any pixel centre in this tile.
+fn farthest_pixel_squared(key: Key, px: f32, py: f32) -> f32 {
+    let distance = |k: i32, p: f32| {
+        let start = k * TILE;
+        ((start as f32 + 0.5) - p).abs().max((((start + TILE - 1) as f32 + 0.5) - p).abs())
+    };
+    let x = distance(key.0, px);
+    let y = distance(key.1, py);
+    x * x + y * y
+}
+
 /// Самая жёсткая ступень от 20 px: форма отпечатка в маску штриха — максимумом.
 fn paint_hard_tile(px: f32, py: f32, (inner, edge, a): (f32, f32, f32), key: Key, t: &mut Tile<u16>) -> bool {
     let reach = inner + edge + 1.0;
@@ -2736,6 +2836,88 @@ mod radial_tests {
 #[cfg(test)]
 mod hard_mask_tests {
     use super::*;
+
+    #[test]
+    fn wide_flat_tile_matches_per_pixel_coverage() {
+        for key in [(-1, -2), (0, 0), (3, 4)] {
+            let p = InputPoint {
+                x: (key.0 * TILE) as f32 + 23.25,
+                y: (key.1 * TILE) as f32 + 16.75,
+                pressure: 1.0,
+            };
+            for density in [0.0, 0.4, 1.0] {
+                let mut dab = Placed::new(p, Shape::Binary(120.0, 0.75), density, None);
+                assert!(farthest_pixel_squared(key, p.x, p.y) < dab.flat_r2);
+                for old in [None, Some(0), Some(1234), Some(ONE as u16)] {
+                    let mut actual = old.map(Tile::filled);
+                    let mut expected = actual.clone();
+                    let hit = dab.paint_tile(key, &mut actual, None);
+                    let flat = dab.flat_r2;
+                    dab.flat_r2 = 0.0;
+                    assert_eq!(hit, dab.paint_tile(key, &mut expected, None));
+                    assert!(actual == expected);
+                    dab.flat_r2 = flat;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_profile_samples_match_individual_lookups() {
+        for size in [1.0, 19.99, 20.0, 256.0, 512.0, 1024.0] {
+            for hardness in [0.0, 0.5, 1.0] {
+                let stroke = Stroke::new(BrushParams { size, hardness, ..Default::default() });
+                let dab = stroke.sai_dab(1.0);
+                for i in 0..=2048 {
+                    let d = dab.inner + dab.edge * (i as f32 / 2048.0);
+                    let samples = [0.0, d, f32::from_bits(d.to_bits() + 1), dab.outer() + 1.0];
+                    assert_eq!(dab.coverage_four(samples), samples.map(|r| dab.coverage(r)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_radial_pixels_match_scalar_edges() {
+        let mut stroke = Stroke::new(BrushParams {
+            size: 512.0, hardness: 1.0, ..Default::default()
+        });
+        for x in [-224.75, -19.5, 30.0, 129.125] {
+            stroke.dab(InputPoint { x, y: 63.125, pressure: 1.0 });
+            let dab = stroke.queued.last().unwrap();
+            assert!(dab.shape.mask().is_some());
+            let mut mask = Tile::filled(0);
+            let mut initial = Tile::filled(0);
+            for (i, value) in mask.0.iter_mut().enumerate() {
+                *value = (i * 129 % 16385) as u16;
+                initial.0[i] = (i * 71 % (ONE as usize + 1)) as u16;
+            }
+            for key in [(-3, 0), (0, 0), (1, 4), (4, -2)] {
+                let mut actual = Some(initial.clone());
+                let mut expected = actual.clone();
+                let hit = dab.paint_tile(key, &mut actual, Some(&mask));
+                assert_eq!(hit, dab.paint_tile_impl::<false>(key, &mut expected, Some(&mask)));
+                assert!(actual == expected, "x={x}, key={key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn later_wide_dab_can_complete_a_partial_hard_mask() {
+        let mut stroke = Stroke::new(BrushParams {
+            size: 512.0, hardness: 1.0, ..Default::default()
+        });
+        let mut expected = MaskMap::new();
+        for x in [-219.5, 32.0] {
+            stroke.dab(InputPoint { x, y: 32.0, pressure: 1.0 });
+            let dab = stroke.queued.last().unwrap();
+            add_to_hard_mask(&mut expected, x, 32.0, &dab.shape);
+            let full = expected.tiles.get(&(0, 0)).is_some_and(|t| t.0.iter().all(|&v| v == 16384));
+            assert_eq!(full, x > 0.0);
+        }
+        stroke.flush_dabs();
+        assert!(stroke.hard_mask == expected);
+    }
 
     #[test]
     fn batched_hard_mask_matches_individual_dabs_across_tiles() {

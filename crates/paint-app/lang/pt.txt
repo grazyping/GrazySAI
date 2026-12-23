@@ -1475,6 +1475,7 @@ PNG-кадры… = Quadros PNG…
 Спрайт-лист выведен: {0} = Folha de sprites exportada: {0}
 Спрайт-лист {0}×{1} слишком велик: нужно больше 2 ГБ памяти разом = A folha de sprites {0}×{1} é grande demais: são necessários mais de 2 GB de memória de uma vez
 Новая папка анимации = Nova pasta de animação
+Нет свободного кадра. Увеличьте число кадров на таймлайне. = Não há quadros livres. Aumente o número de quadros na linha do tempo.
 Новый кадр (cel) = Novo cel
 Нужен ffmpeg: установите его и перезапустите программу = Requer ffmpeg: instale-o e reinicie o programa
 Окно «Таймлайн» = Janela “Linha do tempo”

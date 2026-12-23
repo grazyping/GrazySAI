@@ -5,7 +5,7 @@ exclude = ["vendor/egui-wgpu", "vendor/block"]
 
 [workspace.package]
 edition = "2021"
-version = "1.5.2"
+version = "1.5.3"
 license = "MIT"
 
 [profile.dev]

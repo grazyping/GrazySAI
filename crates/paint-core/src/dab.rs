@@ -293,6 +293,29 @@ impl Dab {
         self.inner
     }
 
+    /// Same table lookup as coverage(), preserving the order of float operations.
+    #[inline]
+    pub(crate) fn coverage_four(&self, distances: [f32; 4]) -> [f32; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if self.hard.is_none() && self.blot.is_none() {
+            use std::arch::x86_64::*;
+            let last = self.profile.len() - 1;
+            let mut indices = [0i32; 4];
+            // SAFETY: SSE2 is baseline on x86-64. The unaligned load and store
+            // operate on exactly four f32 and four i32 values respectively.
+            unsafe {
+                let d = _mm_loadu_ps(distances.as_ptr());
+                let offset = _mm_sub_ps(_mm_min_ps(d, _mm_set1_ps(self.outer())), _mm_set1_ps(self.inner));
+                let u = _mm_max_ps(offset, _mm_setzero_ps());
+                let scaled = _mm_mul_ps(u, _mm_set1_ps(last as f32 + 0.001));
+                let idx = _mm_cvttps_epi32(_mm_div_ps(scaled, _mm_set1_ps(self.edge)));
+                _mm_storeu_si128(indices.as_mut_ptr().cast(), idx);
+            }
+            return indices.map(|idx| self.profile[(idx as usize).min(last)]);
+        }
+        distances.map(|d| self.coverage(d))
+    }
+
     pub fn coverage(&self, dist: f32) -> f32 {
         if let Some(a) = self.hard {
             // f = 1 - max(0, d - внутр.)/край, затем (f³ - f)·a + f

@@ -13,7 +13,7 @@ fn large_gradient_preview_speed() {
         s_curve: false,
     };
     let start = std::time::Instant::now();
-    let result = filters::gradient(&ColorMap::new(), 2480, 3508, &g, &|_, _| ONE, false);
+    let result = filters::gradient_selected(&ColorMap::new(), 2480, 3508, &g, &Default::default(), false);
     let elapsed = start.elapsed();
     let mut fingerprint = 0u64;
     for y in (0..3508).step_by(127) {
@@ -44,4 +44,59 @@ fn gradient_preserves_unselected_tiles_and_overflow() {
     for x in [1, 140] {
         assert_eq!(result.get(x, 1), [ONE as u16, 0, 0, ONE as u16]);
     }
+}
+
+#[test]
+fn alpha_locked_gradient_does_not_allocate_blank_tiles() {
+    let mut src = ColorMap::new();
+    src.set(20, 20, [0, 0, 0, ONE as u16]);
+    let g = Gradient {
+        from: [0.0, 0.0], to: [128.0, 0.0], circle: false,
+        fg: [255, 0, 0], bg: Some([255, 0, 0]), reverse: false, s_curve: false,
+    };
+    let result = filters::gradient(&src, 512, 512, &g, &|_, _| ONE, true);
+    assert_eq!(result.tiles.len(), 1);
+    assert_eq!(result.get(20, 20), [ONE as u16, 0, 0, ONE as u16]);
+}
+
+#[test]
+fn sparse_gradient_matches_per_pixel_coverage() {
+    let mut src = ColorMap::new();
+    for x in [-1, 20, 64, 100, 139, 166, 192] {
+        src.set(x, 8, [100, 200, 300, 400]);
+    }
+    let mut sel = paint_core::selection::Selection::default();
+    for masked in [false, true] {
+        if masked {
+            sel.mask.set(20, 8, 12345);
+            sel.mask.set(139, 8, ONE as u16);
+            sel.mask.set(192, 8, ONE as u16);
+        }
+        for preserve in [false, true] {
+            for circle in [false, true] {
+                for bg in [None, Some([255, 12, 44])] {
+                    let g = Gradient {
+                        from: [0.5, 10.0], to: [136.0, 70.5], circle,
+                        fg: [32, 234, 144], bg, reverse: true, s_curve: circle,
+                    };
+                    let actual = filters::gradient_selected(&src, 140, 86, &g, &sel, preserve);
+                    let expected = filters::gradient(&src, 140, 86, &g, &|x, y| sel.amount(x, y), preserve);
+                    assert!(actual == expected, "mask={masked}, preserve={preserve}, circle={circle}, bg={bg:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_selection_on_large_canvas_only_visits_mask_tiles() {
+    let mut sel = paint_core::selection::Selection::default();
+    sel.mask.set(29999, 29999, ONE as u16);
+    let g = Gradient {
+        from: [0.0, 0.0], to: [128.0, 0.0], circle: false,
+        fg: [255, 0, 0], bg: Some([0, 255, 0]), reverse: false, s_curve: false,
+    };
+    let result = filters::gradient_selected(&ColorMap::new(), 30000, 30000, &g, &sel, false);
+    assert_eq!(result.tiles.len(), 1);
+    assert_eq!(result.get(29999, 29999), [0, ONE as u16, 0, ONE as u16]);
 }

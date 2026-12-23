@@ -37,13 +37,15 @@ enum Op {
     /// Заменить сцену слоя 3D (обратный шаг — прежняя сцена).
     Scene { path: Vec<usize>, scene: Option<Box<crate::layer::Scene3dData>> },
     /// Заменить метки папки анимации (обратный шаг — прежние).
-    Anim { path: Vec<usize>, anim: Option<Box<crate::anim::AnimTrack>> },
+    // New cels also move the playhead. Keep both positions so later scrubbing
+    // cannot change the target of Undo or Redo. Plain track edits never seek.
+    Anim { path: Vec<usize>, anim: Option<Box<crate::anim::AnimTrack>>, seek: Option<(u32, u32)> },
     /// Заменить марионетку слоя (обратный шаг — прежняя); пиксели пересчитывает `update_puppets`.
     Puppet { path: Vec<usize>, puppet: Option<Box<crate::puppet::Puppet>> },
     /// Заменить маску слоя (обратный шаг — прежняя маска).
     Mask { path: Vec<usize>, mask: Option<crate::layer::LayerMask> },
     /// Заменить весь холст: размер, слои, выделение (для действий над холстом).
-    Canvas { width: u32, height: u32, layers: Vec<Layer>, selection: MaskMap },
+    Canvas { width: u32, height: u32, layers: Vec<Layer>, selection: MaskMap, shift: Option<(i32, i32)> },
 }
 
 /// Вид шага истории (по убыванию важности для подписи).
@@ -193,6 +195,9 @@ pub struct Document {
     /// Сколько шагов записано в историю с начала (метки автодействий).
     pushes: u64,
     history_group_depth: usize,
+    // A correction can change even the displayed background. Track this
+    // separately so history does not allocate a canvas-sized list of keys.
+    adjustment_redraw: bool,
     redo: Vec<HistoryEntry>,
 }
 
@@ -386,6 +391,7 @@ impl Document {
             undo: Vec::new(),
             pushes: 0,
             history_group_depth: 0,
+            adjustment_redraw: false,
             redo: Vec::new(),
         }
     }
@@ -407,6 +413,7 @@ impl Document {
             undo: Vec::new(),
             pushes: 0,
             history_group_depth: 0,
+            adjustment_redraw: false,
             redo: Vec::new(),
         }
     }
@@ -730,13 +737,15 @@ impl Document {
                 self.apply_op(Op::Tiles { path, tiles })
             }
             Op::Insert { path, layer } => {
-                let keys = layer_keys(&layer);
                 let (stack, at) = self.stack_mut(&path)?;
-                stack.insert(at.min(stack.len()), *layer);
+                let at = at.min(stack.len());
+                let keys = stack_change_keys(stack, at, &layer);
+                stack.insert(at, *layer);
                 Some((Op::Remove { path }, keys))
             }
-            Op::Canvas { width, height, layers, selection } => {
+            Op::Canvas { width, height, layers, selection, shift } => {
                 let back = Op::Canvas {
+                    shift: shift.map(|(x, y)| (x.saturating_neg(), y.saturating_neg())),
                     width: self.width,
                     height: self.height,
                     layers: std::mem::replace(&mut self.layers, layers),
@@ -798,11 +807,14 @@ impl Document {
                 let old = std::mem::replace(&mut self.layer_mut(&path)?.name, name);
                 Some((Op::Rename { path, name: old }, Vec::new()))
             }
-            Op::Anim { path, anim } => {
+            Op::Anim { path, anim, seek } => {
                 let layer = self.layer_mut(&path)?;
                 let old = std::mem::replace(&mut layer.anim, anim);
                 let keys = layer_keys(layer);
-                Some((Op::Anim { path, anim: old }, keys))
+                if let Some((_, target)) = seek {
+                    self.timeline.frame = target.min(self.timeline.frames.saturating_sub(1));
+                }
+                Some((Op::Anim { path, anim: old, seek: seek.map(|(a, b)| (b, a)) }, keys))
             }
             Op::Mask { path, mask } => {
                 let layer = self.layer_mut(&path)?;
@@ -828,10 +840,24 @@ impl Document {
                     return None;
                 }
                 let layer = stack.remove(at);
-                let keys = layer_keys(&layer);
+                let mut keys = stack_change_keys(stack, at, &layer);
+                // The display expands dirty tiles using the surviving styles only.
+                let removed = std::slice::from_ref(&layer);
+                if style_ring(removed) > 0 {
+                    let mut affected = keys.into_iter().collect();
+                    let tw = self.width.div_ceil(TILE as u32) as i32;
+                    let th = self.height.div_ceil(TILE as u32) as i32;
+                    collect_composite_keys(removed, tw, th, &mut affected);
+                    keys = affected.into_iter().collect();
+                }
                 Some((Op::Insert { path, layer: Box::new(layer) }, keys))
             }
         }
+    }
+
+    /// Consume the full-display invalidation from structural adjustment edits.
+    pub fn take_adjustment_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.adjustment_redraw)
     }
 
     /// Выполняет шаги по порядку; возвращает обратную запись и изменившиеся плитки.
@@ -840,6 +866,13 @@ impl Document {
         let mut keys = Vec::new();
         for op in ops {
             if let Some((inv, k)) = self.apply_op(op) {
+                self.adjustment_redraw |= match &inv {
+                    Op::Insert { layer, .. } => contains_adjustment(layer),
+                    Op::Remove { path } | Op::Visibility { path, .. } =>
+                        self.layer(path).is_some_and(contains_adjustment),
+                    Op::Canvas { layers, .. } => layers.iter().chain(&self.layers).any(contains_adjustment),
+                    _ => false,
+                };
                 // в журнал — по уже применённому шагу (его обратный — `inv`)
                 self.journal_ops(std::slice::from_ref(&inv), true);
                 back.push(inv);
@@ -878,6 +911,15 @@ impl Document {
         // обратные шаги — от последнего к первому
         let ops: Vec<Op> = tail.into_iter().rev().flat_map(|e| e.0).collect();
         self.undo.push(HistoryEntry(ops, first));
+    }
+
+    /// Pixel translation of the next standalone reframe in the requested direction.
+    pub fn history_frame_shift(&self, redo: bool) -> Option<(i32, i32)> {
+        let entry = if redo { self.redo.last() } else { self.undo.last() }?;
+        match entry.0.as_slice() {
+            [Op::Canvas { shift, .. }] => *shift,
+            _ => None,
+        }
     }
 
     /// Отменяет последнее действие; возвращает плитки, которые изменились.
@@ -920,7 +962,7 @@ impl Document {
         }
         let mut track = track.clone();
         track.rename(&layer.name, "");
-        vec![Op::Anim { path: parent.to_vec(), anim: Some(Box::new(track)) }]
+        vec![Op::Anim { path: parent.to_vec(), seek: None, anim: Some(Box::new(track)) }]
     }
 
     /// Копия слоя над ним (с отменой).
@@ -1175,7 +1217,7 @@ impl Document {
 
     /// Новый холст той же истории: размер, слои (выделение снимается).
     fn replace_canvas(&mut self, width: u32, height: u32, layers: Vec<Layer>) -> Vec<Key> {
-        self.perform(vec![Op::Canvas { width, height, layers, selection: MaskMap::new() }])
+        self.perform(vec![Op::Canvas { shift: None, width, height, layers, selection: MaskMap::new() }])
     }
 
     /// Отразить холст по горизонтали (`horizontal`) или вертикали.
@@ -1255,7 +1297,9 @@ impl Document {
             }
         }
         crop(&mut layers, w, h);
-        self.replace_canvas(width, height, layers)
+        self.perform(vec![Op::Canvas {
+            width, height, layers, selection: MaskMap::new(), shift: Some((dx, dy)),
+        }])
     }
 
     /// Новое разрешение холста: все слои пересэмплируются способом `mode`.
@@ -1324,7 +1368,7 @@ impl Document {
             }
         }
         let selection = self.selection.mask.clone();
-        let keys = self.perform(vec![Op::Canvas { width: self.width, height: self.height, layers, selection }]);
+        let keys = self.perform(vec![Op::Canvas { shift: None, width: self.width, height: self.height, layers, selection }]);
         Some((index, keys))
     }
 
@@ -1647,7 +1691,13 @@ impl Document {
 
     /// Метки папки анимации (с записью в историю); `None` — папка перестаёт быть анимацией.
     pub fn set_anim(&mut self, path: &[usize], anim: Option<crate::anim::AnimTrack>) -> Vec<Key> {
-        self.perform(vec![Op::Anim { path: path.to_vec(), anim: anim.map(Box::new) }])
+        self.perform(vec![Op::Anim { path: path.to_vec(), anim: anim.map(Box::new), seek: None }])
+    }
+
+    /// Store the new cel key and its playhead movement in the same history step.
+    pub fn set_cel_track(&mut self, path: &[usize], track: crate::anim::AnimTrack, target: u32) -> Vec<Key> {
+        let seek = Some((self.timeline.frame, target));
+        self.perform(vec![Op::Anim { path: path.to_vec(), anim: Some(Box::new(track)), seek }])
     }
 
     /// Переименовать слой; у cel папки анимации имя меняется и в метках (имя — уникальное в
@@ -1674,7 +1724,7 @@ impl Document {
             if !old.is_empty() && track.keys.values().any(|key| *key == old) {
                 let mut updated = track.clone();
                 updated.rename(&old, &name);
-                ops.push(Op::Anim { path: parent.to_vec(), anim: Some(updated) });
+                ops.push(Op::Anim { path: parent.to_vec(), seek: None, anim: Some(updated) });
             }
         }
         self.perform(ops);
@@ -1751,7 +1801,7 @@ impl Document {
             l.scene3d = None;
         }
         let selection = self.selection.mask.clone();
-        self.perform(vec![Op::Canvas { width: self.width, height: self.height, layers, selection }])
+        self.perform(vec![Op::Canvas { shift: None, width: self.width, height: self.height, layers, selection }])
     }
 
     /// «Применить стиль»: обводка, тень, свечение и наложение цвета становятся пикселями слоя
@@ -1805,7 +1855,7 @@ impl Document {
         let mut layer = Layer::new("Слой 1");
         layer.pixels = self.merged_pixels();
         let selection = self.selection.mask.clone();
-        self.perform(vec![Op::Canvas { width: self.width, height: self.height, layers: vec![layer], selection }])
+        self.perform(vec![Op::Canvas { shift: None, width: self.width, height: self.height, layers: vec![layer], selection }])
     }
 
     /// Сдвинуть только рамку выделения (Nudge в SAI при выделении) — одна запись истории.
@@ -2280,6 +2330,22 @@ impl Document {
         out
     }
 
+    /// Uniform screen tile on an opaque background. Only pointwise unmasked
+    /// corrections can contribute here, so one sample suffices at any zoom.
+    pub fn uniform_display_tile(&self, key: Key) -> Option<[u8; 4]> {
+        self.background?;
+        for layer in &self.layers {
+            if layer.children.is_some() || layer.styles.is_some() || layer.effect.is_some()
+                || layer.pixels.tiles.contains_key(&key)
+                || layer.mask.as_ref().is_some_and(|m| m.hide.tiles.contains_key(&key)) {
+                return None;
+            }
+        }
+        let mut sample = [self.background_f32()];
+        render_group(&self.layers, key, &mut sample, &self.rcx_display());
+        Some(to_rgba8(from_f32(sample[0])))
+    }
+
     /// То же сведение в готовый буфер `out` (TILE_LEN·4 байта, RGBA8) — без выделения
     /// памяти на вызов. Промежуточный f32-буфер берётся из `TILE_F32` (переиспользуется
     /// по потоку): при непрерывном мазке показ выделял по 16 КБ + 64 КБ на каждую плитку
@@ -2454,7 +2520,28 @@ pub struct Rcx {
     pub onion: Option<crate::anim::Onion>,
 }
 
-/// Есть ли в этом месте холста хоть что-то от слоя (для папки — от любого вложенного).
+fn contains_adjustment(layer: &Layer) -> bool {
+    layer.adjust.is_some() || layer.children.iter().flatten().any(contains_adjustment)
+}
+
+/// The stack excludes the inserted/removed row in both directions. Even an
+/// empty base can redirect a chain of clipped layers, including on undo.
+fn stack_change_keys(stack: &[Layer], at: usize, row: &Layer) -> Vec<Key> {
+    let mut keys = layer_keys(row);
+    if !row.clipping && stack.get(at).is_some_and(|l| l.clipping) {
+        for clip in stack[at..].iter().take_while(|l| l.clipping) {
+            keys.extend(layer_keys(clip));
+        }
+        // A clipped adjustment has no paint tiles of its own.
+        if let Some(base) = stack[..at].iter().rev().find(|l| !l.clipping) {
+            keys.extend(layer_keys(base));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    keys
+}
+
 /// Плитки слоя (у папки — всех вложенных).
 fn layer_keys(layer: &Layer) -> Vec<Key> {
     match &layer.children {
@@ -2476,6 +2563,47 @@ pub fn anim_tiles(layers: &[Layer]) -> Option<Vec<Key>> {
     }
     let mut out = std::collections::HashSet::new();
     walk(layers, &mut out).then(|| out.into_iter().collect())
+}
+
+/// Playback only: the track and onion settings have not changed. A held cel
+/// needs no work unless the set or order of its onion skins changed.
+pub fn playback_tiles(layers: &[Layer], timeline: &crate::anim::Timeline, previous: u32) -> Option<Vec<Key>> {
+    fn walk(layers: &[Layer], t: &crate::anim::Timeline, previous: u32,
+            out: &mut std::collections::HashSet<Key>) -> bool {
+        for layer in layers.iter().filter(|l| l.visible) {
+            let Some(children) = &layer.children else { continue };
+            let Some(track) = &layer.anim else {
+                if !walk(children, t, previous, out) { return false; }
+                continue;
+            };
+            // Nested tracks can change even when the outer exposure is held.
+            if children.iter().any(|c| c.children.is_some()) {
+                if !all(layer, out) { return false; }
+                continue;
+            }
+            let exposure = |frame| {
+                let (before, after) = if t.onion_on {
+                    track.neighbours(frame, t.onion.before as usize, t.onion.after as usize)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                (track.cel_at(frame), before, after)
+            };
+            let old = exposure(previous);
+            let new = exposure(t.frame);
+            if old == new { continue; }
+            for (cel, before, after) in [old, new] {
+                for name in cel.into_iter().chain(before).chain(after) {
+                    if let Some(child) = children.iter().find(|c| c.name == name) {
+                        if child.visible && !all(child, out) { return false; }
+                    }
+                }
+            }
+        }
+        true
+    }
+    let mut out = std::collections::HashSet::new();
+    (!timeline.enabled || walk(layers, timeline, previous, &mut out)).then(|| out.into_iter().collect())
 }
 
 /// Плитки рисунка слоя (с папкой — всего, что в ней): что меняется на экране, если слой
@@ -2816,6 +2944,43 @@ fn unreadable_history_does_not_partially_change_the_document() {
         assert_eq!(doc.can_redo(), redo);
         assert_eq!(doc.can_undo(), !redo);
     }
+}
+
+#[test]
+fn adjustment_redraw_survives_group_history_and_visibility() {
+    let mut doc = Document::new(192, 64);
+    let mut invert = Layer::new("invert");
+    invert.adjust = Some(crate::adjust::Adjust::Invert);
+    doc.insert_layer(&[1], Layer::folder("group", vec![invert]));
+    assert!(doc.take_adjustment_redraw());
+    assert!(!doc.take_adjustment_redraw());
+    doc.set_picked_visibility(&[doc.layers[1].uid].into_iter().collect(), false);
+    assert!(doc.take_adjustment_redraw());
+    doc.undo().unwrap();
+    assert!(doc.take_adjustment_redraw());
+    doc.delete_layer(&[1]);
+    assert!(doc.take_adjustment_redraw());
+}
+
+#[test]
+fn uniform_background_matches_full_tile_and_rejects_variable_masks() {
+    let mut doc = Document::new(192, 64);
+    let mut invert = Layer::new("invert");
+    invert.adjust = Some(crate::adjust::Adjust::Invert);
+    invert.opacity = 0.75;
+    doc.layers.push(invert);
+    doc.layers[0].pixels.set(1, 1, crate::pixel::from_rgba8([100, 20, 30, 255]));
+    assert!(doc.uniform_display_tile((0, 0)).is_none());
+    for clipped in [false, true] {
+        doc.layers[1].clipping = clipped;
+        let color = doc.uniform_display_tile((1, 0)).unwrap();
+        assert!(doc.render_tile((1, 0)).as_chunks::<4>().0.iter().all(|p| *p == color));
+    }
+    doc.new_mask(&[1]);
+    doc.layers[1].mask.as_mut().unwrap().hide.set(65, 1, 16384);
+    assert!(doc.uniform_display_tile((1, 0)).is_none());
+    doc.background = None;
+    assert!(doc.uniform_display_tile((2, 0)).is_none());
 }
 
 #[test]

@@ -90,6 +90,23 @@ fn playback_reaches_the_last_frame_after_render_backlog() {
     assert!(app.timeline.playing.is_none());
 }
 
+fn visible_frames(clip: Rect, origin: f32, cell: f32, frames: u32) -> std::ops::Range<u32> {
+    let start = ((clip.left() - origin) / cell).floor() as u32;
+    let end = ((clip.right() - origin) / cell).ceil() as u32;
+    start.min(frames)..end.min(frames)
+}
+
+#[test]
+fn scrolled_timeline_includes_partial_and_last_cells() {
+    let clip = Rect::from_min_size(Pos2::ZERO, Vec2::new(220., 80.));
+    let range = |origin| visible_frames(clip, origin, 22., 100_000);
+    assert_eq!(range(110.), 0..5);
+    assert_eq!(range(-11.), 0..11);
+    assert_eq!(range(-1_100_000.), 50_000..50_010);
+    assert_eq!(range(-2_199_989.), 99_999..100_000);
+    assert_eq!(range(-2_200_000.), 100_000..100_000);
+}
+
 const EXPORTS: [(&str, &str); 5] = [("GIF…", "gif"), ("APNG…", "png"), ("PNG-кадры…", "png"), ("Видео MP4 (ffmpeg)…", "mp4"), ("Спрайт-лист…", "png")];
 
 impl PaintApp {
@@ -154,13 +171,22 @@ impl PaintApp {
         self.timeline.show = true;
     }
 
-    /// Новый cel в текущей папке анимации — в текущий кадр.
+    /// Занятый ключ сохраняется. Явно выбранный пустой кадр можно заполнить.
     pub(crate) fn new_cel(&mut self) {
         let Some(folder) = self.current_anim_folder() else {
             self.status = tr("Сначала создайте папку анимации («Анимация → Новая папка анимации»)").to_string();
             return;
         };
         let Some(l) = self.doc.layer(&folder) else { return };
+        let Some(mut track) = l.anim.as_deref().cloned() else { return };
+        let current = self.doc.timeline.frame;
+        let target = (current..self.doc.timeline.frames).find(|f| {
+            track.keys.get(f).is_none_or(|name| *f == current && name.is_empty())
+        });
+        let Some(f) = target else {
+            self.status = tr("Нет свободного кадра. Увеличьте число кадров на таймлайне.").to_string();
+            return;
+        };
         let names: Vec<String> = l.children.as_deref().unwrap_or(&[]).iter().map(|c| c.name.clone()).collect();
         let mut n = names.len() + 1;
         while names.contains(&n.to_string()) {
@@ -173,16 +199,15 @@ impl PaintApp {
         let mut at = folder.clone();
         at.push(count);
         let mut keys = self.doc.insert_layer(&at, Layer::new(&name));
-        let f = self.doc.timeline.frame;
-        let mut track = self.doc.layer(&folder).and_then(|l| l.anim.as_deref().cloned()).unwrap_or_default();
         track.keys.insert(f, name);
-        keys.extend(self.doc.set_anim(&folder, Some(track)));
+        keys.extend(self.doc.set_cel_track(&folder, track, f));
         // новый слой и метка — одна отмена
         self.doc.squash_since(mark);
         self.doc.end_history_group();
-        self.selected = at;
+        self.timeline.playing = None;
+        self.focus_timeline_layer(at);
         self.after_structure(keys);
-        self.refresh_all();
+        self.frame_changed();
     }
 
     /// Поставить метку в кадр `f` дорожки `folder`: cel (`Some("")` — пустой кадр) или убрать (`None`).
@@ -295,8 +320,13 @@ impl PaintApp {
             self.timeline.playing = None;
         }
         if f != self.doc.timeline.frame {
+            let previous = self.doc.timeline.frame;
             self.doc.timeline.frame = f;
-            self.frame_changed();
+            match paint_core::document::playback_tiles(&self.doc.layers, &self.doc.timeline, previous) {
+                Some(keys) => self.invalidate(keys),
+                None => self.refresh_all(),
+            }
+            self.refresh_puppets();
         }
         if self.timeline.playing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.5 / fps as f64));
@@ -524,10 +554,13 @@ impl PaintApp {
             let (r0, r1) = (t.start, t.end);
             let alt = ui.input(|i| i.modifiers.alt);
             egui::ScrollArea::horizontal().show(ui, |ui| {
+                // Keep full scroll geometry but paint only intersecting cells.
+                let clip = ui.clip_rect();
+                let visible = |rect: Rect| visible_frames(clip, rect.left() + name_w, cell, frames);
                 // шкала с номерами
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(name_w + cell * frames as f32, 18.0), egui::Sense::click_and_drag());
                 let p = ui.painter();
-                for f in 0..frames {
+                for f in visible(rect) {
                     let x = rect.left() + name_w + cell * f as f32;
                     let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cell, 18.0));
                     if f == cur {
@@ -559,11 +592,20 @@ impl PaintApp {
                     // перетаскивание метки: откуда (кадр с меткой) — запоминается при начале
                     let drag_id = resp.id.with("drag_from");
                     if resp.drag_started() {
-                        let from = resp.interact_pointer_pos().and_then(|q| frame_at(q.x, rect)).filter(|f| has_key(*f));
+                        // The first drag event may already be over a different key.
+                        let from = ui.input(|i| i.pointer.press_origin())
+                            .and_then(|q| frame_at(q.x, rect)).filter(|f| has_key(*f));
                         ui.ctx().data_mut(|d| d.insert_temp(drag_id, from));
                     }
                     let from = ui.ctx().data(|d| d.get_temp::<Option<u32>>(drag_id)).flatten();
-                    let hover = resp.interact_pointer_pos().or(resp.hover_pos()).and_then(|q| frame_at(q.x, rect));
+                    // Hover motion after release can arrive in the same frame.
+                    let release = if resp.drag_stopped() {
+                        ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+                            egui::Event::PointerButton { pos, pressed: false, button: egui::PointerButton::Primary, .. } => Some(*pos),
+                            _ => None,
+                        }))
+                    } else { None };
+                    let hover = release.or_else(|| resp.interact_pointer_pos()).and_then(|q| frame_at(q.x, rect));
                     let mut drop = None;
                     if let (Some(a), true) = (from, resp.dragged() || resp.drag_stopped()) {
                         if let Some(b) = hover {
@@ -592,7 +634,7 @@ impl PaintApp {
                     let cels: Vec<String> = layer.children.as_deref().unwrap_or(&[]).iter().map(|c| c.name.clone()).collect();
                     let (rect, resp, clicked, drop, menu) = row(ui, path, &layer.name, &|f| track.keys.contains_key(&f));
                     let p = ui.painter();
-                    for f in 0..frames {
+                    for f in visible(rect) {
                         let x = rect.left() + name_w + cell * f as f32;
                         let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cell, cell)).shrink(1.0);
                         let key = track.keys.get(&f);
@@ -662,7 +704,7 @@ impl PaintApp {
                     let keyed = |f: u32| pp.pins.iter().any(|pin| pin.keys.contains_key(&f));
                     let (rect, resp, clicked, drop, menu) = row(ui, path, &layer.name, &keyed);
                     let p = ui.painter();
-                    for f in 0..frames {
+                    for f in visible(rect) {
                         let x = rect.left() + name_w + cell * f as f32;
                         let r = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cell, cell)).shrink(1.0);
                         p.rect_filled(r, 2.0, sai_ui::gray(245));
@@ -726,6 +768,9 @@ impl PaintApp {
                 None => {
                     let t = &self.doc.timeline;
                     let f = if t.frame < t.start || t.frame >= t.end { t.start } else { t.frame };
+                    // Even if the playhead stays put, switching from all layers
+                    // to a single exposure changes what is visible.
+                    settings_changed |= !t.enabled;
                     self.doc.timeline.enabled = true;
                     Some((Instant::now(), f))
                 }
@@ -870,4 +915,134 @@ fn unchanged_animation_keys_preserve_redo_and_clean_state() {
     assert!(!app.dirty);
     app.redo();
     assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().keys.get(&2).map(String::as_str), Some(""));
+}
+
+#[test]
+fn new_cel_advances_without_replacing_keys_and_restores_playhead() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.new_cel();
+    assert_eq!(app.doc.timeline.frame, 1);
+    assert_eq!(app.selected, [0, 1]);
+    app.set_frame(0);
+    app.new_cel();
+    assert_eq!(app.doc.timeline.frame, 2);
+    let track = app.doc.layers[0].anim.as_ref().unwrap();
+    for (i, name) in ["1", "2", "3"].iter().enumerate() {
+        assert_eq!(track.cel_at(i as u32), Some(*name));
+    }
+    app.undo();
+    assert_eq!(app.doc.timeline.frame, 0);
+    assert_eq!(app.selected, [0, 0]);
+    assert!(app.doc.layer(&[0, 2]).is_none());
+    app.redo();
+    assert_eq!(app.doc.timeline.frame, 2);
+    assert_eq!(app.selected, [0, 2]);
+    app.doc.timeline.frames = 3;
+    app.doc.timeline.end = 2;
+    let mark = app.doc.history_mark();
+    app.new_cel();
+    assert_eq!(app.doc.history_mark(), mark);
+    assert_eq!(app.doc.timeline.frame, 2);
+    assert!(app.doc.layer(&[0, 3]).is_none());
+}
+
+#[test]
+fn new_cel_respects_blank_keys_and_round_trips_in_sai2() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(32, 32);
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.set_key(&[0], 1, Some(String::new()));
+    app.set_frame(0);
+    app.new_cel();
+    assert_eq!(app.doc.timeline.frame, 2);
+    let path = std::env::temp_dir().join(format!("gs-new-cels-{}.sai2", std::process::id()));
+    app.save_to(path.clone());
+    let saved = paint_formats::sai2_doc::load(&path).unwrap().document;
+    std::fs::remove_file(path).unwrap();
+    let track = saved.layers[0].anim.as_ref().unwrap();
+    assert_eq!(track.cel_at(0), Some("1"));
+    assert_eq!(track.cel_at(1), None);
+    assert_eq!(track.cel_at(2), Some("2"));
+    app.set_frame(1);
+    app.new_cel();
+    assert_eq!(app.doc.timeline.frame, 1);
+    assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().cel_at(1), Some("3"));
+    app.undo();
+    assert_eq!(app.doc.layers[0].anim.as_ref().unwrap().cel_at(1), None);
+}
+
+#[test]
+fn playback_repaints_only_changed_exposures_on_8k() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc = paint_core::Document::new(7680, 4320);
+    let mut cels = Vec::new();
+    let mut track = AnimTrack::default();
+    for i in 0..64 {
+        let mut cel = Layer::new(&i.to_string());
+        cel.pixels.set(i * 64, 10, paint_core::pixel::from_rgba8([200, 0, 0, 255]));
+        track.keys.insert((i * 2) as u32, cel.name.clone());
+        cels.push(cel);
+    }
+    track.keys.insert(5, String::new());
+    let mut folder = Layer::folder("anim", cels);
+    folder.anim = Some(Box::new(track));
+    app.doc.layers = vec![folder];
+    app.doc.timeline.enabled = true;
+    app.doc.timeline.frames = 128;
+    app.doc.timeline.end = 127;
+    app.doc.timeline.fps = 1;
+    let ctx = egui::Context::default();
+    let render = |app: &PaintApp| (0..6).map(|x| app.doc.render_tile((x, 0))).collect::<Vec<_>>();
+    for onion in [false, true] {
+        app.doc.timeline.frame = 0;
+        app.doc.timeline.onion_on = onion;
+        let mut cached = render(&app);
+        for target in [1, 2, 4, 5, 6, 0] {
+            app.queue.clear();
+            app.queued.clear();
+            app.timeline.playing = Some((Instant::now(), target));
+            app.timeline_tick(&ctx);
+            assert_eq!(app.doc.timeline.frame, target);
+            if target == 1 {
+                assert!(app.queue.is_empty(), "held frame queued {} tiles", app.queue.len());
+            }
+            assert!(app.queue.len() <= if onion { 6 } else { 2 });
+            for &(x, y) in &app.queue {
+                cached[x as usize] = app.doc.render_tile((x, y));
+            }
+            assert!(cached == render(&app), "frame {target}, onion {onion}");
+        }
+    }
+}
+
+#[test]
+fn long_timeline_paints_only_viewport_cells() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.new_anim_folder();
+    app.doc.timeline.frames = 20_000;
+    app.doc.timeline.end = 19_999;
+    let ctx = egui::Context::default();
+    let mut samples = Vec::new();
+    let mut count = 0;
+    for _ in 0..8 {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 360.))),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.timeline_panel(ui));
+        });
+        samples.push(start.elapsed());
+        count = output.shapes.len();
+    }
+    samples.sort_unstable();
+    eprintln!("timeline 20k: {:?}, {count} shapes", samples[4]);
+    assert!(count < 500, "{count} shapes");
 }

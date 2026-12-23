@@ -1475,6 +1475,7 @@ PNG-кадры… = Images PNG…
 Спрайт-лист выведен: {0} = Planche de sprites exportée : {0}
 Спрайт-лист {0}×{1} слишком велик: нужно больше 2 ГБ памяти разом = La planche de sprites {0}×{1} est trop grande : il faut plus de 2 Go de mémoire d'un coup
 Новая папка анимации = Nouveau dossier d'animation
+Нет свободного кадра. Увеличьте число кадров на таймлайне. = Aucune image libre. Augmentez le nombre d’images dans la chronologie.
 Новый кадр (cel) = Nouveau cel
 Нужен ffmpeg: установите его и перезапустите программу = ffmpeg requis : installez-le et redémarrez le programme
 Окно «Таймлайн» = Fenêtre « Timeline »

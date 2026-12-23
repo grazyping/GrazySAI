@@ -295,8 +295,11 @@ impl Binding {
     }
 
     pub fn pressed(&self, i: &InputState) -> bool {
-        let m = i.modifiers;
-        i.key_pressed(self.key) && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
+        // A busy frame can contain both the shortcut and the modifier release.
+        i.events.iter().any(|event| matches!(event,
+            eframe::egui::Event::Key { key, pressed: true, modifiers: m, .. }
+                if *key == self.key && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
+        ))
     }
 }
 
@@ -309,6 +312,29 @@ pub fn defaults() -> Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_uses_modifiers_at_key_press_even_when_released_in_same_frame() {
+        use eframe::egui::{Context, Event, Modifiers, RawInput};
+        for (press, end, undo) in [
+            (Modifiers::COMMAND, Modifiers::NONE, true),
+            (Modifiers::NONE, Modifiers::COMMAND, false),
+        ] {
+            let input = RawInput {
+                modifiers: end,
+                events: [true, false].map(|pressed| Event::Key {
+                    key: Key::Z, physical_key: None, pressed, repeat: false,
+                    modifiers: if pressed { press } else { end },
+                }).to_vec(),
+                ..Default::default()
+            };
+            let ctx = Context::default();
+            let _ = ctx.run(input, |ctx| ctx.input(|i| {
+                assert_eq!(Binding::parse("Ctrl+Z").unwrap().pressed(i), undo);
+                assert_eq!(Binding::parse("Z").unwrap().pressed(i), !undo);
+            }));
+        }
+    }
 
     #[test]
     fn defaults_parse_and_round_trip() {

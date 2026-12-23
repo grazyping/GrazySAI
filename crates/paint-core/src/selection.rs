@@ -1654,6 +1654,7 @@ mod tests {
             source.set(x, y, from_rgba8(rgba));
         }
         source.set(4, 4, [100, 200, 300, 0]);
+        source.set(5, 4, [65535, 0, 50000, 65535]);
         for (dx, dy) in [
             (0, 0), (1, 0), (0, 1), (-1, -1), (12, 8), (63, 63), (64, -64), (65, -65),
         ] {
@@ -1669,6 +1670,8 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(shift_parallel(&source, None, dx, dy, source.clone()), expected);
+            assert_eq!(shift_whole_pixels_parallel(&source, dx, dy), expected);
             assert_eq!(shift_pixels(&source, &Selection::default(), dx, dy), expected, "offset {dx}, {dy}");
         }
     }

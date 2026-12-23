@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | **日本語** | [中文](README.zh.md) | [한국어](README.ko.md)
 
-**PaintTool SAI 2 をモデルにした感覚とブラシエンジンを備えた、無料の描画・アニメーションプログラム。** Windows、Linux、FreeBSD、Androidで動作し、グラフィックタブレットに対応します。`.sai2` ファイルを開き、PaintTool SAI 1 の `.sai` ファイルも読み込めます。バージョン 1.5.2。
+**PaintTool SAI 2 をモデルにした感覚とブラシエンジンを備えた、無料の描画・アニメーションプログラム。** Windows、Linux、FreeBSD、Androidで動作し、グラフィックタブレットに対応します。`.sai2` ファイルを開き、PaintTool SAI 1 の `.sai` ファイルも読み込めます。バージョン 1.5.3。
 
 ![GrazySAI：ナビゲーター、カラーホイール、レイヤー、ツールを備えた描画ウィンドウ](../screenshot.png)
 
@@ -10,9 +10,9 @@
 
 1. [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) を開き、お使いの環境に合ったファイルを選びます。
 2. パソコンではアーカイブを展開してプログラムを起動します。Android では署名済みの APK をインストールします。
-   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.2-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-android-arm64-signed.apk)
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.3-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-android-arm64-signed.apk)
    - **Windows**：`GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe`（Windows 7 と 8 には専用のファイルがあります）。
-   - **Linux**：`GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.2/GrazySAI-1.5.2-x86_64.flatpak)。
+   - **Linux**：`GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.flatpak)。
    - **FreeBSD**：`.pkg` パッケージまたはファイル。
 3. **パソコン** — 描きます。描画ファイルを開くには、ファイルをウィンドウにドラッグします。
 

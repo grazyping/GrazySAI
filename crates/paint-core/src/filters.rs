@@ -457,8 +457,32 @@ impl Gradient {
 /// Слой `src` с градиентом поверх (по всему холсту `w`×`h`, с долей выделения `sel`);
 /// `preserve` — сохранять непрозрачность слоя.
 pub fn gradient(src: &ColorMap, w: u32, h: u32, g: &Gradient, sel: &(impl Fn(i32, i32) -> u32 + Sync + ?Sized), preserve: bool) -> ColorMap {
-    use crate::tile::Tile;
-    let keys: Vec<(i32, i32)> = (0..h.div_ceil(TILE as u32) as i32).flat_map(|ty| (0..w.div_ceil(TILE as u32) as i32).map(move |tx| (tx, ty))).collect();
+    gradient_tiles(src, w, h, g, Coverage::Custom(&|x, y| sel(x, y)), preserve)
+}
+
+/// Use sparse mask tiles directly instead of looking up the mask for every pixel.
+pub fn gradient_selected(src: &ColorMap, w: u32, h: u32, g: &Gradient, sel: &crate::selection::Selection, preserve: bool) -> ColorMap {
+    let coverage = if sel.mask.tiles.is_empty() { Coverage::All } else { Coverage::Mask(&sel.mask) };
+    gradient_tiles(src, w, h, g, coverage, preserve)
+}
+
+enum Coverage<'a> {
+    All,
+    Mask(&'a crate::tile::MaskMap),
+    Custom(&'a (dyn Fn(i32, i32) -> u32 + Sync)),
+}
+
+fn gradient_tiles(src: &ColorMap, w: u32, h: u32, g: &Gradient, coverage: Coverage<'_>, preserve: bool) -> ColorMap {
+    let (nx, ny) = (w.div_ceil(TILE as u32) as i32, h.div_ceil(TILE as u32) as i32);
+    let inside = |&(x, y): &(i32, i32)| (0..nx).contains(&x) && (0..ny).contains(&y);
+    let keys: Vec<_> = if preserve {
+        src.tiles.keys().copied().filter(inside).collect()
+    } else if let Coverage::Mask(mask) = coverage {
+        mask.tiles.keys().copied().filter(inside).collect()
+    } else {
+        (0..ny).flat_map(|ty| (0..nx).map(move |tx| (tx, ty))).collect()
+    };
+    let coverage = &coverage;
     let threads = crate::threads();
     let per = keys.len().div_ceil(threads).max(1);
     let tiles: Vec<((i32, i32), Tile<Px>)> = std::thread::scope(|scope| {
@@ -469,6 +493,26 @@ pub fn gradient(src: &ColorMap, w: u32, h: u32, g: &Gradient, sel: &(impl Fn(i32
                     let mut out = Vec::new();
                     for &(tx, ty) in chunk {
                         let original = src.tiles.get(&(tx, ty));
+                        let mask = match coverage {
+                            Coverage::Mask(m) => {
+                                let Some(tile) = m.tiles.get(&(tx, ty)) else { continue };
+                                Some(tile)
+                            }
+                            _ => None,
+                        };
+                        // Opaque two-colour gradients replace the entire interior tile.
+                        // Partial edge tiles must retain pixels outside the canvas.
+                        if !preserve && matches!(coverage, Coverage::All) && g.bg.is_some()
+                            && (tx + 1) * TILE <= w as i32 && (ty + 1) * TILE <= h as i32 {
+                            let mut tile = Tile::filled(CLEAR);
+                            for (i, px) in tile.0.iter_mut().enumerate() {
+                                let (x, y) = (tx * TILE + i as i32 % TILE, ty * TILE + i as i32 / TILE);
+                                let ([r, g, b], _) = g.paint(x, y);
+                                *px = crate::pixel::from_rgba8([r, g, b, 255]);
+                            }
+                            out.push(((tx, ty), tile));
+                            continue;
+                        }
                         let mut t = original.cloned().unwrap_or_else(|| Tile::filled([0; 4]));
                         let mut any = false;
                         for (i, px) in t.0.iter_mut().enumerate() {
@@ -476,7 +520,10 @@ pub fn gradient(src: &ColorMap, w: u32, h: u32, g: &Gradient, sel: &(impl Fn(i32
                             if x >= w as i32 || y >= h as i32 {
                                 continue;
                             }
-                            let s = sel(x, y);
+                            let s = match coverage {
+                                Coverage::Custom(f) => f(x, y),
+                                _ => mask.map_or(ONE, |tile| tile.0[i] as u32),
+                            };
                             if s == 0 {
                                 continue;
                             }
@@ -497,13 +544,10 @@ pub fn gradient(src: &ColorMap, w: u32, h: u32, g: &Gradient, sel: &(impl Fn(i32
             .collect();
         jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
     });
-    // Рабочие потоки уже скопировали исходные плитки холста.
-    // Отдельно сохранить только содержимое за его границами.
+    // Keep the original tiles outside the canvas and outside the selection.
     let mut out = ColorMap { tiles: tiles.into_iter().collect() };
     for (&(tx, ty), tile) in &src.tiles {
-        if tx < 0 || ty < 0 || tx >= w.div_ceil(TILE as u32) as i32 || ty >= h.div_ceil(TILE as u32) as i32 {
-            out.tiles.insert((tx, ty), tile.clone());
-        }
+        out.tiles.entry((tx, ty)).or_insert_with(|| tile.clone());
     }
     out
 }

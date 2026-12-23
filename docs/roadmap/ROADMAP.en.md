@@ -352,7 +352,7 @@ From the tester's feedback:
 - [x] Faster filters, rotation and transform, magic wand, smudge (2–10×); canvases up to 30000×30000 in the window (big ones shown as reduced copies), up to 100000×100000 in `.sai2` and the converter; the program no longer loads the CPU while idle (1.4.2)
 - [x] Smooth left and right dragging with the Zoom tool, enabled in Options (1.4.7, #115)
 
-### 1.5 — Android and mobile interface (current version 1.5.2)
+### 1.5 — Android and mobile interface (current version 1.5.3)
 
 - [x] Android support (arm64, Android 10+): touch and pen drawing, mouse, text input, file picking via the system dialog (SAF) (1.5.0)
 - [x] Tool optimization: selection, fill, lasso, gradient, transform — several times faster (select-all up to ~20x) (1.5.0)
