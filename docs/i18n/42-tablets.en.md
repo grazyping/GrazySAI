@@ -13,7 +13,7 @@ Linux kernel news and user discussions (October 2026).
 | Windows | **Windows Ink** (system) | pressure | default; “Windows Ink” checkbox in the driver |
 | Linux, X11 and XWayland | **XInput 2** | pressure, tilt, rotation, eraser end | nothing to do |
 | Linux, native Wayland | `zwp_tablet_v2` | — | not yet: the window opens through XWayland |
-| FreeBSD | XInput 2 (as Linux) | pressure, tilt | see “Systems” in the roadmap |
+| FreeBSD | XInput 2 (as Linux) | pressure, tilt | see the “Systems” topic (43-systems.en.md) |
 
 If both Windows methods work, WinTab is used while it sends packets; otherwise Windows Ink. The
 status bar shows the source: “pen (WinTab)”, “pen (Windows Ink)”, “pen (XInput 2)” or “mouse”.

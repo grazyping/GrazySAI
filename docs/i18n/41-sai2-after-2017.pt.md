@@ -285,6 +285,6 @@ pontos baratos e frequentes vão antes da dispersão, do « Liquify » e das ré
 - Histórico (um traço — um passo) e registro de gravação do processo.
 - Simetria, modo sem costuras, estabilizador, réguas.
 - Proibido nas camadas 3D, de traço, de figuras, de texto.
-- Traduções para 9 idiomas; manual ru/en; roteiro ru/en.
+- Traduções para 9 idiomas; manual ru/en.
 - Linha na autoverificação (`--self-test`) — para verificar no Windows.
 - Salvar e ler `.gsbrush`, compatibilidade dos arquivos de pincéis antigos.

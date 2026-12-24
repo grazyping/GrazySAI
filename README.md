@@ -64,8 +64,6 @@ WinTab). A virtual pen and tablet are included for testing without hardware.
 ## Learn more
 
 - [**Manual**](docs/i18n/manual.en.md) — how to use everything above.
-- [**Roadmap**](docs/roadmap/ROADMAP.en.md) — what is done and what comes next, and the
-  [Milestones](https://github.com/grazyping/GrazySAI/milestones) tab.
 - Found a bug or want a feature? Open an [issue](https://github.com/grazyping/GrazySAI/issues).
   A short description and, if you can, the file that shows the problem help most.
 - Translations are plain text files in `crates/paint-app/lang/` (see below).

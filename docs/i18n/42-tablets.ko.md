@@ -13,7 +13,7 @@ GrazySAI가 펜을 얻는 방법과 드라이버가 필요한 것. 제조사 문
 | Windows | **Windows Ink** (시스템) | 압력 | 기본값; 드라이버의 「Windows Ink」 확인란 |
 | Linux, X11 및 XWayland | **XInput 2** | 압력, 기울기, 회전, 펜의 뒷끝 | 할 일 없음 |
 | Linux, Wayland 직접 | `zwp_tablet_v2` | — | 아직 없음: 창은 XWayland를 통해 열림 |
-| FreeBSD | XInput 2 (Linux와 동일) | 압력, 기울기 | 로드맵의 「시스템」 참조 |
+| FreeBSD | XInput 2 (Linux와 동일) | 압력, 기울기 | 「시스템」 토픽 참조 (43-systems.ko.md) |
 
 Windows의 두 방법이 모두 동작하면, 패킷이 오는 동안 WinTab을 쓰고, 없으면 Windows Ink. 상태 표시줄에
 압력의 원천이 표시됨: 「펜 (WinTab)」「펜 (Windows Ink)」「펜 (XInput 2)」 또는 「마우스」.

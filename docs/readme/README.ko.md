@@ -46,7 +46,6 @@
 ## 더 알아보기
 
 - [**사용 설명서**](../i18n/manual.ko.md)
-- [**로드맵**](../roadmap/ROADMAP.ko.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - 버그를 발견했거나 원하는 기능이 있나요? [issue](https://github.com/grazyping/GrazySAI/issues)를 열어주세요. 간단한 설명과, 가능하면 문제를 보여주는 파일이 있으면 도움이 됩니다.
 - 번역은 `crates/paint-app/lang/` 안의 평문 파일입니다(아래 참조).
 

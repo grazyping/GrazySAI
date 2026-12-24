@@ -73,7 +73,6 @@ Windows (Windows Ink, WinTab). Віртуальне перо та планшет
 ## Дізнатися більше
 
 - [**Посібник користувача**](../i18n/manual.uk.md)
-- [**Дорожня карта**](../roadmap/ROADMAP.uk.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - Знайшли помилку чи хочете функцію? Створіть [issue](https://github.com/grazyping/GrazySAI/issues).
   Найбільше допомагають короткий опис і, якщо можете, файл, що показує проблему.
 - Переклади — це звичайні текстові файли в `crates/paint-app/lang/` (див. нижче).

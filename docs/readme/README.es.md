@@ -71,7 +71,6 @@ para probar sin hardware.
 ## Obtener más información
 
 - [**Manual de usuario**](../i18n/manual.es.md)
-- [**Hoja de ruta**](../roadmap/ROADMAP.es.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - ¿Encontró un error o quiere una función? Abra un [issue](https://github.com/grazyping/GrazySAI/issues).
   Más ayudan una breve descripción y, si puede, el archivo que muestra el problema.
 - Las traducciones son archivos de texto simples en `crates/paint-app/lang/` (consulte abajo).

@@ -297,6 +297,6 @@ règles promis plus tôt :
 - Historique (un trait — une étape) et journal d'enregistrement du processus.
 - Symétrie, mode sans couture, stabilisateur, règles.
 - Interdiction sur les calques 3D, de contour, de formes, de texte.
-- Traductions en 9 langues ; manuel ru/en ; feuille de route ru/en.
+- Traductions en 9 langues ; manuel ru/en.
 - Ligne dans l'auto-vérification (`--self-test`) — pour vérifier sur Windows.
 - Enregistrement et lecture de `.gsbrush`, compatibilité des anciens fichiers de pinceaux.

@@ -13,7 +13,7 @@ documentación de los fabricantes, el kernel de Linux y las discusiones de usuar
 | Windows | **Windows Ink** (sistema) | presión | de forma predeterminada; casilla «Windows Ink» en el controlador |
 | Linux, X11 y XWayland | **XInput 2** | presión, inclinación, rotación, el extremo posterior del lápiz | nada que hacer |
 | Linux, Wayland directo | `zwp_tablet_v2` | — | aún no: la ventana se abre vía XWayland |
-| FreeBSD | XInput 2 (como Linux) | presión, inclinación | consulte «Sistemas» en la hoja de ruta |
+| FreeBSD | XInput 2 (como Linux) | presión, inclinación | consulte el tema «Sistemas» (43-systems.es.md) |
 
 Si funcionan ambos métodos de Windows, se toma WinTab mientras envíe paquetes; sin ellos — Windows Ink.
 La barra de estado muestra de dónde viene la presión: «lápiz (WinTab)», «lápiz (Windows Ink)», «lápiz

@@ -13,7 +13,7 @@ fabricantes, do kernel do Linux e das discussões de usuários (outubro de 2026)
 | Windows | **Windows Ink** (sistema) | pressão | por padrão; caixa «Windows Ink» no driver |
 | Linux, X11 e XWayland | **XInput 2** | pressão, inclinação, rotação, a extremidade traseira da caneta | nada a fazer |
 | Linux, Wayland direto | `zwp_tablet_v2` | — | ainda não: a janela abre via XWayland |
-| FreeBSD | XInput 2 (como Linux) | pressão, inclinação | veja a seção «Sistemas» da folha de caminho |
+| FreeBSD | XInput 2 (como Linux) | pressão, inclinação | veja o tema «Sistemas» (43-systems.pt.md) |
 
 Se os dois métodos do Windows funcionam, pega-se o WinTab enquanto ele envia pacotes; sem eles —
 Windows Ink. A barra de estado mostra de onde vem a pressão: «caneta (WinTab)», «caneta (Windows Ink)»,

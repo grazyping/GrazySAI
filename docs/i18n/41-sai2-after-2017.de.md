@@ -283,6 +283,6 @@ Linealen voraus:
 - Historie (ein Strich — ein Schritt) und Protokoll der Prozessaufzeichnung.
 - Symmetrie, nahtloser Modus, Stabilisator, Lineale.
 - Verbot auf 3D-, Kontur-, Figuren- und Textebenen.
-- Übersetzungen in 9 Sprachen; Handbuch ru/en; Roadmap ru/en.
+- Übersetzungen in 9 Sprachen; Handbuch ru/en.
 - Zeile in der Selbstprüfung (`--self-test`) — um unter Windows zu prüfen.
 - Speichern und Lesen von `.gsbrush`, Kompatibilität alter Pinseldateien.

@@ -46,7 +46,6 @@
 ## 詳しくは
 
 - [**ユーザーマニュアル**](../i18n/manual.ja.md)
-- [**ロードマップ**](../roadmap/ROADMAP.ja.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - バグを見つけた、または機能が欲しい？ [issue](https://github.com/grazyping/GrazySAI/issues) を開いてください。簡単な説明と、可能なら問題を示すファイルがあると助かります。
 - 翻訳は `crates/paint-app/lang/` 内のプレーンテキストファイルです（以下参照）。
 

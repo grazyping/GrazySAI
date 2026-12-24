@@ -76,7 +76,6 @@ Tablett sind für Tests ohne Hardware enthalten.
 ## Mehr erfahren
 
 - [**Benutzerhandbuch**](../i18n/manual.de.md)
-- [**Entwicklungsplan**](../roadmap/ROADMAP.de.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - Einen Fehler gefunden oder eine Funktion gewünscht? Erstellen Sie ein
   [issue](https://github.com/grazyping/GrazySAI/issues). Am meisten helfen eine
   kurze Beschreibung und, wenn möglich, die Datei, die das Problem zeigt.

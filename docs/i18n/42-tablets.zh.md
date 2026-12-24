@@ -13,7 +13,7 @@ GrazySAI 如何获取笔，以及驱动程序需要什么。根据制造商文�
 | Windows | **Windows Ink**（系统） | 压感 | 默认；驱动程序中的「Windows Ink」复选框 |
 | Linux、X11 和 XWayland | **XInput 2** | 压感、倾斜、旋转、笔尾 | 无需操作 |
 | Linux、Wayland 直连 | `zwp_tablet_v2` | — | 暂不支持：窗口通过 XWayland 打开 |
-| FreeBSD | XInput 2（同 Linux） | 压感、倾斜 | 见路线图中的「系统」一节 |
+| FreeBSD | XInput 2（同 Linux） | 压感、倾斜 | 见「系统」主题（43-systems.zh.md） |
 
 如果 Windows 的两种方式都可用，只要在发送数据包就用 WinTab；没有就用 Windows Ink。状态栏会显示
 压感来源：「笔（WinTab）」「笔（Windows Ink）」「笔（XInput 2）」或「鼠标」。

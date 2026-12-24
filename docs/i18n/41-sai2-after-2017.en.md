@@ -206,6 +206,6 @@ and Asset Manager. 13. 2026 details. 14. Binary linework — if compatible stora
 - History (one stroke — one step) and the process recording journal.
 - Symmetry, wrap-around, stabilizer, rulers.
 - Blocked on 3D, linework, shape and text layers.
-- Translations into 9 languages; manual ru/en; roadmap ru/en.
+- Translations into 9 languages; manual ru/en.
 - A self-test line (`--self-test`) so it is checked on Windows.
 - Saving and reading `.gsbrush`, old brush files still open.

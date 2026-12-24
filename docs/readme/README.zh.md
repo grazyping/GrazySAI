@@ -46,7 +46,6 @@
 ## 了解更多
 
 - [**用户手册**](../i18n/manual.zh.md)
-- [**开发路线图**](../roadmap/ROADMAP.zh.md) · [Milestones](https://github.com/grazyping/GrazySAI/milestones)
 - 发现 bug 或想要某个功能？请打开一个 [issue](https://github.com/grazyping/GrazySAI/issues)。简单的描述，以及能展示问题的文件（如果有的话），会很有帮助。
 - 翻译是 `crates/paint-app/lang/` 内的纯文本文件（见下文）。
 

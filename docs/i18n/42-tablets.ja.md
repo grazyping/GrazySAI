@@ -13,7 +13,7 @@ Linux カーネル、ユーザーの議論に基づく（2026 年 10 月）。
 | Windows | **Windows Ink**（システム） | 圧力 | デフォルト；ドライバーの「Windows Ink」チェックボックス |
 | Linux、X11 と XWayland | **XInput 2** | 圧力、傾き、回転、ペンの後端 | 何もしない |
 | Linux、Wayland 直結 | `zwp_tablet_v2` | — | まだ：ウィンドウは XWayland 経由で開く |
-| FreeBSD | XInput 2（Linux と同じ） | 圧力、傾き | ロードマップの「システム」を参照 |
+| FreeBSD | XInput 2（Linux と同じ） | 圧力、傾き | 「システム」のトピックを参照（43-systems.ja.md） |
 
 Windows の両方が動作するなら、WinTab からのパケットがある間は WinTab を使い、なければ Windows Ink。
 ステータスバーに圧力の発生源が出る：「ペン（WinTab）」「ペン（Windows Ink）」「ペン（XInput 2）」

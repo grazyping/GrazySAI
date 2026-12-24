@@ -32,9 +32,6 @@ changes[android] = re.sub(r"versionCode = (\d+)", lambda m: f"versionCode = {int
                           data.replace(f'versionName = "{old}"', f'versionName = "{version}"'), count=1)
 for file in [Path("README.md"), *Path("docs/readme").glob("README.*.md")]:
     changes[file] = re.sub(rf"(?<!\d){re.escape(old)}(?!\d)", version, file.read_text())
-for file, label in [("ROADMAP.md", "текущая версия"), ("docs/roadmap/ROADMAP.en.md", "current version")]:
-    p = Path(file)
-    changes[p] = p.read_text().replace(f"({label} {old})", f"({label} {version})")
 notes = Path("../release-notes")
 template = notes / "notes-template.md"
 draft = notes / f"notes-{version}.md"

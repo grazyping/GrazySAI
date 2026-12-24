@@ -13,7 +13,7 @@ Dokumentation der Hersteller, dem Linux-Kernel und Nutzer-Diskussionen (Oktober 
 | Windows | **Windows Ink** (System) | Druck | standardmäßig; im Treiber ein Häkchen «Windows Ink» |
 | Linux, X11 und XWayland | **XInput 2** | Druck, Neigung, Drehung, das rückwärtige Ende des Stifts | nichts zu tun |
 | Linux, Wayland direkt | `zwp_tablet_v2` | — | noch nicht: das Fenster öffnet sich über XWayland |
-| FreeBSD | XInput 2 (wie Linux) | Druck, Neigung | siehe «Systeme» im Roadmap-Abschnitt |
+| FreeBSD | XInput 2 (wie Linux) | Druck, Neigung | siehe das Thema «Systeme» (43-systems.de.md) |
 
 Wenn beide Windows-Wege funktionieren, wird WinTab genommen, solange davon Pakete kommen; ohne sie —
 Windows Ink. In der Statusleiste sieht man, woher der Druck gerade kommt: «Stift (WinTab)»,

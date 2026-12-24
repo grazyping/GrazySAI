@@ -13,7 +13,7 @@ des fabricants, le noyau Linux et les discussions d'utilisateurs (octobre 2026).
 | Windows | **Windows Ink** (système) | pression | par défaut ; case «Windows Ink» dans le pilote |
 | Linux, X11 et XWayland | **XInput 2** | pression, inclinaison, rotation, l'extrémité arrière du stylet | rien à faire |
 | Linux, Wayland direct | `zwp_tablet_v2` | — | pas encore : la fenêtre s'ouvre via XWayland |
-| FreeBSD | XInput 2 (comme Linux) | pression, inclinaison | voir «Systèmes» dans la feuille de route |
+| FreeBSD | XInput 2 (comme Linux) | pression, inclinaison | voir le thème «Systèmes» (43-systems.fr.md) |
 
 Si les deux méthodes Windows fonctionnent, WinTab est pris tant qu'il envoie des paquets ; sans eux —
 Windows Ink. La barre d'état montre d'où vient la pression : «stylet (WinTab)», «stylet (Windows Ink)»,
