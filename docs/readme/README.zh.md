@@ -2,7 +2,7 @@
 
 [English](../../README.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português](README.pt.md) | [日本語](README.ja.md) | **中文** | [한국어](README.ko.md)
 
-**一款免费绘画与动画程序，拥有以 PaintTool SAI 2 为蓝本的感觉与笔刷引擎。** 可在 Windows、Linux、FreeBSD 和 Android上运行，支持数位板。可打开 `.sai2` 文件，也能读取 PaintTool SAI 1 的 `.sai` 文件。版本 1.5.3。
+**一款免费绘画与动画程序，拥有以 PaintTool SAI 2 为蓝本的感觉与笔刷引擎。** 可在 Windows、Linux、FreeBSD 和 Android上运行，支持数位板。可打开 `.sai2` 文件，也能读取 PaintTool SAI 1 的 `.sai` 文件。版本 1.5.4。
 
 ![GrazySAI：带有导航器、色轮、图层和工具的绘画窗口](../screenshot.png)
 
@@ -10,9 +10,9 @@
 
 1. 打开 [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest)，选择适合你所用系统的文件。
 2. 在电脑上解压并运行程序。在 Android 设备上安装已签名的 APK。
-   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.3-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-android-arm64-signed.apk)
+   - **Android 10+ (ARM64)** — [`GrazySAI-1.5.4-android-arm64-signed.apk`](https://github.com/grazyping/GrazySAI/releases/download/v1.5.4/GrazySAI-1.5.4-android-arm64-signed.apk)
    - **Windows**：`GrazySAI-…-windows-x86_64.zip` → `GrazySAI.exe`（Windows 7 和 8 有专用文件）。
-   - **Linux**：`GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.3/GrazySAI-1.5.3-x86_64.flatpak)。
+   - **Linux**：`GrazySAI-…-linux-x86_64.tar.gz` → `./GrazySAI` · [AppImage](https://github.com/grazyping/GrazySAI/releases/download/v1.5.4/GrazySAI-1.5.4-x86_64.AppImage) · [Flatpak](https://github.com/grazyping/GrazySAI/releases/download/v1.5.4/GrazySAI-1.5.4-x86_64.flatpak)。
    - **FreeBSD**：`.pkg` 软件包或文件。
 3. **电脑** — 开始绘画。要打开绘画文件，请将文件拖到窗口中。
 

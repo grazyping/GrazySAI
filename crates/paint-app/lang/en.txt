@@ -106,6 +106,13 @@ PSD (со слоями) = PSD (with layers)
 Выд.К. = SelPen
 Выд.Л. = SelErs
 Трансформация = Transform
+Виды = Views
+Панели = Panels
+Интерфейс = Interface
+Новый = New
+Операции = Actions
+Маска = Mask
+Слияние = Merge
 Ближайший = Nearest Neighbor
 Билинейный = Bilinear
 Бикубический = Bicubic
@@ -406,6 +413,7 @@ S-кривая = S-Curve Gradation
 
 # Трансформация: режимы и перспектива (0.8.15)
 Версии рисунков = Drawing versions
+Восстановить работу… = Recover Work…
 Хранить до 20 копий после мазков на диске = Keep up to 20 stroke snapshots on disk
 Изменить размер = Resize
 Деформация = Deform
@@ -966,6 +974,7 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Журнал: = Log:
 (из мастерской) = (from the workshop)
 Команды: = Commands:
+Команда = Command
 Не загрузились: = Failed to load:
 ОК = OK
 Открыть папку плагинов = Open plugins folder
@@ -984,7 +993,6 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Установить плагин = Install plugin
 До = Before
 Как писать плагины (docs/36-plugins.md) = How to write plugins (docs/36-plugins.en.md)
-Команда = Command
 Новый из примера = New from example
 Ошибка — см. ниже = Error — see below
 Плагин = Plugin
@@ -1127,6 +1135,7 @@ Zip с паролем = Password-protected zip
 Окрашивание = Coloring
 Растуш. = Smudge
 Растушёвка = Smudge
+Ликсеф = Liquify
 
 # симметрия по кругу
 С отражением = Mirrored
@@ -1438,14 +1447,9 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Действие: {0} = Action: {0}
 В наборе есть действия с одинаковым именем. Измените имя. = This set contains actions with the same name. Choose a different name.
 Действие «{0}» не найдено = Action “{0}” not found
-Добавить в быстрый доступ = Add to quick access
-Добавить команду = Add command
 Имя набора: = Set name:
 Левее = Move left
-Начните вводить название команды = Start typing a command name
 Основной = Main
-Поиск команд = Command search
-Поиск команд… = Command search…
 Правее = Move right
 Пространство {0} = Workspace {0}
 Пусто: «+» добавляет любую команду = Empty: “+” adds any command

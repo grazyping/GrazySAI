@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "paint-3d"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "base64 0.22.1",
  "glam",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "paint-app"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "paint-brush"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "paint-core",
  "paint-formats",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "paint-cli"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "paint-core",
  "paint-formats",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "paint-convert"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "paint-core"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "image",
  "image-webp",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "paint-formats"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "paint-plugin"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "mlua",
  "paint-brush",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "paint-studio"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "pen-test"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "paint-core",
  "windows-sys 0.59.0",
@@ -3575,7 +3575,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtual-tablet"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "libc",
 ]

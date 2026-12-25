@@ -140,11 +140,14 @@ pub enum ToolKind {
     /// Двоичные перо и ластик выделения (SAI 2020+).
     BinSelPen,
     BinSelErs,
+    /// «Ликсеф» (#372, по образцу Krita/CSP Liquify): кисть вытесняет пиксели слоя,
+    /// а не красит — тянет картинку под курсором с плавным спадом.
+    Liquify,
 }
 
 impl ToolKind {
     /// В порядке меню SAI.
-    pub const ALL: [ToolKind; 20] = [
+    pub const ALL: [ToolKind; 21] = [
         ToolKind::Pencil,
         ToolKind::AirBrush,
         ToolKind::Brush,
@@ -165,6 +168,7 @@ impl ToolKind {
         ToolKind::BinEraser,
         ToolKind::BinSelPen,
         ToolKind::BinSelErs,
+        ToolKind::Liquify,
     ];
 
     pub fn key(self) -> &'static str {
@@ -189,6 +193,7 @@ impl ToolKind {
             ToolKind::BinEraser => "binerase",
             ToolKind::BinSelPen => "binselpen",
             ToolKind::BinSelErs => "binselers",
+            ToolKind::Liquify => "liquify",
         }
     }
 
@@ -219,6 +224,7 @@ impl ToolKind {
             ToolKind::BinEraser => "Двоичный ластик",
             ToolKind::BinSelPen => "Двоичное перо выделения",
             ToolKind::BinSelErs => "Двоичный ластик выделения",
+            ToolKind::Liquify => "Ликсеф",
         }
     }
 
@@ -303,6 +309,8 @@ impl ToolKind {
             ToolKind::BinEraser => ("Дв.ластик", "binerase", BrushParams { binary: true, erase: true, size_by_pressure: false, ..b(50.0, 1.0, 1.0) }),
             ToolKind::BinSelPen => ("Дв.Выд.К.", "binselpen", BrushParams { binary: true, size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
             ToolKind::BinSelErs => ("Дв.Выд.Л.", "binselers", BrushParams { binary: true, size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
+            // «Ликсеф» (#372): 80 px, сила = плотность × нажим, минимальный размер не нужен.
+            ToolKind::Liquify => ("Ликсеф", "liquify", BrushParams { density_by_pressure: true, ..b(80.0, 0.5, 0.9) }),
             ToolKind::Blur => (
                 "Размытие",
                 "blur",

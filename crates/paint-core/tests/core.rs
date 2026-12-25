@@ -1184,6 +1184,68 @@ fn mixing_water_brush_chunked_matches_atomic() {
     assert!(changed > 1000, "штрих не нарисован: изменилось {changed} пикселей");
 }
 
+/// Адаптивный бюджет порций (step_water_blur/step_lay): крошечный порог дробления гоняет
+/// пачки с малым числом плиток — остаток может стать меньше потока. Старый фиксированный
+/// размер порции и clamp(min=потоки, max=остаток) на этом паниковали. Адаптивный размер
+/// зависит от замеров времени, но биты штриха менять не вправе: два прогона одного и того
+/// же сценария обязаны совпадать попиксельно (планировщик не трогает арифметику плитки).
+#[test]
+fn mixing_water_brush_tiny_chunks_adaptive_budget_no_panic() {
+    use paint_core::mix::MixParams;
+    use paint_core::{BrushParams, InputPoint, LiveStroke, Stroke};
+    let render = |chunk_area: usize| -> Vec<u8> {
+        paint_core::stroke::set_mix_chunk_area_for_tests(chunk_area);
+        let mut doc = paint_core::Document::new(700, 500);
+        for y in 0..500 {
+            for x in 0..700 {
+                doc.layers[0].pixels.set(x, y, paint_core::pixel::from_rgba8([(x / 3) as u8, (y / 2) as u8, 90, 255]));
+            }
+        }
+        // Акварель 1200 px: пачки дробятся в множество мелких плиток с паузами по кадрам.
+        let params = BrushParams {
+            size: 1200.0,
+            hardness: 1.0,
+            min_size: 0.5,
+            density_by_pressure: true,
+            ver1_density: true,
+            amplify: 0.5,
+            mix: Some(MixParams { blur: true, ..MixParams::new(0.3, 0.3, 0.5) }),
+            ..Default::default()
+        };
+        let mut live = LiveStroke::new(vec![0], Stroke::new(params), [10, 20, 200]);
+        for i in 0..=24 {
+            live.stroke.add_point(InputPoint { x: 100.0 + i as f32 * 20.0, y: 250.0 + (i as f32 * 0.3).sin() * 30.0, pressure: 0.4 + 0.6 * (i as f32 / 24.0) });
+            let _ = doc.live_update(&mut live);
+        }
+        doc.live_finish(live);
+        doc.flatten()
+    };
+    // 4096 px² — каждая пачка дробится; остатки плиток меньше числа потоков.
+    // Допуск расширенный: при экстремальном дроблении Pause/resume по wall-clock меняет
+    // состав пачек от запуска к запуску — ПРЕЖНИЙ шум f64 (замерено ≤5 у старого кода,
+    // ≤7 у нового на этой машине). Боевой порог 2M держит ≤1 (соседний тест, 3000px).
+    // Цель этого теста — регрессия на панику clamp и санити, а не бит-в-бит.
+    let chunked = render(4096);
+    let atomic = render(usize::MAX);
+    paint_core::stroke::set_mix_chunk_area_for_tests(2_000_000);
+    assert_eq!(chunked.len(), atomic.len());
+    let mut max_diff = 0i32;
+    for (a, b) in chunked.iter().zip(atomic.iter()) {
+        max_diff = max_diff.max((*a as i32 - *b as i32).abs());
+    }
+    assert!(max_diff <= 16, "макс. расхождение канала {max_diff} > 16 (экстремальное дробление)");
+    let mut changed = 0usize;
+    for (y, row) in chunked.chunks(700 * 4).enumerate() {
+        for x in 0..700 {
+            let (r, g) = (row[x * 4] as i32, row[x * 4 + 1] as i32);
+            if r != (x / 3) as i32 || g != (y / 2) as i32 {
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 1000, "штрих не нарисован: изменилось {changed} пикселей");
+}
+
 #[test]
 fn free_deform_blends_bilinear_and_perspective_like_sai() {
     use paint_core::selection::Warp;

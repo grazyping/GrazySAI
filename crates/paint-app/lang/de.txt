@@ -105,6 +105,13 @@ PSD (со слоями) = PSD (mit Ebenen)
 Выд.К. = Ausw.Stift
 Выд.Л. = Ausw.Rad.
 Трансформация = Transformieren
+Виды = Ansichten
+Панели = Panels
+Интерфейс = Oberfläche
+Новый = Neu
+Операции = Aktionen
+Маска = Maske
+Слияние = Zusammenführen
 Ближайший = Nächster Nachbar
 Билинейный = Bilinear
 Бикубический = Bikubisch
@@ -405,6 +412,7 @@ S-кривая = S-Kurve
 
 # Трансформация: режимы и перспектива (0.8.15)
 Версии рисунков = Zeichnungsversionen
+Восстановить работу… = Wiederherstellen…
 Хранить до 20 копий после мазков на диске = Bis zu 20 Kopien nach Pinselstrichen speichern
 Изменить размер = Größe ändern
 Деформация = Verformen
@@ -965,6 +973,7 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Журнал: = Protokoll:
 (из мастерской) = (aus der Werkstatt)
 Команды: = Befehle:
+Команда = Befehl
 Не загрузились: = Nicht geladen:
 ОК = OK
 Открыть папку плагинов = Plugin-Ordner öffnen
@@ -983,7 +992,6 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Установить плагин = Plugin installieren
 До = Vorher
 Как писать плагины (docs/36-plugins.md) = Plugins schreiben (docs/36-plugins.en.md)
-Команда = Befehl
 Новый из примера = Neu aus Beispiel
 Ошибка — см. ниже = Fehler — siehe unten
 Плагин = Plugin
@@ -1126,6 +1134,7 @@ Zip с паролем = Zip mit Passwort
 Окрашивание = Einfärben
 Растуш. = Wischen
 Растушёвка = Wischfinger
+Ликсеф = Verflüssigen
 
 # симметрия по кругу
 С отражением = Gespiegelt
@@ -1437,14 +1446,9 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Действие: {0} = Aktion: {0}
 В наборе есть действия с одинаковым именем. Измените имя. = Dieser Satz enthält Aktionen mit demselben Namen. Wählen Sie einen anderen Namen.
 Действие «{0}» не найдено = Aktion „{0}“ nicht gefunden
-Добавить в быстрый доступ = Zum Schnellzugriff hinzufügen
-Добавить команду = Befehl hinzufügen
 Имя набора: = Name des Satzes:
 Левее = Nach links
-Начните вводить название команды = Befehlsnamen eingeben
 Основной = Haupt
-Поиск команд = Befehlssuche
-Поиск команд… = Befehlssuche…
 Правее = Nach rechts
 Пространство {0} = Arbeitsbereich {0}
 Пусто: «+» добавляет любую команду = Leer: „+“ fügt einen Befehl hinzu

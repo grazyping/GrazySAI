@@ -1613,6 +1613,14 @@ fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4
      y0 - qy - i32::from(dy.rem_euclid(TILE) != 0), x1 - qx, y1 - qy]
 }
 
+/// Штрих «Ликсефа» (#372): путь слоя, снимки плиток для отмены (первое касание за штрих),
+/// последняя точка в координатах холста.
+struct DeformStroke {
+    path: Vec<usize>,
+    originals: std::collections::HashMap<Key, Option<paint_core::tile::Tile<paint_core::pixel::Px>>>,
+    last: Option<Vec2>,
+}
+
 struct MaskStroke {
     path: Vec<usize>,
     uid: u64,
@@ -1757,10 +1765,10 @@ type MenuItem = (String, String, usize, usize);
 /// Имена файлов форм (`blotmap`), текстур (`brushtex`), щетин (`bristle`) и отпечатков (`tips`).
 type GrainNames = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
 
-/// Сетка по умолчанию — как у нового SAI 2017, плюс градиент.
+/// Сетка по умолчанию — как у нового SAI 2017, плюс градиент и «Ликсеф» (#372).
 fn brush_tools() -> Vec<BrushTool> {
     use ToolKind::*;
-    let mut out: Vec<BrushTool> = [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient].map(ToolKind::new_tool).into();
+    let mut out: Vec<BrushTool> = [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify].map(ToolKind::new_tool).into();
     // вторая группа — двоичные, как вкладка Binary в SAI 2
     for k in [Binary, PixelPen, BinEraser, BinSelPen, BinSelErs, Bucket] {
         let mut t = k.new_tool();
@@ -1933,7 +1941,7 @@ struct PaintApp {
     /// Окно «Автодействия» и его наборы.
     show_actions: bool,
     actions: actions::ActionsUi,
-    /// Поиск команд, быстрый доступ, рабочие пространства.
+    /// Быстрый доступ, рабочие пространства.
     custom: customize::CustomUi,
     /// Окно «Таймлайн» и проигрывание.
     timeline: timeline::TimelineUi,
@@ -2262,7 +2270,12 @@ struct PaintApp {
     sel_subtract: bool,
     sel_shift: Option<(Vec2, Vec2)>,
     sel_tint: std::collections::HashMap<Key, egui::TextureHandle>,
+    /// Живой предпросмотр цвета выделения во время штриха SelPen (отдельный кэш: ключи
+    /// плиток маски штриха совпадают с ключами выделения, но содержимое другое).
+    sel_stroke_tint: std::collections::HashMap<Key, egui::TextureHandle>,
     sel_stroke: Option<(Stroke, Vec<Vec2>)>,
+    /// Штрих «Ликсефа» (#372): вытеснение пикселей со снимками для отмены.
+    deform_stroke: Option<DeformStroke>,
     /// Мазок пера на слое контура: точки с нажимом (станут кривой при отрыве пера).
     line_stroke: Option<Vec<paint_core::vectorize::StrokePoint>>,
     vector_drag_uid: Option<u64>,
@@ -2309,6 +2322,12 @@ struct PaintApp {
     key_capture: Option<keys::Action>,
     stages_enabled: bool,
     stages: stages::Writer,
+    /// Активное окно «Восстановить работу» (#371): снимки штрихов в любое время.
+    recover_work: bool,
+    /// Время последнего снимка (штрихового или интервального); интервал дросселируется им.
+    last_stage_at: Option<Instant>,
+    /// Интервал автоматических снимков изменённого документа (PAINT_STAGE_SECS, по умолчанию 300 с).
+    stage_interval: std::time::Duration,
     recovery_at: Instant,
     recovery_job: Option<std::thread::JoinHandle<Vec<String>>>,
     recovery_found: VecDeque<Arc<recovery::Slot>>,
@@ -2482,8 +2501,9 @@ impl PaintApp {
             lib: library::Library::open(),
             lib_win: LibWindow::default(),
             lib_tex: HashMap::new(),
-            // PAINT_BRUSH — номер кисти в сетке при запуске (для проверок виртуальным пером)
-            brush: std::env::var("PAINT_BRUSH").ok().and_then(|v| v.parse().ok()).filter(|&i: &usize| i != 5 && i < 8).unwrap_or(0),
+            // PAINT_BRUSH — номер кисти в сетке при запуске (для проверок виртуальным пером);
+            // 5 (ластик) и 8 (градиент) исключены, 9 — «Ликсеф» (#372) разрешён для smoke-проверок.
+            brush: std::env::var("PAINT_BRUSH").ok().and_then(|v| v.parse().ok()).filter(|&i: &usize| i != 5 && (i < 8 || i == 9)).unwrap_or(0),
             hsv: [0.0, 0.0, 0.08],
             back: Color32::WHITE,
             stabilizer: paint_core::stabilizer::Level::Plain(3),
@@ -2630,7 +2650,9 @@ impl PaintApp {
             sel_subtract: false,
             sel_shift: None,
             sel_tint: Default::default(),
+            sel_stroke_tint: Default::default(),
             sel_stroke: None,
+            deform_stroke: None,
             line_stroke: None,
             vector_drag_uid: None,
             line_tool: LineTool::Pen,
@@ -2659,8 +2681,13 @@ impl PaintApp {
             keymap: keys::defaults(),
             show_keys: false,
             key_capture: None,
-            stages_enabled: false,
+            stages_enabled: true,
             stages: Default::default(),
+            recover_work: false,
+            last_stage_at: None,
+            stage_interval: std::time::Duration::from_secs(
+                std::env::var("PAINT_STAGE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
+            ),
             recovery_at: Instant::now(),
             recovery_job: None,
             recovery_found: VecDeque::new(),
@@ -3169,6 +3196,26 @@ app.open_canvas_dialog(d == "resolution")
         self.schedule_recovery(Duration::from_secs(every), settings::dir);
     }
 
+    /// Интервальные снимки изменённого документа (#371): если с последнего снимка прошло
+    /// достаточно времени и ничего не выполняется (штрих/трансформация/фильтр/перенос),
+    /// состояние уходит в тот же список снимков — его можно активно восстановить позже
+    /// («Файл → Восстановить работу»), а не только после сбоя.
+    fn tick_stages(&mut self) {
+        let Some(dir) = settings::dir().map(|d| d.join("stroke-versions")) else { return };
+        self.tick_stages_in(dir);
+    }
+
+    fn tick_stages_in(&mut self, dir: std::path::PathBuf) {
+        if !self.stages_enabled || !self.dirty || self.recovery_busy() {
+            return;
+        }
+        if self.last_stage_at.is_some_and(|t| t.elapsed() < self.stage_interval) {
+            return;
+        }
+        self.stages.submit(dir, self.file_name(), self.doc.snapshot());
+        self.last_stage_at = Some(Instant::now());
+    }
+
     fn schedule_recovery(&mut self, interval: Duration, directory: impl FnOnce() -> Option<PathBuf>) {
         if let Some(wait) = interval.checked_sub(self.recovery_at.elapsed()) {
             if let Some(ctx) = &self.ctx {
@@ -3274,6 +3321,16 @@ app.open_canvas_dialog(d == "resolution")
             // Пауза — последний шанс: запись должна завершиться до возврата в Android.
             self.wait_for_recovery();
         }
+    }
+
+    /// Метка записи списка снимков: номер, имя, прошедшее время — общая для меню
+    /// «Версии рисунков» и окна «Восстановить работу» (#371).
+    fn stage_entry_label(i: usize, path: &std::path::Path) -> String {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let seconds = path.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+        let title = name.splitn(4, '-').nth(3).unwrap_or(&name);
+        format!("#{}  {}  (−{}:{:02}:{:02})", i, title, seconds / 3600, seconds / 60 % 60, seconds % 60)
     }
 
     fn restore_stage(&mut self, path: &std::path::Path) {
@@ -4414,6 +4471,7 @@ app.open_canvas_dialog(d == "resolution")
             .collapsible(false)
             .resizable(false)
             .default_width(fit_win_w(ctx, 380.0))
+            .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
             .show_fitted(ctx, |ui| {
                 ui.label(trf("Установлена версия {0}.", &[&update::current()]));
                 let release = match &state {
@@ -4987,7 +5045,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut open = true;
         let mut changed = false;
         let mut pick_image = false;
-        egui::Window::new(tr("Водяной знак")).open(&mut open).resizable(false).show_fitted(ctx, |ui| {
+        egui::Window::new(tr("Водяной знак")).open(&mut open).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
             ui.spacing_mut().slider_width = 180.0;
             ui.checkbox(&mut self.watermark_on, tr("Добавлять при экспорте картинки и в запись процесса"));
             let wm = &mut self.watermark;
@@ -5222,7 +5280,7 @@ app.open_canvas_dialog(d == "resolution")
                 None => close_ask = true,
                 Some(c) => {
                     let title = c.menu.rsplit('/').next().unwrap_or(&c.menu).to_string();
-                    egui::Window::new(mobile_title(ctx, &title)).id(egui::Id::new(&title)).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+                    egui::Window::new(mobile_title(ctx, &title)).id(egui::Id::new(&title)).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                         ui.spacing_mut().slider_width = 180.0;
                         for (p, (_, v)) in c.params.iter().zip(values.iter_mut()) {
                             match &p.kind {
@@ -5273,7 +5331,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut install = None;
         let mut close_install = false;
         if let Some((p, path)) = &self.plugin_install {
-            egui::Window::new(tr("Установить плагин")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Установить плагин")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.heading(&p.name);
                 ui.label(format!("{} {} · {}", p.id, p.version, p.author));
                 if !p.description.is_empty() {
@@ -8103,6 +8161,7 @@ app.open_canvas_dialog(d == "resolution")
             s.mirror = self.mirror();
             let q = self.smoother.push(p);
             s.add_point(q);
+            self.sel_stroke_tint.clear();
             self.sel_stroke = Some((s, vec![Vec2::new(q.x, q.y)]));
             return;
         }
@@ -8119,6 +8178,18 @@ app.open_canvas_dialog(d == "resolution")
             } else {
                 String::from(tr("Рисовать можно на видимом обычном слое без запрета рисования — выберите его в списке справа"))
             };
+            return;
+        }
+        if !eraser_end && self.kind() == ToolKind::Liquify {
+            // «Ликсеф» (#372): вытесняем пиксели текущего слоя, а не красим — снимки
+            // для отмены собираются по ходу штриха, история пишется один раз на отпускании.
+            self.smoother = Stabilizer::with_level(self.stabilizer);
+            let q = self.smoother.push(p);
+            self.deform_stroke = Some(DeformStroke {
+                path: self.selected.clone(),
+                originals: Default::default(),
+                last: Some(Vec2::new(q.x, q.y)),
+            });
             return;
         }
         let mut params = if eraser_end {
@@ -8214,7 +8285,24 @@ app.open_canvas_dialog(d == "resolution")
                 self.thumbs.clear();
             }
         }
+        if let Some(d) = self.deform_stroke.take() {
+            // Отмена «Ликсефа»: вернуть пиксели в исходное состояние (снимки — первое
+            // касание каждой плитки за штрих).
+            if !d.originals.is_empty() {
+                let keys: Vec<Key> = d.originals.keys().copied().collect();
+                if let Some(layer) = self.doc.layer_mut(&d.path) {
+                    for (k, orig) in d.originals {
+                        match orig {
+                            Some(t) => { layer.pixels.tiles.insert(k, t); }
+                            None => { layer.pixels.tiles.remove(&k); }
+                        }
+                    }
+                }
+                self.invalidate(keys);
+            }
+        }
         self.sel_stroke = None;
+        self.sel_stroke_tint.clear();
         self.sel_subtract = false;
         self.pending_points.clear();
         self.pending_start = None;
@@ -8309,6 +8397,41 @@ app.open_canvas_dialog(d == "resolution")
             let q = self.smoother.push(p);
             s.add_point(q);
             path.push(Vec2::new(q.x, q.y));
+            return;
+        }
+        if let Some(d) = self.deform_stroke.as_mut() {
+            // «Ликсеф» (#372): дубль вытеснения — смещение ограничено радиусом, чтобы
+            // быстрый рывок не рвал картинку; сила = плотность × нажим.
+            let q = self.smoother.push(p);
+            if let Some(last) = d.last {
+                let (radius, strength, dv) = {
+                    let params = &self.brushes[self.brush].params;
+                    let radius = (params.size * 0.5).max(2.0);
+                    let mut dv = Vec2::new(q.x, q.y) - last;
+                    let len = dv.length();
+                    if len > radius * 0.5 && len > 1e-3 {
+                        dv *= radius * 0.5 / len;
+                    }
+                    (radius, params.density * q.pressure, dv)
+                };
+                d.last = Some(Vec2::new(q.x, q.y));
+                if dv.length() > 1e-3 && strength > 0.0 {
+                    let keys = match self.doc.layer_mut(&d.path) {
+                        Some(layer) => paint_core::liquify::liquify_dab(
+                            &mut layer.pixels,
+                            [q.x, q.y],
+                            [dv.x, dv.y],
+                            radius,
+                            strength,
+                            &mut d.originals,
+                        ),
+                        None => Vec::new(),
+                    };
+                    if !keys.is_empty() {
+                        self.invalidate(keys);
+                    }
+                }
+            }
             return;
         }
         if let Some(edit) = self.mask_stroke.as_mut() {
@@ -8561,12 +8684,22 @@ app.open_canvas_dialog(d == "resolution")
             self.dirty = true;
             return;
         }
+        if let Some(d) = self.deform_stroke.take() {
+            // «Ликсеф» (#372): одна запись истории на весь штрих.
+            if !d.originals.is_empty() {
+                self.doc.commit_tiles(&d.path, d.originals.into_iter().collect());
+                self.thumbs.clear();
+                self.dirty = true;
+            }
+            return;
+        }
         if let Some((mut s, _)) = self.sel_stroke.take() {
             for q in self.smoother.finish() {
                 s.add_point(q);
             }
             let mode = if std::mem::take(&mut self.sel_subtract) || self.sel_eraser() { Combine::Subtract } else { Combine::Add };
             self.apply_selection(&s.mask, mode);
+            self.sel_stroke_tint.clear();
             return;
         }
         let Some(mut live) = self.live.take() else {
@@ -8606,6 +8739,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.stages_enabled {
             if let Some(dir) = settings::dir() {
                 self.stages.submit(dir.join("stroke-versions"), self.file_name(), self.doc.snapshot());
+                self.last_stage_at = Some(Instant::now());
             }
         }
     }
@@ -10570,6 +10704,47 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Холст нельзя утащить целиком за окно: экранная габаритная коробка документа на каждой
+    /// оси оставляет пересечение с областью просмотра не меньше отступа (отзыв тестера 24.12,
+    /// issue #370 — аналог MinMargin из SAI: «холст уходит за окно, нужен отступ»). Коробка
+    /// считается по четырём углам через ViewXf — верно при повороте и зеркале вида. В режиме
+    /// wrap_around документ бесконечен, ограничивать нечего. Вызывается раз за кадр, после
+    /// всех изменений offset/zoom (панорама, колесо, мультитач), до расчёта показа.
+    fn clamp_view_offset(&mut self, rect: Rect, angle: f32, flip: bool) {
+        if self.wrap_around || rect.width() <= 10.0 || rect.height() <= 10.0 {
+            return;
+        }
+        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let short = rect.width().min(rect.height());
+        let margin = (short * 0.03).clamp(24.0, 64.0).min(short * 0.25);
+        let xf = ViewXf::new(rect, self.zoom, self.offset, angle, flip);
+        let mut mins = Pos2::new(f32::MAX, f32::MAX);
+        let mut maxs = Pos2::new(f32::MIN, f32::MIN);
+        for c in [Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)] {
+            let p = xf.to_screen(c);
+            mins = mins.min(p);
+            maxs = maxs.max(p);
+        }
+        // Needed shift: экранное смещение, чтобы коробка не вышла за [rect.min+margin, rect.max-margin].
+        let mut shift = Vec2::ZERO;
+        if maxs.x < rect.left() + margin {
+            shift.x = rect.left() + margin - maxs.x;
+        } else if mins.x > rect.right() - margin {
+            shift.x = rect.right() - margin - mins.x;
+        }
+        if maxs.y < rect.top() + margin {
+            shift.y = rect.top() + margin - maxs.y;
+        } else if mins.y > rect.bottom() - margin {
+            shift.y = rect.bottom() - margin - mins.y;
+        }
+        if shift != Vec2::ZERO {
+            self.offset -= xf.vec_to_canvas(shift);
+        }
+    }
+
     fn rotate_view(&mut self, step: f32) {
         if step == 0.0 {
             self.view_angle = 0.0;
@@ -10657,45 +10832,88 @@ app.open_canvas_dialog(d == "resolution")
     /// menu_button).
     fn menu_items(&mut self, ui: &mut egui::Ui) {
             ui.menu_button_scrolled(keys::hint(tr("Файл(F)")), |ui| {
+                // Группировка в подменю (#386): короткий верхний уровень, однотипное — вложенно.
                 ui.menu_button_scrolled(menu_icons::label("Версии рисунков"), |ui| {
                     ui.checkbox(&mut self.stages_enabled, tr("Хранить до 20 копий после мазков на диске"));
                     if let Some(dir) = settings::dir() {
                         let paths = stages::list(&dir.join("stroke-versions"));
                         if paths.is_empty() { ui.weak("—"); }
                         for (i, path) in paths.iter().enumerate() {
-                            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                            let seconds = path.metadata().and_then(|m| m.modified()).ok()
-                                .and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-                            let title = name.splitn(4, '-').nth(3).unwrap_or(&name);
-                            if ui.button(format!("#{}  {}  (−{}:{:02}:{:02})", i + 1, title, seconds / 3600, seconds / 60 % 60, seconds % 60)).clicked() {
+                            if ui.button(Self::stage_entry_label(i + 1, path)).clicked() {
                                 self.restore_stage(path);
                                 ui.close_menu();
                             }
                         }
                     }
                 });
+                if ui.add(menu_icons::button("Восстановить работу…")).clicked() {
+                    self.recover_work = true;
+                    ui.close_menu();
+                }
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
                     ui.close_menu();
                 }
-                if ui.add(menu_item("Открыть…", "Ctrl+O")).clicked() {
-                    self.ask_open();
-                    ui.close_menu();
-                }
+                ui.menu_button_scrolled(menu_icons::label("Открыть"), |ui| {
+                    if ui.add(menu_item("Открыть…", "Ctrl+O")).clicked() {
+                        self.ask_open();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
+                        self.open_viewer(file_viewer::Mode::Open);
+                        ui.close_menu();
+                    }
+                    let mut pick = None;
+                    let mut clear_recent = false;
+                    ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                        ui.menu_button_scrolled(menu_icons::label("Недавние"), |ui| {
+                            for p in &self.recent {
+                                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                                if ui.add(egui::Button::new(menu_icons::with_icon(Some(egui_phosphor::regular::FILE_IMAGE), &name))).on_hover_text(p.display().to_string()).clicked() {
+                                    pick = Some(p.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.add(menu_icons::button("Очистить список")).clicked() {
+                                clear_recent = true;
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    if clear_recent {
+                        self.recent.clear();
+                        self.save_settings();
+                    }
+                    if let Some(p) = pick {
+                        if p.exists() {
+                            self.open(p);
+                        } else {
+                            self.status = trf("Файла больше нет: {0}", &[&p.display()]);
+                            self.recent.retain(|r| *r != p);
+                        }
+                    }
+                });
+                ui.menu_button_scrolled(menu_icons::label("Сохранить"), |ui| {
+                    if ui.add(menu_item("Сохранить", "Ctrl+S")).clicked() {
+                        self.save();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_item("Сохранить как…", "Shift+Ctrl+S")).clicked() {
+                        self.ask_save_as();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_item("Сохранить с номером", "")).clicked() {
+                        self.save_numbered();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Сохранить через обозреватель…")).clicked() {
+                        self.open_viewer(file_viewer::Mode::Save);
+                        ui.close_menu();
+                    }
+                });
                 if ui.button(tr("Конвертер 3D…")).clicked() {
                     self.convert_3d.open_file(ui.ctx());
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Сохранить", "Ctrl+S")).clicked() {
-                    self.save();
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Сохранить как…", "Shift+Ctrl+S")).clicked() {
-                    self.ask_save_as();
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Сохранить с номером", "")).clicked() {
-                    self.save_numbered();
                     ui.close_menu();
                 }
                 if ui.add(menu_icons::button("Сохранить набор кистей…")).on_hover_text(tr("Все инструменты сетки — одним файлом .gsbrushes")).clicked() {
@@ -10712,14 +10930,6 @@ app.open_canvas_dialog(d == "resolution")
                 if sai_ui::menu_checkbox(ui, &mut self.always_viewer, tr("Всегда использовать обозреватель файлов")).changed() {
                     self.save_settings();
                 }
-                if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
-                    self.open_viewer(file_viewer::Mode::Open);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Сохранить через обозреватель…")).clicked() {
-                    self.open_viewer(file_viewer::Mode::Save);
-                    ui.close_menu();
-                }
                 ui.separator();
                 ui.menu_button_scrolled(menu_icons::label("Экспорт"), |ui| {
                     for (label, ext) in EXPORTS {
@@ -10732,36 +10942,6 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
-                let mut pick = None;
-                let mut clear_recent = false;
-                ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
-                    ui.menu_button_scrolled(menu_icons::label("Недавние"), |ui| {
-                        for p in &self.recent {
-                            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-                            if ui.add(egui::Button::new(menu_icons::with_icon(Some(egui_phosphor::regular::FILE_IMAGE), &name))).on_hover_text(p.display().to_string()).clicked() {
-                                pick = Some(p.clone());
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        if ui.add(menu_icons::button("Очистить список")).clicked() {
-                            clear_recent = true;
-                            ui.close_menu();
-                        }
-                    });
-                });
-                if clear_recent {
-                    self.recent.clear();
-                    self.save_settings();
-                }
-                if let Some(p) = pick {
-                    if p.exists() {
-                        self.open(p);
-                    } else {
-                        self.status = trf("Файла больше нет: {0}", &[&p.display()]);
-                        self.recent.retain(|r| *r != p);
-                    }
-                }
                 if ui.add(menu_item("Закрыть", "Ctrl+W")).clicked() {
                     self.request_close_view(self.active_view);
                     ui.close_menu();
@@ -10893,41 +11073,45 @@ app.open_canvas_dialog(d == "resolution")
                 });
             });
             ui.menu_button_scrolled(keys::hint(tr("Слой(L)")), |ui| {
-                if ui.add(menu_icons::button("Новый слой")).clicked() {
-                    self.add_layer(false);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Новый слой контура")).clicked() {
-                    self.add_linework_layer();
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Новый слой фигур")).clicked() {
-                    self.add_shape_layer();
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Новая папка")).clicked() {
-                    self.add_layer(true);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Новый слой 3D…")).on_hover_text(tr("Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид")).clicked() {
-                    let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
-                    if !self.native_dialog(files::Ask::Model3d(false), &dir) {
-                        self.status = String::from(tr("Окно выбора файла недоступно; перетащите файл модели в окно"));
+                // Группировка в подменю (#386): верхний уровень короткий — все пункты
+                // видны сразу даже на невысоком окне; однотипные операции — вложенно.
+                ui.menu_button_scrolled(menu_icons::label("Новый"), |ui| {
+                    if ui.add(menu_icons::button("Новый слой")).clicked() {
+                        self.add_layer(false);
+                        ui.close_menu();
                     }
-                    ui.close_menu();
-                }
+                    if ui.add(menu_icons::button("Новый слой контура")).clicked() {
+                        self.add_linework_layer();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Новый слой фигур")).clicked() {
+                        self.add_shape_layer();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Новая папка")).clicked() {
+                        self.add_layer(true);
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Новый слой 3D…")).on_hover_text(tr("Модель glTF (.glb, .gltf, .vrm), OBJ, FBX, PLY, STL, PMX или COLLADA: камера, поза по суставам, вид")).clicked() {
+                        let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
+                        if !self.native_dialog(files::Ask::Model3d(false), &dir) {
+                            self.status = String::from(tr("Окно выбора файла недоступно; перетащите файл модели в окно"));
+                        }
+                        ui.close_menu();
+                    }
+                    ui.menu_button_scrolled(menu_icons::label("Новый слой коррекции"), |ui| {
+                        for a in layer_style::kinds() {
+                            if ui.button(layer_style::adjust_name(&a)).clicked() {
+                                self.add_adjust_layer(a);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
                 if ui.add_enabled(self.s3d.is_some(), menu_icons::button("Окно 3D")).clicked() {
                     self.show_3d = true;
                     ui.close_menu();
                 }
-                ui.menu_button_scrolled(menu_icons::label("Новый слой коррекции"), |ui| {
-                    for a in layer_style::kinds() {
-                        if ui.button(layer_style::adjust_name(&a)).clicked() {
-                            self.add_adjust_layer(a);
-                            ui.close_menu();
-                        }
-                    }
-                });
                 if ui.add(menu_icons::button("Марионетка (Puppet)…")).clicked() {
                     self.puppet.show = true;
                     ui.close_menu();
@@ -10937,76 +11121,91 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 ui.separator();
-                for (item, key, action) in [
-                    ("Копировать слой", "", LayerAction::Duplicate),
-                    ("Удалить слой", "", LayerAction::Delete),
-                    ("Очистить слой", "Delete", LayerAction::Clear),
-                    ("Перенести на нижний", "F", LayerAction::Transfer),
-                    ("Слить с нижним", "Ctrl+E", LayerAction::Merge),
-                    ("Поднять слой", "Ctrl+[", LayerAction::Up),
-                    ("Опустить слой", "Ctrl+]", LayerAction::Down),
-                ] {
-                    if ui.add(menu_item(item, key)).clicked() {
-                        self.layer_action(action);
+                ui.menu_button_scrolled(menu_icons::label("Операции"), |ui| {
+                    for (item, key, action) in [
+                        ("Копировать слой", "", LayerAction::Duplicate),
+                        ("Удалить слой", "", LayerAction::Delete),
+                        ("Очистить слой", "Delete", LayerAction::Clear),
+                        ("Перенести на нижний", "F", LayerAction::Transfer),
+                        ("Слить с нижним", "Ctrl+E", LayerAction::Merge),
+                        ("Поднять слой", "Ctrl+[", LayerAction::Up),
+                        ("Опустить слой", "Ctrl+]", LayerAction::Down),
+                    ] {
+                        if ui.add(menu_item(item, key)).clicked() {
+                            self.layer_action(action);
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.add(menu_icons::button("Слой на передний план")).clicked() {
+                        self.layer_to_end(true);
                         ui.close_menu();
                     }
-                }
-                if ui.add(menu_icons::button("Слой на передний план")).clicked() {
-                    self.layer_to_end(true);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Слой на задний план")).clicked() {
-                    self.layer_to_end(false);
-                    ui.close_menu();
-                }
-                let mut alone = self.solo.is_some();
-                if sai_ui::menu_checkbox(ui, &mut alone, tr("Показать только этот слой")).clicked() {
-                    self.show_alone();
-                    ui.close_menu();
-                }
-                ui.separator();
-                for (item, cw) in [("Повернуть слой на 90° против часовой", false), ("Повернуть слой на 90° по часовой", true)] {
-                    if ui.add(menu_icons::button(item)).clicked() {
-                        self.layer_turn(Some(cw), None);
+                    if ui.add(menu_icons::button("Слой на задний план")).clicked() {
+                        self.layer_to_end(false);
                         ui.close_menu();
                     }
-                }
-                for (item, horizontal) in [("Отразить слой по горизонтали", true), ("Отразить слой по вертикали", false)] {
-                    if ui.add(menu_icons::button(item)).clicked() {
-                        self.layer_turn(None, Some(horizontal));
+                    let mut alone = self.solo.is_some();
+                    if sai_ui::menu_checkbox(ui, &mut alone, tr("Показать только этот слой")).clicked() {
+                        self.show_alone();
                         ui.close_menu();
                     }
-                }
-                ui.separator();
-                if ui.add_enabled(self.can_mask_command(0), menu_icons::button("Новая маска слоя")).clicked() {
-                    self.mask_command(0);
-                    ui.close_menu();
-                }
-                if ui.add_enabled(self.can_mask_command(1), menu_icons::button("Применить маску")).clicked() {
-                    self.mask_command(1);
-                    ui.close_menu();
-                }
-                if ui.add_enabled(self.can_mask_command(2), menu_icons::button("Удалить маску")).clicked() {
-                    self.mask_command(2);
-                    ui.close_menu();
-                }
+                });
+                ui.menu_button_scrolled(menu_icons::label("Трансформация"), |ui| {
+                    for (item, cw) in [("Повернуть слой на 90° против часовой", false), ("Повернуть слой на 90° по часовой", true)] {
+                        if ui.add(menu_icons::button(item)).clicked() {
+                            self.layer_turn(Some(cw), None);
+                            ui.close_menu();
+                        }
+                    }
+                    for (item, horizontal) in [("Отразить слой по горизонтали", true), ("Отразить слой по вертикали", false)] {
+                        if ui.add(menu_icons::button(item)).clicked() {
+                            self.layer_turn(None, Some(horizontal));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.menu_button_scrolled(menu_icons::label("Маска"), |ui| {
+                    if ui.add_enabled(self.can_mask_command(0), menu_icons::button("Новая маска слоя")).clicked() {
+                        self.mask_command(0);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(self.can_mask_command(1), menu_icons::button("Применить маску")).clicked() {
+                        self.mask_command(1);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(self.can_mask_command(2), menu_icons::button("Удалить маску")).clicked() {
+                        self.mask_command(2);
+                        ui.close_menu();
+                    }
+                });
                 ui.separator();
                 let raster = self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none());
                 if ui.add_enabled(raster, menu_icons::button("Раскрасить по контуру")).on_hover_text(tr("Цветные пятна текущего слоя растекаются до линий остальных видимых слоёв; результат — новый слой под текущим")).clicked() {
                     self.colorize_by_lines();
                     ui.close_menu();
                 }
-                ui.separator();
-                let is_vec = self.doc.layer(&self.selected).is_some_and(|l| l.vector.is_some() || l.scene3d.is_some());
-                if ui.add_enabled(is_vec, menu_icons::button("Растеризовать слой")).clicked() {
-                    if !self.s3d_finish() { return; }
-                    let path = self.selected.clone();
-                    let keys = self.doc.rasterize_layer(&path);
-                    self.invalidate(keys);
-                    self.thumbs.clear();
-                    self.dirty = true;
-                    ui.close_menu();
-                }
+                ui.menu_button_scrolled(menu_icons::label("Слияние"), |ui| {
+                    let is_vec = self.doc.layer(&self.selected).is_some_and(|l| l.vector.is_some() || l.scene3d.is_some());
+                    if ui.add_enabled(is_vec, menu_icons::button("Растеризовать слой")).clicked() {
+                        if !self.s3d_finish() { return; }
+                        let path = self.selected.clone();
+                        let keys = self.doc.rasterize_layer(&path);
+                        self.invalidate(keys);
+                        self.thumbs.clear();
+                        self.dirty = true;
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Слить видимые")).clicked() {
+                        self.merge_visible_layers();
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Свести всё")).clicked() {
+                        if self.canvas_op(crate::CanvasEdit::Flatten) {
+                            self.rec(actions::Step::Flatten);
+                        }
+                        ui.close_menu();
+                    }
+                });
                 let can_outline = self.outline_dialog.is_none() && !self.doc.parent_locked(&self.selected) && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
                 if ui.add_enabled(can_outline, menu_icons::button("Обводка…")).clicked() {
                     if let Some(l) = self.doc.layer(&self.selected) {
@@ -11020,16 +11219,6 @@ app.open_canvas_dialog(d == "resolution")
                     self.invalidate(keys);
                     self.thumbs.clear();
                     self.dirty = true;
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Слить видимые")).clicked() {
-                    self.merge_visible_layers();
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Свести всё")).clicked() {
-                    if self.canvas_op(crate::CanvasEdit::Flatten) {
-                        self.rec(actions::Step::Flatten);
-                    }
                     ui.close_menu();
                 }
                 ui.separator();
@@ -11268,31 +11457,25 @@ app.open_canvas_dialog(d == "resolution")
                 self.plugins_menu(ui);
             });
             ui.menu_button_scrolled(keys::hint(tr("Вид(V)")), |ui| {
-                if ui.add(menu_item("Увеличить", "Ctrl++")).clicked() {
-                    self.set_zoom(self.zoom * 1.25);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Уменьшить", "Ctrl+−")).clicked() {
-                    self.set_zoom(self.zoom / 1.25);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Масштаб 100%", "Ctrl+Alt+0")).clicked() {
-                    self.set_zoom(1.0 / self.ppp);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Вписать в окно")).clicked() {
-                    self.fit_pending = true;
-                    ui.close_menu();
-                }
-                if sai_ui::menu_checkbox(ui, &mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
-                    ui.close_menu();
-                }
-                if sai_ui::menu_checkbox(ui, &mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
-                    if self.wrap_around {
-                        self.refresh_all();
+                // Группировка в подменю (#386): короткий верхний уровень, однотипное — вложенно.
+                ui.menu_button_scrolled(menu_icons::label("Масштаб"), |ui| {
+                    if ui.add(menu_item("Увеличить", "Ctrl++")).clicked() {
+                        self.set_zoom(self.zoom * 1.25);
+                        ui.close_menu();
                     }
-                    ui.close_menu();
-                }
+                    if ui.add(menu_item("Уменьшить", "Ctrl+−")).clicked() {
+                        self.set_zoom(self.zoom / 1.25);
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_item("Масштаб 100%", "Ctrl+Alt+0")).clicked() {
+                        self.set_zoom(1.0 / self.ppp);
+                        ui.close_menu();
+                    }
+                    if ui.add(menu_icons::button("Вписать в окно")).clicked() {
+                        self.fit_pending = true;
+                        ui.close_menu();
+                    }
+                });
                 ui.separator();
                 if ui.add(menu_item("Повернуть вид против часовой", "Shift+PageUp")).clicked() {
                     self.rotate_view(-15.0);
@@ -11310,33 +11493,45 @@ app.open_canvas_dialog(d == "resolution")
                     self.rotate_view(0.0);
                     ui.close_menu();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
-                    self.new_view();
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
-                    self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
-                    ui.close_menu();
-                }
-                let many = self.views.len() > 1;
-                if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
-                    self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
-                    ui.close_menu();
-                }
-                if ui.add_enabled(many, menu_icons::button("Следующий вид")).clicked() {
-                    self.switch_view((self.active_view + 1) % self.views.len());
-                    ui.close_menu();
-                }
-                if ui.add_enabled(many, menu_icons::button("Закрыть все виды")).clicked() {
-                    self.close_all_views();
-                    ui.close_menu();
-                }
-                ui.separator();
                 let mut flip = self.view_flip;
                 if sai_ui::menu_checkbox(ui, &mut flip, tr("Зеркало вида")).on_hover_text("H").clicked() {
                     self.view_flip = flip;
                     ui.close_menu();
                 }
+                ui.separator();
+                if sai_ui::menu_checkbox(ui, &mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
+                    ui.close_menu();
+                }
+                if sai_ui::menu_checkbox(ui, &mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
+                    if self.wrap_around {
+                        self.refresh_all();
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.menu_button_scrolled(menu_icons::label("Виды"), |ui| {
+                    if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
+                        self.new_view();
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
+                        self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
+                        ui.close_menu();
+                    }
+                    let many = self.views.len() > 1;
+                    if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
+                        self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(many, menu_icons::button("Следующий вид")).clicked() {
+                        self.switch_view((self.active_view + 1) % self.views.len());
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(many, menu_icons::button("Закрыть все виды")).clicked() {
+                        self.close_all_views();
+                        ui.close_menu();
+                    }
+                });
                 // открытые холсты внизу меню, как в SAI: «1 Имя (масштаб)»
                 ui.separator();
                 let names: Vec<String> = (0..self.tabs.len())
@@ -11353,6 +11548,8 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             ui.menu_button_scrolled(keys::hint(tr("Окно(W)")), |ui| {
+                // Группировка в подменю (#386): короткий верхний уровень, панели и
+                // оформление — вложенно; «Показать»/«Отдельные панели»/«Язык» как были.
                 let has_lib = self.lib.as_ref().is_some_and(|l| !l.entries.is_empty());
                 if ui.add_enabled(has_lib, egui::Button::image_and_text(icons::image(ui.ctx(), "brush"), tr("Библиотека кистей…"))).on_disabled_hover_text(tr("Библиотека пуста: перетащите в окно файлы кистей (.sut, .kpp, .bundle, .abr, .gbr, .gih, .gsbrush) или папку с ними")).clicked() {
                     self.lib_win.open = true;
@@ -11362,19 +11559,19 @@ app.open_canvas_dialog(d == "resolution")
                     self.show_actions = true;
                     ui.close_menu();
                 }
-                if ui.add(menu_icons::button("Поиск команд…")).clicked() {
-                    self.custom.palette = Some((String::new(), 0, false));
-                    ui.close_menu();
-                }
-                if sai_ui::menu_checkbox(ui, &mut self.custom.show_quick, tr("Быстрый доступ")).changed() {
-                    self.save_settings();
-                    ui.close_menu();
-                }
                 self.workspace_menu(ui);
                 if ui.add(menu_icons::button("Менеджер ресурсов…")).clicked() {
                     self.assets = Some(AssetsWindow::default());
                     ui.close_menu();
                 }
+                if ui.add(menu_icons::button("Опорная картинка…")).on_hover_text(tr("Или перетащите картинку в окно с Ctrl")).clicked() {
+                    let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
+                    if !self.native_dialog(files::Ask::Reference, &dir) {
+                        self.status = String::from(tr("Перетащите картинку в окно с Ctrl"));
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
                 ui.menu_button_scrolled(menu_icons::label("Показать"), |ui| {
                     for (i, name) in SHOW_NAMES.iter().enumerate() {
                         if sai_ui::menu_checkbox(ui, &mut self.win.show[i], tr(name)).changed() {
@@ -11399,6 +11596,91 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
+                ui.menu_button_scrolled(menu_icons::label("Панели"), |ui| {
+                    if sai_ui::menu_checkbox(ui, &mut self.custom.show_quick, tr("Быстрый доступ")).changed() {
+                        self.save_settings();
+                        ui.close_menu();
+                    }
+                    if sai_ui::menu_checkbox(ui, &mut self.show_history, tr("История")).clicked() {
+                        ui.close_menu();
+                    }
+                    let w = &mut self.win;
+                    let sides = sai_ui::menu_checkbox(ui, &mut w.tools_right, tr("Панель цвета и инструментов справа")).changed() | sai_ui::menu_checkbox(ui, &mut w.layers_right, tr("Панель навигатора и слоёв справа")).changed();
+                    // у стыкуемых панелей сторона — в дереве вкладок: собрать его заново
+                    if sides && w.dock {
+                        self.dock = dock::default_layout(w.tools_right, w.layers_right);
+                        self.dock_windows.clear();
+                    }
+                    sai_ui::menu_checkbox(ui, &mut w.dock, tr("Стыкуемые панели")).on_hover_text(tr("Панель можно схватить за вкладку, оторвать в окно и пристыковать к любому краю"));
+                    if w.dock && ui.button(tr("Сбросить раскладку панелей")).clicked() {
+                        self.dock = dock::default_layout(w.tools_right, w.layers_right);
+                        self.dock_windows.clear();
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Checkbox::new(&mut w.fullscreen, tr("Полный экран"))).on_hover_text("F11, Shift+Tab").changed() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(w.fullscreen));
+                    }
+                    let mut shown = !w.panels_hidden;
+                    if sai_ui::menu_checkbox(ui, &mut shown, tr("Показывать все панели")).on_hover_text("Tab").changed() {
+                        w.panels_hidden = !shown;
+                    }
+                });
+                ui.separator();
+                ui.menu_button_scrolled(menu_icons::label("Интерфейс"), |ui| {
+                    if sai_ui::menu_checkbox(ui, &mut self.dark_theme, tr("Тёмная тема")).changed() {
+                        sai_ui::set_dark(self.dark_theme);
+                        sai_ui::apply_style(ui.ctx());
+                        self.save_settings();
+                    }
+                    let mut on = keys::hints();
+                    if ui
+                        .checkbox(&mut on, tr("Показывать быстрые клавиши"))
+                        .on_hover_text(tr("Клавиши в пунктах меню и во всплывающих подсказках"))
+                        .changed()
+                    {
+                        keys::set_hints(on);
+                        self.save_settings();
+                    }
+                    // как меню Window в SAI 2017
+                    let w = &mut self.win;
+                    ui.menu_button_scrolled(menu_icons::label("Шрифт меню и окон"), |ui| {
+                        for size in [12.0, 13.0, 14.0, 16.0, 18.0] {
+                            if ui.selectable_value(&mut w.menu_size, size, format!("{size} pt")).clicked() {
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button_scrolled(menu_icons::label("Масштаб интерфейса"), |ui| {
+                        for z in [1.0_f32, 1.25, 1.5, 2.0] {
+                            if sai_ui::menu_radio(ui, (w.ui_scale - z).abs() < 0.01, format!("{:.0}%", z * 100.0)).clicked() {
+                                w.ui_scale = z;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button_scrolled(menu_icons::label("Режим ползунков HSV"), |ui| {
+                        for (m, name) in [(2u8, "HSV"), (1, "HSL"), (0, "V-HSV")] {
+                            if sai_ui::menu_radio(ui, w.hsv_mode == m, tr(name)).clicked() {
+                                w.hsv_mode = m;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button_scrolled(menu_icons::label("Размер образцов"), |ui| {
+                        for (m, name) in [(0u8, "Маленький"), (1, "Средний"), (2, "Большой")] {
+                            if sai_ui::menu_radio(ui, w.swatch_size == m, tr(name)).clicked() {
+                                w.swatch_size = m;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
+                    sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
+                    sai_ui::menu_checkbox(ui, &mut self.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
+                    sai_ui::menu_checkbox(ui, &mut w.size_numbers, tr("Список размеров — только числа"));
+                    sai_ui::menu_checkbox(ui, &mut w.size_list_top, tr("Список размеров — над настройками кисти"));
+                });
+                ui.separator();
                 ui.menu_button_scrolled(menu_icons::label("Язык (Language)"), |ui| {
                     for (code, native, _) in i18n::LANGS {
                         if sai_ui::menu_radio(ui, i18n::code() == code, native).clicked() {
@@ -11410,94 +11692,10 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
-                ui.separator();
-                let mut on = keys::hints();
-                if ui
-                    .checkbox(&mut on, tr("Показывать быстрые клавиши"))
-                    .on_hover_text(tr("Клавиши в пунктах меню и во всплывающих подсказках"))
-                    .changed()
-                {
-                    keys::set_hints(on);
-                    self.save_settings();
-                }
-                ui.separator();
-                if sai_ui::menu_checkbox(ui, &mut self.show_history, tr("История")).clicked() {
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Опорная картинка…")).on_hover_text(tr("Или перетащите картинку в окно с Ctrl")).clicked() {
-                    let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
-                    if !self.native_dialog(files::Ask::Reference, &dir) {
-                        self.status = String::from(tr("Перетащите картинку в окно с Ctrl"));
-                    }
-                    ui.close_menu();
-                }
-                if sai_ui::menu_checkbox(ui, &mut self.dark_theme, tr("Тёмная тема")).changed() {
-                    sai_ui::set_dark(self.dark_theme);
-                    sai_ui::apply_style(ui.ctx());
-                    self.save_settings();
-                }
-                // как меню Window в SAI 2017
-                let w = &mut self.win;
-                ui.menu_button_scrolled(menu_icons::label("Шрифт меню и окон"), |ui| {
-                    for size in [12.0, 13.0, 14.0, 16.0, 18.0] {
-                        if ui.selectable_value(&mut w.menu_size, size, format!("{size} pt")).clicked() {
-                            ui.close_menu();
-                        }
-                    }
-                });
-                ui.menu_button_scrolled(menu_icons::label("Масштаб интерфейса"), |ui| {
-                    for z in [1.0_f32, 1.25, 1.5, 2.0] {
-                        if sai_ui::menu_radio(ui, (w.ui_scale - z).abs() < 0.01, format!("{:.0}%", z * 100.0)).clicked() {
-                            w.ui_scale = z;
-                            ui.close_menu();
-                        }
-                    }
-                });
                 if ui.add(menu_icons::button("Быстрые клавиши…")).clicked() {
                     self.show_keys = true;
                     ui.close_menu();
                 }
-                ui.menu_button_scrolled(menu_icons::label("Режим ползунков HSV"), |ui| {
-                    for (m, name) in [(2u8, "HSV"), (1, "HSL"), (0, "V-HSV")] {
-                        if sai_ui::menu_radio(ui, w.hsv_mode == m, tr(name)).clicked() {
-                            w.hsv_mode = m;
-                            ui.close_menu();
-                        }
-                    }
-                });
-                ui.menu_button_scrolled(menu_icons::label("Размер образцов"), |ui| {
-                    for (m, name) in [(0u8, "Маленький"), (1, "Средний"), (2, "Большой")] {
-                        if sai_ui::menu_radio(ui, w.swatch_size == m, tr(name)).clicked() {
-                            w.swatch_size = m;
-                            ui.close_menu();
-                        }
-                    }
-                });
-                let sides = sai_ui::menu_checkbox(ui, &mut w.tools_right, tr("Панель цвета и инструментов справа")).changed() | sai_ui::menu_checkbox(ui, &mut w.layers_right, tr("Панель навигатора и слоёв справа")).changed();
-                // у стыкуемых панелей сторона — в дереве вкладок: собрать его заново
-                if sides && w.dock {
-                    self.dock = dock::default_layout(w.tools_right, w.layers_right);
-                    self.dock_windows.clear();
-                }
-                sai_ui::menu_checkbox(ui, &mut w.dock, tr("Стыкуемые панели")).on_hover_text(tr("Панель можно схватить за вкладку, оторвать в окно и пристыковать к любому краю"));
-                if w.dock && ui.button(tr("Сбросить раскладку панелей")).clicked() {
-                    self.dock = dock::default_layout(w.tools_right, w.layers_right);
-                    self.dock_windows.clear();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.add(egui::Checkbox::new(&mut w.fullscreen, tr("Полный экран"))).on_hover_text("F11, Shift+Tab").changed() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(w.fullscreen));
-                }
-                let mut shown = !w.panels_hidden;
-                if sai_ui::menu_checkbox(ui, &mut shown, tr("Показывать все панели")).on_hover_text("Tab").changed() {
-                    w.panels_hidden = !shown;
-                }
-                sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
-                sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
-                sai_ui::menu_checkbox(ui, &mut self.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
-                sai_ui::menu_checkbox(ui, &mut w.size_numbers, tr("Список размеров — только числа"));
-                sai_ui::menu_checkbox(ui, &mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
             ui.menu_button_scrolled(keys::hint(tr("Помощь(H)")), |ui| {
                 if running_as_sosai() {
@@ -14896,8 +15094,16 @@ app.open_canvas_dialog(d == "resolution")
             }
         } else if self.tool == Tool::Zoom {
             if self.opts.scrubby_zoom && self.input_view == self.drawing_view {
-                if response.drag_started() {
-                    // Include movement before the drag threshold is reached.
+                // Якорь ставим на нажатии, а не после порога drag: egui 0.29 считает жест
+                // «перетаскиванием» лишь после 6 px от точки нажатия (max_click_dist), и
+                // зум до этого момента молчал, а на первом кадре перескока прыгал сразу на
+                // exp(6/160)≈1.038 — «pop» в начале каждого повторного перетаскивания
+                // (отзыв тестера 24.12, issue #368). Теперь зум следует за указателем
+                // непрерывно с кадра нажатия. is_none() — чтобы не перезахватывать якорь
+                // посреди жеста (перехват записал бы уже изменённый зум как start_zoom).
+                if self.zoom_drag_anchor.is_none()
+                    && ((pressed && response.hovered()) || response.drag_started())
+                {
                     let origin = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
                     self.zoom_drag_anchor = origin.map(|pos| {
                         let view = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
@@ -14905,7 +15111,7 @@ app.open_canvas_dialog(d == "resolution")
                         (pos, self.zoom, point, screen)
                     });
                 }
-                if response.dragged() || released {
+                if ui.input(|i| i.pointer.primary_down()) || released {
                     if let (Some((anchor, start_zoom, canvas_anchor, fixed)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
                         let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
                         if zoom != self.zoom {
@@ -15177,6 +15383,8 @@ app.open_canvas_dialog(d == "resolution")
                 stats.borrow_mut().render += started.elapsed().as_secs_f32() * 1000.0;
             }
         }
+        // Отступ вокруг холста (#370): не даём утащить документ целиком за окно — до показа.
+        self.clamp_view_offset(rect, vang, vflip);
         // Показ: только плитки, попавшие в окно.
         let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
         if !self.wrap_around {
@@ -15439,6 +15647,36 @@ app.open_canvas_dialog(d == "resolution")
                 mesh.add_triangle(0,2,3);
                 painter.add(egui::Shape::mesh(mesh));
             }
+            // Живой предпросмотр цвета выделения во время штриха SelPen (issue #367):
+            // как в SAI — выделение проступает цветом по мере рисования, а не только
+            // после отпускания. Отдельный кэш: ключи плиток маски штриха совпадают с
+            // ключами выделения. В режиме вычитания предпросмотром остаётся красная
+            // полоса ниже — разницу масок по кадрам не считаем.
+            if let Some((s, _)) = &self.sel_stroke {
+                if !(self.sel_subtract || self.sel_eraser()) {
+                    for (&(x, y), tile) in &s.mask.tiles {
+                        let origin = Vec2::new((x * TILE) as f32, (y * TILE) as f32);
+                        let uv = [Vec2::ZERO, Vec2::X, Vec2::splat(1.0), Vec2::Y];
+                        let quad = uv.map(|v| xf.to_screen(origin + v * TILE as f32));
+                        if !rect.intersects(Rect::from_points(&quad)) { continue; }
+                        let texture = self.sel_stroke_tint.entry((x, y)).or_insert_with(|| {
+                            let pixels = tile.0.iter().map(|&value| {
+                                let alpha = (value as u32 * 108 / paint_core::pixel::ONE).min(108) as u8;
+                                Color32::from_rgba_unmultiplied(60, 110, 230, alpha)
+                            }).collect();
+                            let image = egui::ColorImage { size: [TILE as usize; 2], pixels };
+                            ui.ctx().load_texture("selection stroke mask", image, egui::TextureOptions::NEAREST)
+                        });
+                        let mut mesh = egui::Mesh::with_texture(texture.id());
+                        for (pos, uv) in quad.into_iter().zip(uv) {
+                            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv.to_pos2(), color: Color32::WHITE });
+                        }
+                        mesh.add_triangle(0,1,2);
+                        mesh.add_triangle(0,2,3);
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
+                }
+            }
         } else if self.show_selection && !self.sel_outline.is_empty() {
             let phase = (self.started.elapsed().as_millis() / 300).is_multiple_of(2);
             let (a, b) = if phase { (Color32::BLACK, Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
@@ -15494,15 +15732,19 @@ app.open_canvas_dialog(d == "resolution")
             };
             self.draw_straight_preview(&painter.with_clip_rect(clip), to_screen);
         }
-        // Мазок пера или ластика выделения — полупрозрачная полоса по пути.
+        // Мазок пера или ластика выделения — полупрозрачная полоса по пути. В режиме
+        // добавления его сменил живой цветной предпросмотр маски штриха (выше); полоса
+        // остаётся для вычитания, где разницу масок по кадрам не считаем.
         if let Some((s, path)) = &self.sel_stroke {
-            let width = (s.params.size * self.zoom).max(1.0);
-            let color = if self.sel_subtract || self.sel_eraser() { Color32::from_rgba_unmultiplied(220, 60, 60, 110) } else { Color32::from_rgba_unmultiplied(60, 110, 230, 110) };
-            let pts: Vec<Pos2> = path.iter().map(|p| to_screen(p.x, p.y)).collect();
-            if pts.len() == 1 {
-                painter.circle_filled(pts[0], width / 2.0, color);
-            } else {
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(width, color)));
+            if self.sel_subtract || self.sel_eraser() {
+                let width = (s.params.size * self.zoom).max(1.0);
+                let color = Color32::from_rgba_unmultiplied(220, 60, 60, 110);
+                let pts: Vec<Pos2> = path.iter().map(|p| to_screen(p.x, p.y)).collect();
+                if pts.len() == 1 {
+                    painter.circle_filled(pts[0], width / 2.0, color);
+                } else {
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(width, color)));
+                }
             }
         }
         // Мазок пера на слое контура — тонкая линия по пути, пока перо не поднято.
@@ -15740,10 +15982,36 @@ impl PaintApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        // Активное восстановление (#371): снимки штрихов и интервалы в любое время,
+        // единое центрирование по безопасной области (#369).
+        if self.recover_work {
+            let mut restore: Option<std::path::PathBuf> = None;
+            egui::Window::new(tr("Восстановить работу…"))
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
+                .open(&mut self.recover_work)
+                .collapsible(false).resizable(false)
+                .show_fitted(ctx, |ui| {
+                    let paths = settings::dir()
+                        .map(|d| stages::list(&d.join("stroke-versions")))
+                        .unwrap_or_default();
+                    if paths.is_empty() {
+                        ui.weak("—");
+                    }
+                    for (i, path) in paths.iter().enumerate() {
+                        if ui.button(Self::stage_entry_label(i + 1, path)).clicked() {
+                            restore = Some(path.clone());
+                        }
+                    }
+                });
+            if let Some(p) = restore {
+                self.restore_stage(&p);
+                self.recover_work = false;
+            }
+        }
         if self.show_keys {
             let mut open = true;
             let mut reset = false;
-            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).default_height(480.0).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).default_height(480.0).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(tr("Нажмите на клавишу действия, затем новое сочетание (Esc — отмена)."));
                 ui.horizontal(|ui| {
                     ui.label(tr("Поиск:"));
@@ -15792,7 +16060,7 @@ impl PaintApp {
         let mut answer = None;
         if let Some(slot) = self.recovery_found.front() {
             let original = &slot.original;
-            egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(tr("Прошлый сеанс закончился без сохранения."));
                 if !original.is_empty() {
                     ui.label(trf("Файл: {0}", &[&original]));
@@ -15842,7 +16110,7 @@ impl PaintApp {
                 _ => self.file_name(),
             };
             let mut choice = None;
-            egui::Window::new(tr("Закрыть холст")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Закрыть холст")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 confirmation_details(ui, trf("В «{0}» есть несохранённые изменения.", &[&name]));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(tr("Закрыть без сохранения")).clicked() {
@@ -15866,7 +16134,7 @@ impl PaintApp {
         let mut bg_done = None;
         if let Some(c) = self.bg_color_edit.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Цвет фона холста")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Цвет фона холста")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 let mut col = Color32::from_rgb(c[0], c[1], c[2]);
                 if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
                     *c = [col.r(), col.g(), col.b()];
@@ -15894,7 +16162,7 @@ impl PaintApp {
         let mut lp_done = None;
         if let Some((_, _, name)) = self.layer_props.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Свойства слоя")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Свойства слоя")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("Имя слоя:"));
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
@@ -15923,7 +16191,7 @@ impl PaintApp {
         let mut start_capture = false;
         if let Some((_, name, extra, key)) = self.tool_props.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Свойства инструмента")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Свойства инструмента")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 egui::Grid::new("toolprops").num_columns(2).show(ui, |ui| {
                     ui.label(tr("Имя:"));
                     ui.add(egui::TextEdit::singleline(name).char_limit(16).desired_width(140.0));
@@ -15983,7 +16251,7 @@ impl PaintApp {
         let mut outline_finish = None;
         if let Some(d) = self.outline_dialog.as_mut() {
             let mut open = true;
-            egui::Window::new(tr("Обводка")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Обводка")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 let before = (d.width, d.position, d.canvas_edges, d.preview);
                 ui.horizontal(|ui| {
                     ui.label(tr("Ширина:"));
@@ -16026,6 +16294,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .show_fitted(ctx, |ui| {
                     let before = (d.n, d.preview);
                     ui.horizontal(|ui| {
@@ -16061,7 +16330,7 @@ impl PaintApp {
         if let Some(f) = self.filter.as_mut() {
             let title = filter_title(f.kind);
             let mut open = true;
-            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 let before = (f.hs, f.bc, f.radius, f.preview, f.amount, f.threshold, (f.width_px, f.thicken, f.dust_size, f.dust_mode));
                 let mut ch = false;
                 egui::Grid::new("filter").num_columns(2).show(ui, |ui| {
@@ -16487,13 +16756,6 @@ impl PaintApp {
                 self.update_filter(ctx);
             }
         }
-        let dialog_center = if self.show_new || self.canvas_dialog.is_some() {
-            let safe = safe_ui_rect(ctx);
-            let view = self.view.intersect(safe);
-            if view.is_positive() { view.center() } else { safe.center() }
-        } else {
-            Pos2::ZERO
-        };
         let mut apply = false;
         let mut close = false;
         if self.canvas_dialog.as_ref().is_some_and(|d| !d.resample) && (self.nav.is_none() || !self.nav_dirty.is_empty()) {
@@ -16504,7 +16766,7 @@ impl PaintApp {
             let (w, h) = (self.doc.width, self.doc.height);
             let mut open = true;
             egui::Window::new(if d.resample { tr("Разрешение холста") } else { tr("Размер холста") })
-                .pivot(egui::Align2::CENTER_CENTER).default_pos(dialog_center)
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -16605,6 +16867,7 @@ impl PaintApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .show_fitted(ctx, |ui| {
                     ui.label(tr("Путь к файлу .sai2 (или перетащите файл в окно):"));
                     ui.add(egui::TextEdit::singleline(&mut self.open_path).desired_width(420.0));
@@ -16625,6 +16888,7 @@ impl PaintApp {
             let message = self.settings_error.borrow().clone().unwrap_or_default();
             let mut open = true;
             egui::Window::new(tr("Настройки")).id(egui::Id::new("settings_write_error"))
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut open).collapsible(false).default_width(fit_win_w(ctx, 420.0)).show_fitted(ctx, |ui| {
                     // Keep the retry button outside the scrollable path on small screens.
                     egui::ScrollArea::vertical().max_height(safe_ui_rect(ctx).height() * 0.45).show(ui, |ui| {
@@ -16640,7 +16904,7 @@ impl PaintApp {
         self.library_window(ctx);
         if self.ask_gray {
             let mut choice = None;
-            egui::Window::new(tr("Оттенки серого")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Оттенки серого")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(tr("Все слои холста станут серыми. Цвет вернёт только отмена (Ctrl+Z)."));
                 ui.horizontal(|ui| {
                     if ui.button(tr("Перевести")).clicked() {
@@ -16667,7 +16931,7 @@ impl PaintApp {
         if self.show_new {
             let mut open = true;
             egui::Window::new(tr("Новый холст"))
-                .pivot(egui::Align2::CENTER_CENTER).default_pos(dialog_center)
+                .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -16761,7 +17025,7 @@ impl PaintApp {
         }
         if let Some((_, path)) = &self.confirm_write {
             let mut answer = None;
-            egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Сохранить")).id(egui::Id::new("confirm_write")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.add(egui::Label::new(tr("Такой файл уже есть — он будет заменён.")).wrap());
                 confirmation_details(ui, files::display_path(path));
                 ui.horizontal_wrapped(|ui| {
@@ -16779,7 +17043,7 @@ impl PaintApp {
         }
         if let Some(owner) = self.show_save_as {
             let mut open = true;
-            egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(tr("Путь к файлу .sai2:"));
                 ui.add(egui::TextEdit::singleline(&mut self.save_path).desired_width(460.0));
                 if self.had_vectors {
@@ -16807,7 +17071,7 @@ impl PaintApp {
         }
         if self.show_about {
             let mut open = true;
-            egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("О программе")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
                 // Метка сборки (время + коммит) ставится в build.rs — меняется при каждой
                 // пересборке, поэтому видно, что стоит новый APK, а не старая сборка с тем же 1.5.0.
@@ -17246,7 +17510,7 @@ impl PaintApp {
         let phone = layout_class(ctx) == LayoutClass::Phone;
         let screen_h = if phone { safe_ui_rect(ctx).height() } else { ctx.screen_rect().height() };
         let scroll_h = (screen_h - 150.0).max(96.0);
-        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
+        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
@@ -17413,6 +17677,9 @@ impl PaintApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.exit_ask = true;
             } else {
+                // Дождаться фонового писателя: при выходе процесса Slot::Drop не выполнится,
+                // и файлы закрытых вкладок/слотов останутся (ложные предложения восстановления).
+                self.wait_for_recovery();
                 self.exit_ok = true;
             }
         }
@@ -17456,6 +17723,9 @@ impl PaintApp {
             self.exit_ask = true;
             return;
         }
+        // Дождаться фонового писателя: при выходе процесса Slot::Drop не выполнится,
+        // и файлы закрытых вкладок/слотов останутся (ложные предложения восстановления).
+        self.wait_for_recovery();
         self.exit_ok = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -17488,7 +17758,7 @@ impl PaintApp {
     fn exit_window(&mut self, ctx: &egui::Context) {
         let names = self.exit_names();
         let mut choice = None;
-        egui::Window::new(tr("Выход")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
+        egui::Window::new(tr("Выход")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
             // Reserve room for the actions even in landscape with a long error path.
             let details_height = (safe_ui_rect(ctx).height() * 0.45).min(240.0);
             egui::ScrollArea::vertical().max_height(details_height).show(ui, |ui| {
@@ -17529,6 +17799,9 @@ impl PaintApp {
             }
             Some(1) => {
                 self.exit_ask = false;
+                // Дождаться фонового писателя: при выходе процесса Slot::Drop не выполнится,
+                // и файлы закрытых вкладок/слотов останутся (ложные предложения восстановления).
+                self.wait_for_recovery();
                 self.exit_ok = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -17895,6 +18168,22 @@ impl eframe::App for PaintApp {
         let finished = vp.finished();
         for smp in samples {
             let pos = ViewXf::new(self.view, self.zoom, self.offset, self.view_angle, self.view_flip).to_screen(Vec2::new(smp.x, smp.y));
+            match smp.phase {
+                // Колесо: точка ставит якорь зума, само событие — прокрутка (замеры #382).
+                virtual_pen::Phase::Wheel => {
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                    raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, smp.delta), modifiers: egui::Modifiers::NONE });
+                    continue;
+                }
+                // Средняя кнопка: панорама холста перетаскиванием (замеры #382).
+                virtual_pen::Phase::MDown | virtual_pen::Phase::MMove | virtual_pen::Phase::MUp => {
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                    let pressed = smp.phase != virtual_pen::Phase::MUp;
+                    raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE });
+                    continue;
+                }
+                _ => {}
+            }
             if let Ok(mut st) = self.pen.lock() {
                 // обратный конец пера сообщает источник пера, как драйвер на Linux
                 if smp.eraser {
@@ -17910,6 +18199,8 @@ impl eframe::App for PaintApp {
                 virtual_pen::Phase::Down => (egui::TouchPhase::Start, Some(true)),
                 virtual_pen::Phase::Move => (egui::TouchPhase::Move, None),
                 virtual_pen::Phase::Up => (egui::TouchPhase::End, Some(false)),
+                // Колесо и средняя кнопка обработаны выше (continue) — до пера не доходят.
+                _ => unreachable!("wheel/middle phases are handled above"),
             };
             raw.events.push(egui::Event::PointerMoved(pos));
             raw.events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(0), phase, pos, force: Some(smp.pressure) });
@@ -17919,6 +18210,10 @@ impl eframe::App for PaintApp {
         }
         if finished {
             self.virtual_done += 1;
+            if self.virtual_done == 1 {
+                // Итог сценария: у кадров колеса/панорамы штриха для отчёта нет (#382).
+                self.report_frames();
+            }
             if self.virtual_done == 20 {
                 self.status = String::from(tr("Виртуальное перо: сценарий закончен"));
                 if let Ok(out) = std::env::var("PAINT_VIRTUAL_PEN_OUT") {
@@ -17985,7 +18280,13 @@ impl eframe::App for PaintApp {
             sai_ui::apply_style(ctx);
         }
         self.ppp = ctx.pixels_per_point();
-        let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| FrameTimer(s, Instant::now()));
+        // Замеры кадров: штрих, деформация, колесо-зум, панорама средней кнопкой, рука —
+        // всё, что двигает вид или пиксели (замеры больших холстов, issue #117 / ROADMAP #382).
+        let measuring = self.live.is_some()
+            || self.deform_stroke.is_some()
+            || self.tool == Tool::Hand
+            || ctx.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.middle_down());
+        let _frame_timer = self.frame_stats.clone().filter(|_| measuring).map(|s| FrameTimer(s, Instant::now()));
         self.ctx = Some(ctx.clone());
         #[cfg(target_os = "android")]
         PAUSE_APP.with(|slot| slot.set(self as *mut PaintApp));
@@ -18015,6 +18316,7 @@ impl eframe::App for PaintApp {
         self.s3d_sync();
         self.s3d_tick(ctx);
         self.autosave();
+        self.tick_stages();
         if let Some(e) = self.dyn_error.as_ref().and_then(|e| e.borrow_mut().take()) {
             self.status = trf("Ошибка плагина «{0}»: {1}", &[&tr("Динамика"), &e.lines().next().unwrap_or("")]);
             self.plugin_log.push(e);
@@ -18150,9 +18452,6 @@ impl eframe::App for PaintApp {
         let copy = hit(A::Copy) || (ev_copy && is_default(A::Copy, "Ctrl+C"));
         let cut = hit(A::Cut) || (ev_cut && is_default(A::Cut, "Ctrl+X"));
         if !typing && self.live.is_none() {
-            if hit(A::Commands) {
-                self.custom.palette = Some((String::new(), 0, false));
-            }
             if hit(A::QuickPalette) {
                 self.popup_at = Some(ctx.input(|i| i.pointer.hover_pos().unwrap_or(self.view.center())));
                 self.popup_frame = ctx.cumulative_pass_nr();
@@ -20891,12 +21190,55 @@ mod input_tests {
         assert!(app.zoom_drag_anchor.is_none());
     }
 
+    /// #368: scrub-зум должен реагировать на указатель с кадра нажатия, а не ждать порога
+    /// drag egui (6 px от точки нажатия) — иначе в начале каждого перетаскивания возникает
+    /// «pop»: скачок exp(6/160) одним кадром. Тест ловит мёртвую зону и рваный рост.
     #[test]
-    fn canvas_windows_start_at_the_workspace_center() {
+    fn scrub_zoom_follows_pointer_without_dead_zone() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.tool = Tool::Zoom;
+        app.opts.scrubby_zoom = true;
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.offset = Vec2::ZERO;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 780.));
+        let frame = |app: &mut PaintApp, events| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let start = Pos2::new(500., 390.);
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![button(start, true)]);
+        // 4 px — меньше порога клика/драга egui (6 px): старый код этот сдвиг игнорировал.
+        frame(&mut app, vec![egui::Event::PointerMoved(start + Vec2::new(4., 0.))]);
+        let zoom_small = app.zoom;
+        assert!(zoom_small > 1.005, "зум не отреагировал на сдвиг 4 px (мёртвая зона): {zoom_small}");
+        frame(&mut app, vec![egui::Event::PointerMoved(start + Vec2::new(80., 0.))]);
+        let zoom_big = app.zoom;
+        // Ожидаемое отношение ≈ exp(76/160) ≈ 1.61 — плавное продолжение, без скачка одним кадром.
+        let ratio = zoom_big / zoom_small;
+        assert!(ratio > 1.3 && ratio < 2.0, "неплавный рост зума: {zoom_small} -> {zoom_big}");
+    }
+
+    /// Диалоги холста стартуют по центру экрана/безопасной области, а не центра вида:
+    /// при сдвинутом виде (панели) центрирование по вида «уводило» окно вправо (отзыв
+    /// тестера 24.12, issue #369). Раньше (#288) окна просто не были в левом верхнем
+    /// углу — центрирование по безопасной области это требование тоже сохраняет;
+    /// перенос окна пользователем остаётся возможным (pivot+default_pos, не anchor).
+    #[test]
+    fn canvas_windows_start_at_the_screen_center() {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new(None, pen::new_feed());
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1913., 1049.));
+        // Вид намеренно смещён (как с открытыми панелями) — диалоги не должны его слушать.
         app.view = Rect::from_min_max(Pos2::new(20., 60.), Pos2::new(1400., 980.));
+        let expected = screen.center();
         for (n, title) in ["Новый холст", "Размер холста", "Разрешение холста"].iter().enumerate() {
             app.show_new = n == 0;
             if n > 0 { app.open_canvas_dialog(n == 2); }
@@ -20905,7 +21247,209 @@ mod input_tests {
                 let _ = ctx.run(raw, |ctx| app.dialogs(ctx));
             }
             let window = ctx.memory(|m| m.area_rect(egui::Id::new(tr(title)))).unwrap();
-            assert!(window.center().distance(app.view.center()) <= 2., "{title}: {window:?}");
+            assert!(window.center().distance(expected) <= 2., "{title}: {window:?}");
+        }
+    }
+
+    /// #370: холст нельзя утащить целиком за окно — экранная коробка документа на каждой оси
+    /// оставляет пересечение с просмотром не меньше отступа (аналог MinMargin из SAI).
+    #[test]
+    fn clamp_view_offset_tethers_canvas_inside_window() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = paint_core::Document::new(1000, 800);
+        app.zoom = 1.0;
+        app.wrap_around = false;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let margin = (1080.0f32 * 0.03).clamp(24.0f32, 64.0);
+        let box_of = |app: &PaintApp, angle: f32| {
+            let xf = ViewXf::new(rect, app.zoom, app.offset, angle, false);
+            let pts = [Vec2::ZERO, Vec2::new(1000., 0.), Vec2::new(1000., 800.), Vec2::new(0., 800.)]
+                .map(|c| xf.to_screen(c));
+            (
+                pts.iter().map(|p| p.x).fold(f32::MAX, f32::min),
+                pts.iter().map(|p| p.x).fold(f32::MIN, f32::max),
+                pts.iter().map(|p| p.y).fold(f32::MAX, f32::min),
+                pts.iter().map(|p| p.y).fold(f32::MIN, f32::max),
+            )
+        };
+        // 1) Документ целиком за левым-верхним краем — clamp должен притянуть обратно.
+        app.offset = Vec2::new(2000., 2000.);
+        app.clamp_view_offset(rect, 0.0, false);
+        let (min_x, max_x, min_y, max_y) = box_of(&app, 0.0);
+        assert!(max_x >= margin - 0.5 && min_x <= 1920. - margin + 0.5, "x tether: [{min_x}, {max_x}]");
+        assert!(max_y >= margin - 0.5 && min_y <= 1080. - margin + 0.5, "y tether: [{min_y}, {max_y}]");
+        // 2) Нормальное положение (документ меньше вида, по центру) — clamp не трогает offset.
+        app.offset = Vec2::new((1000. - 1920.) / 2., (800. - 1080.) / 2.);
+        let before = app.offset;
+        app.clamp_view_offset(rect, 0.0, false);
+        assert_eq!(app.offset, before, "центрированное положение не должно сдвигаться");
+        // 3) Поворот 45° — коробка по четырём углам, удержание работает и по диагонали.
+        app.offset = Vec2::new(2500., -2500.);
+        app.clamp_view_offset(rect, 45f32.to_radians(), false);
+        let (min_x, max_x, min_y, max_y) = box_of(&app, 45f32.to_radians());
+        assert!(max_x >= margin - 0.5 && min_x <= 1920. - margin + 0.5, "rotated x: [{min_x}, {max_x}]");
+        assert!(max_y >= margin - 0.5 && min_y <= 1080. - margin + 0.5, "rotated y: [{min_y}, {max_y}]");
+        // 4) wrap_around — документ бесконечен, clamp ничего не делает.
+        app.wrap_around = true;
+        app.offset = Vec2::new(-5000., -5000.);
+        let before = app.offset;
+        app.clamp_view_offset(rect, 0.0, false);
+        assert_eq!(app.offset, before, "wrap_around не ограничивается");
+    }
+
+    /// #367: живой предпросмотр цвета выделения во время штриха SelPen — плитки маски
+    /// штриха тонируются (кэш sel_stroke_tint) уже во время рисования, после отпускания
+    /// кэш очищается, а выделение применяется к документу (как в SAI).
+    #[test]
+    fn selpen_live_tint_preview_during_stroke() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.tool = Tool::Brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::SelPen).unwrap();
+        app.doc = Document::new(200, 200);
+        app.selected = vec![0];
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 500.));
+        let frame = |app: &mut PaintApp, events| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let start = Pos2::new(100., 100.);
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![button(start, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(start + Vec2::new(30., 0.))]);
+        frame(&mut app, vec![egui::Event::PointerMoved(start + Vec2::new(60., 0.))]);
+        assert!(app.sel_stroke.is_some(), "штрих должен идти");
+        assert!(!app.sel_stroke_tint.is_empty(), "живой тон должен появляться во время штриха");
+        assert!(app.doc.selection.is_empty(), "до отпускания выделение не применено");
+        frame(&mut app, vec![button(start + Vec2::new(60., 0.), false)]);
+        assert!(app.sel_stroke.is_none());
+        assert!(app.sel_stroke_tint.is_empty(), "кэш очищается после отпускания");
+        assert!(!app.doc.selection.is_empty(), "выделение применено после отпускания");
+    }
+
+    /// #371: снимки после штрихов включены по умолчанию (always-on автосохранение, как
+    /// просил тестер); интервальные снимки дросселируются last_stage_at; чистый документ
+    /// и занятой жест (трансформация/фильтр) снимков не дают.
+    #[test]
+    fn recover_work_always_on_and_interval_stages() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        assert!(app.stages_enabled, "снимки штрихов включены по умолчанию");
+        let dir = std::env::temp_dir().join(format!("gs-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.doc = Document::new(64, 64);
+        app.selected = vec![0];
+        app.dirty = false;
+        app.tick_stages_in(dir.clone());
+        assert!(stages::list(&dir).is_empty(), "чистый документ — снимков нет");
+        app.dirty = true;
+        app.tick_stages_in(dir.clone());
+        for _ in 0..200 {
+            if !app.stages.busy() { break; }
+            app.stages.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(stages::list(&dir).len(), 1, "интервальный снимок записан");
+        app.tick_stages_in(dir.clone());
+        for _ in 0..200 {
+            if !app.stages.busy() { break; }
+            app.stages.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(stages::list(&dir).len(), 1, "интервал дросселируется last_stage_at");
+        app.stage_interval = std::time::Duration::ZERO;
+        app.tick_stages_in(dir.clone());
+        for _ in 0..200 {
+            if !app.stages.busy() { break; }
+            app.stages.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(stages::list(&dir).len(), 2, "нулевой интервал — снимок на каждом тике");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #371: активное окно «Восстановить работу» открывается по центру безопасной
+    /// области (единое правило размещения #369) и показывает список снимков.
+    #[test]
+    fn recover_work_dialog_opens_centered() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.recover_work = true;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for _ in 0..2 {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| app.dialogs(ctx));
+        }
+        let win = ctx.memory(|m| m.area_rect(egui::Id::new(tr("Восстановить работу…"))));
+        let win = win.expect("окно должно быть открыто");
+        assert!(win.center().distance(screen.center()) <= 2., "единое центрирование (#369): {win:?}");
+    }
+
+    /// #372: «Ликсеф» — штрих вытесняет пиксели слоя и пишет одну запись истории;
+    /// отмена (Esc/жест) возвращает пиксели в исходное состояние.
+    #[test]
+    fn liquify_stroke_deforms_and_cancel_restores() {
+        use paint_core::pixel::from_rgba8;
+        use paint_core::tile::Tile;
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 256);
+        app.selected = vec![0];
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).expect("Ликсеф в сетке по умолчанию");
+        for k in [(0, 0), (1, 0)] {
+            app.doc.layers[0].pixels.tiles.insert(k, Tile::filled(from_rgba8([255, 0, 0, 255])));
+        }
+        let before = app.doc.layers[0].pixels.clone();
+        let point = |x: f32, y: f32| InputPoint { x, y, pressure: 1.0 };
+        app.begin_stroke(point(48.0, 32.0), false);
+        assert!(app.deform_stroke.is_some(), "штрих деформации начался");
+        app.continue_stroke(point(96.0, 32.0));
+        app.continue_stroke(point(144.0, 32.0));
+        assert_ne!(app.doc.layers[0].pixels, before, "пиксели смещаются во время штриха");
+        app.end_stroke();
+        assert!(app.deform_stroke.is_none());
+        assert!(app.dirty, "документ грязный после коммита");
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers[0].pixels, before, "одна отмена возвращает пиксели");
+        // Отмена посреди штриха возвращает пиксели без записи истории.
+        let before2 = app.doc.layers[0].pixels.clone();
+        app.begin_stroke(point(48.0, 32.0), false);
+        app.continue_stroke(point(120.0, 32.0));
+        assert_ne!(app.doc.layers[0].pixels, before2);
+        app.cancel_palette_stroke();
+        assert!(app.deform_stroke.is_none());
+        assert_eq!(app.doc.layers[0].pixels, before2, "отмена возвращает пиксели");
+    }
+
+    /// #386: после перестройки меню верхние меню открываются и строят содержимое
+    /// без паник — клик-свип по меню-бару (каждое попадание в кнопку открывает
+    /// меню и исполняет его содержимое; Escape сбрасывает состояние).
+    #[test]
+    fn restructured_menus_open_without_panic() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        i18n::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut frame = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("menu").show(ctx, |ui| app.menu_bar(ui));
+            });
+        };
+        for x in (8..900).step_by(24) {
+            let pos = Pos2::new(x as f32, 14.0);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+            }]);
+            frame(vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default(),
+            }]);
+            frame(vec![egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers: Default::default(), physical_key: Some(egui::Key::Escape), repeat: false }]);
+            frame(vec![egui::Event::Key { key: egui::Key::Escape, pressed: false, modifiers: Default::default(), physical_key: Some(egui::Key::Escape), repeat: false }]);
         }
     }
 

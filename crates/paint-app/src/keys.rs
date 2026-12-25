@@ -125,14 +125,13 @@ pub enum Action {
     Density100,
     Picker,
     ZoomTool,
-    Commands,
     QuickPalette,
     QuickAccess,
 }
 
 /// Действие, имя для настроек, подпись в окне, клавиша по умолчанию.
 /// Пустая клавиша — по умолчанию не назначена (в SAI её нет).
-pub const ALL: [(Action, &str, &str, &str); 98] = [
+pub const ALL: [(Action, &str, &str, &str); 97] = [
     (Action::Undo, "undo", "Отменить", "Ctrl+Z"),
     (Action::Redo, "redo", "Повторить", "Ctrl+Y"),
     (Action::Open, "open", "Открыть", "Ctrl+O"),
@@ -229,7 +228,6 @@ pub const ALL: [(Action, &str, &str, &str); 98] = [
     (Action::Density100, "density_100", "Плотность кисти 100", ""),
     (Action::Picker, "picker", "Пипетка", ""),
     (Action::ZoomTool, "zoom_tool", "Масштаб (инструмент)", ""),
-    (Action::Commands, "commands", "Поиск команд", "Ctrl+Shift+P"),
     (Action::QuickPalette, "quick_palette", "Быстрая палитра", ""),
     (Action::QuickAccess, "quick_access", "Быстрый доступ", ""),
 ];

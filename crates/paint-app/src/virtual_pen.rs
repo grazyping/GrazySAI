@@ -17,6 +17,13 @@ pub enum Phase {
     Down,
     Move,
     Up,
+    /// Колесо мыши: фаза `wheel:<линий>` — знаковое смещение в `Sample::delta`
+    /// (замеры масштабирования на больших холстах, issue #117 / ROADMAP #382).
+    Wheel,
+    /// Средняя кнопка: `mdown`/`mmove`/`mup` — перетаскивание холста (панорама).
+    MDown,
+    MMove,
+    MUp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +35,8 @@ pub struct Sample {
     pub pressure: f32,
     pub phase: Phase,
     pub eraser: bool,
+    /// Смещение колеса (знаковое, в линиях) — только для `Phase::Wheel`.
+    pub delta: f32,
 }
 
 pub struct VirtualPen {
@@ -77,18 +86,23 @@ fn load_csv(path: &str) -> Result<Vec<Sample>, Box<dyn std::error::Error>> {
         if f.len() < 5 {
             continue;
         }
-        let phase = match f[4] {
-            "down" => Phase::Down,
-            "up" => Phase::Up,
-            _ => Phase::Move,
+        let (phase, pressure, delta) = match f[4] {
+            "down" => (Phase::Down, f[3].parse::<f32>()?.clamp(0.0, 1.0), 0.0),
+            "up" => (Phase::Up, f[3].parse::<f32>()?.clamp(0.0, 1.0), 0.0),
+            "mdown" => (Phase::MDown, 0.0, 0.0),
+            "mmove" => (Phase::MMove, 0.0, 0.0),
+            "mup" => (Phase::MUp, 0.0, 0.0),
+            p if p.starts_with("wheel:") => (Phase::Wheel, 0.0, p["wheel:".len()..].parse()?),
+            _ => (Phase::Move, f[3].parse::<f32>()?.clamp(0.0, 1.0), 0.0),
         };
         out.push(Sample {
             t: Duration::from_secs_f64(f[0].parse::<f64>()? / 1000.0),
             x: f[1].parse()?,
             y: f[2].parse()?,
-            pressure: f[3].parse::<f32>()?.clamp(0.0, 1.0),
+            pressure,
             phase,
             eraser: f.get(5).is_some_and(|v| *v == "1" || *v == "eraser"),
+            delta,
         });
     }
     Ok(out)
@@ -109,7 +123,7 @@ fn demo() -> Vec<Sample> {
             } else {
                 Phase::Move
             };
-            out.push(Sample { t: Duration::from_secs_f64(t), x, y, pressure: p, phase, eraser });
+            out.push(Sample { t: Duration::from_secs_f64(t), x, y, pressure: p, phase, eraser, delta: 0.0 });
             t += 0.008; // 125 точек в секунду, как у планшетов
         }
         t += 0.25;
@@ -130,4 +144,29 @@ fn demo() -> Vec<Sample> {
     // 5. Обратный конец пера стирает поперёк первой волны
     stroke(&mut out, 60, &|u| (320.0, 60.0 + u * 140.0, 0.8), true);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #382: CSV понимает колесо (`wheel:<линий>`) и среднюю кнопку (панорама).
+    #[test]
+    fn csv_parses_wheel_and_middle_phases() {
+        let dir = std::env::temp_dir().join(format!("vp-csv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("s.csv");
+        std::fs::write(&path, "t_ms,x,y,pressure,phase\n0,10,20,1,down\n10,30,40,0,wheel:-120\n20,50,60,0,wheel:120\n30,70,80,0,mdown\n40,90,100,0,mmove\n50,110,120,0,mup\n").unwrap();
+        let s = load_csv(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[0].phase, Phase::Down);
+        assert_eq!(s[1].phase, Phase::Wheel);
+        assert_eq!(s[1].delta, -120.0);
+        assert_eq!(s[2].phase, Phase::Wheel);
+        assert_eq!(s[2].delta, 120.0);
+        assert_eq!(s[3].phase, Phase::MDown);
+        assert_eq!(s[4].phase, Phase::MMove);
+        assert_eq!(s[5].phase, Phase::MUp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

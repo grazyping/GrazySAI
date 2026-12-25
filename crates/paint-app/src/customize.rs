@@ -5,10 +5,10 @@
 use crate::FittedWindow as _;
 use crate::actions::FILTERS;
 use crate::i18n::{tr, trf};
-use crate::{fit_win_size, filter_title, keys, menu_icons, FilterKind, MenuScrollExt, PaintApp};
+use crate::{filter_title, keys, menu_icons, FilterKind, MenuScrollExt, PaintApp};
 use eframe::egui;
 
-/// Команда для поиска и быстрого доступа.
+/// Команда для быстрого доступа.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Key(keys::Action),
@@ -85,13 +85,11 @@ pub struct CustomUi {
     pub quick: Vec<QuickSet>,
     pub quick_set: usize,
     pub show_quick: bool,
-    /// Поиск команд: строка, выбранная строка, добавлять ли в быстрый доступ.
-    pub palette: Option<(String, usize, bool)>,
     /// Рабочие пространства: имя и раскладка.
     pub workspaces: Vec<(String, String)>,
     /// Имя для «Сохранить рабочее пространство…».
     pub ws_name: Option<String>,
-    /// Команда клавиш, выбранная в поиске: сработает в следующем кадре, как нажатие.
+    /// Команда клавиши: сработает в следующем кадре, как нажатие (запуск из быстрого доступа).
     pub forced: Option<keys::Action>,
 }
 
@@ -102,7 +100,6 @@ impl Default for CustomUi {
             quick: vec![QuickSet { name: tr("Основной").to_string(), cmds: ids.iter().map(|s| s.to_string()).collect() }],
             quick_set: 0,
             show_quick: false,
-            palette: None,
             workspaces: Vec::new(),
             ws_name: None,
             forced: None,
@@ -192,18 +189,6 @@ impl PaintApp {
             self.actions.sets = crate::actions::load();
             self.actions.loaded = true;
         }
-    }
-
-    fn all_commands(&mut self) -> Vec<Cmd> {
-        self.ensure_actions_loaded();
-        let mut v: Vec<Cmd> = keys::ALL.iter().map(|x| Cmd::Key(x.0)).collect();
-        v.extend(FILTERS.iter().map(|k| Cmd::Filter(*k)));
-        v.extend((0..crate::layer_style::kinds().len()).map(Cmd::Adjust));
-        v.extend((0..WINDOWS.len() as u8).map(Cmd::Window));
-        for s in &self.actions.sets {
-            v.extend(s.actions.iter().map(|a| Cmd::Auto(s.name.clone(), a.name.clone())));
-        }
-        v
     }
 
     pub(crate) fn run_cmd(&mut self, c: &Cmd) {
@@ -396,80 +381,7 @@ impl PaintApp {
                 self.custom.ws_name = Some(name);
             }
         }
-        self.palette_window(ctx);
         self.quick_window(ctx);
-    }
-
-    fn palette_window(&mut self, ctx: &egui::Context) {
-        let Some((mut q, mut sel, add)) = self.custom.palette.take() else { return };
-        let all = self.all_commands();
-        let mut run: Option<Cmd> = None;
-        let mut close = false;
-        let title = if add { tr("Добавить в быстрый доступ") } else { tr("Поиск команд") };
-        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size(fit_win_size(ctx, 420.0, 360.0)).show_fitted(ctx, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Начните вводить название команды")).desired_width(400.0));
-            r.request_focus();
-            if r.changed() {
-                sel = 0;
-            }
-            let query = q.to_lowercase();
-            let words: Vec<_> = query.split_whitespace().collect();
-            let found: Vec<_> = all.into_iter().filter_map(|cmd| {
-                let (icon, label) = cmd.label();
-                let lower = label.to_lowercase();
-                words.iter().all(|word| lower.contains(word)).then_some((cmd, icon, label))
-            }).collect();
-            sel = sel.min(found.len().saturating_sub(1));
-            let (down, up, enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if down {
-                sel = (sel + 1).min(found.len().saturating_sub(1));
-            }
-            if up {
-                sel = sel.saturating_sub(1);
-            }
-            if esc {
-                close = true;
-                return;
-            }
-            if enter {
-                run = found.get(sel).map(|f| f.0.clone());
-            }
-            if found.is_empty() {
-                ui.label(tr("Ничего не найдено"));
-                return;
-            }
-            let height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
-            let pitch = height + ui.spacing().item_spacing.y;
-            egui::ScrollArea::vertical().max_height(300.0).show_rows(ui, height, found.len(), |ui, rows| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                if down || up || r.changed() || r.gained_focus() {
-                    let y = ui.max_rect().top() + (sel as f32 - rows.start as f32) * pitch;
-                    let target = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), y), egui::vec2(1.0, height));
-                    ui.scroll_to_rect(target, None);
-                }
-                for k in rows {
-                    let (cmd, icon, label) = &found[k];
-                    let text = menu_icons::with_icon(*icon, label);
-                    if ui.selectable_label(k == sel, text).on_hover_text(label).clicked() {
-                        run = Some(cmd.clone());
-                    }
-                }
-            });
-        });
-        match run {
-            Some(c) if add => {
-                let id = c.id();
-                if let Some(set) = self.custom.quick.get_mut(self.custom.quick_set) {
-                    if !set.cmds.contains(&id) {
-                        set.cmds.push(id);
-                    }
-                }
-                self.save_settings();
-            }
-            Some(c) => self.run_cmd(&c),
-            None if !close => self.custom.palette = Some((q, sel, add)),
-            None => {}
-        }
     }
 
     fn quick_window(&mut self, ctx: &egui::Context) {
@@ -479,7 +391,6 @@ impl PaintApp {
         let mut open = true;
         let mut run: Option<Cmd> = None;
         let mut changed = false;
-        let mut add = false;
         egui::Window::new(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show_fitted(ctx, |ui| {
             let c = &mut self.custom;
             ui.horizontal(|ui| {
@@ -492,9 +403,6 @@ impl PaintApp {
                         }
                     }
                 });
-                if ui.small_button("+").on_hover_text(tr("Добавить команду")).clicked() {
-                    add = true;
-                }
                 ui.menu_button_scrolled("…", |ui| {
                     if ui.button(tr("Новый набор")).clicked() {
                         let name = next_numbered_name("Набор {0}", c.quick.iter().map(|q| q.name.as_str()));
@@ -559,9 +467,6 @@ impl PaintApp {
         if !open {
             self.custom.show_quick = false;
             changed = true;
-        }
-        if add {
-            self.custom.palette = Some((String::new(), 0, true));
         }
         if changed {
             self.save_settings();
@@ -757,57 +662,6 @@ mod tests {
         assert_ne!(a.label().1, b.label().1);
         app.run_cmd(&b);
         assert_eq!(app.doc.layers.len(), before + 1);
-    }
-
-    #[test]
-    fn palette_scrolls_to_results_after_the_first_two_hundred() {
-        let mut app = PaintApp::new(None, crate::pen::new_feed());
-        app.actions.loaded = true;
-        let text: String = (0..220).map(|i| format!("action many125-{i}\n")).collect();
-        app.actions.sets = vec![crate::actions::ActionSet::from_text("A", &text)];
-        app.custom.palette = Some(("many125".into(), 201, false));
-        let ctx = egui::Context::default();
-        let mut frame = |events| {
-            let input = egui::RawInput { events, ..Default::default() };
-            ctx.run(input, |ctx| app.palette_window(ctx))
-        };
-        frame(vec![]);
-        frame(vec![]);
-        frame(vec![egui::Event::Key {
-            key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
-        }]);
-        for _ in 0..30 {
-            if frame(vec![]).shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("many125-202"))) {
-                return;
-            }
-        }
-        panic!("selected row was never drawn");
-    }
-
-    #[test]
-    fn palette_uses_current_frame_query_and_escape_cancels_enter() {
-        let mut app = PaintApp::new(None, crate::pen::new_feed());
-        app.actions.loaded = true;
-        app.actions.sets = vec![crate::actions::ActionSet::from_text("A", "gsact 1\naction unique125\nstep 1 new 0\n")];
-        let before = app.doc.layers.len();
-        let key = |key| egui::Event::Key {
-            key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
-        };
-        for cancel in [false, true] {
-            let ctx = egui::Context::default();
-            app.custom.palette = Some((String::new(), 3, false));
-            let mut frame = |events| {
-                let input = egui::RawInput { events, ..Default::default() };
-                let _ = ctx.run(input, |ctx| app.palette_window(ctx));
-            };
-            frame(vec![]);
-            frame(vec![]);
-            let mut events = vec![egui::Event::Paste("unique125".into()), key(egui::Key::Enter)];
-            if cancel { events.push(key(egui::Key::Escape)); }
-            frame(events);
-            assert_eq!(app.doc.layers.len(), before + 1);
-            assert!(app.custom.palette.is_none() && app.custom.forced.is_none());
-        }
     }
 
     #[test]

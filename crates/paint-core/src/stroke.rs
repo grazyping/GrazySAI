@@ -1655,11 +1655,16 @@ fn step_lay(
         }
         hit
     };
+    // Адаптивный размер порции (как в `step_water_blur`): старт с одной плитки на поток, рост
+    // по измеренной скорости под остаток бюджета. Арифметика на плитку от группировки не
+    // зависит — биты не меняются; меняется частота проверок дедлайна.
+    let mut round = if deadline.is_none() { st.jobs.len().max(1) } else { crate::threads().max(1) };
     while st.pos < st.jobs.len() {
         // Порция: потоки делят остаток плиток поровну; бюджет проверяется между порциями.
         let threads = crate::threads().max(1);
-        let round = (st.jobs.len() - st.pos).div_ceil(threads);
-        let mut jobs: Vec<LayJob> = st.jobs.drain(st.pos..st.pos + round).collect();
+        let take = round.min(st.jobs.len() - st.pos);
+        let t0 = Instant::now();
+        let mut jobs: Vec<LayJob> = st.jobs.drain(st.pos..st.pos + take).collect();
         // прежний вид плиток — до правки (для отмены); снимок до `run`, как в `lay_batch`
         let befores: Vec<Option<Tile<Px>>> =
             jobs.iter().map(|j| if originals.contains_key(&j.key) { None } else { j.tile.clone() }).collect();
@@ -1679,6 +1684,21 @@ fn step_lay(
             }
             if let Some(t) = job.tile {
                 pixels.tiles.insert(job.key, t);
+            }
+        }
+        // Адаптация: по измеренной скорости находим размер порции под остаток бюджета.
+        // min не больше остатка — иначе clamp паникует на последних мелких порциях.
+        if let Some(dl) = deadline {
+            if st.pos < st.jobs.len() {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let done = take.max(1) as f64;
+                let left = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                if elapsed > 1e-6 && left > 0.0 {
+                    let per = elapsed / done;
+                    let fits = (left / per).floor() as usize;
+                    let left_jobs = st.jobs.len() - st.pos;
+                    round = fits.max(threads.max(1)).min(left_jobs);
+                }
             }
         }
         if st.pos < st.jobs.len() && deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1888,8 +1908,11 @@ fn step_water_blur(
         }
         hit
     };
-    // Порции плиток с бюджетом кадра.
-    let portion = (write.jobs.len().div_ceil(threads.max(1))).max(1);
+    // Порции плиток с бюджетом кадра. Размер порции адаптивный: старт с одной плитки на поток,
+    // дальше — по измеренной скорости под остаток бюджета. Арифметика на плитку от группировки
+    // не зависит (`run` трогает только свою плитку), поэтому биты не меняются; меняется лишь
+    // частота проверок дедлайна — большая кисть не перелетает бюджет одной огромной порцией.
+    let mut portion = if deadline.is_none() { write.jobs.len() } else { threads.max(1) };
     let mut i = 0;
     while i < write.jobs.len() {
         if let Some(dl) = deadline {
@@ -1913,6 +1936,8 @@ fn step_water_blur(
             }
             write.paused = false;
         }
+        let t0 = Instant::now();
+        let start_i = i;
         let end = (i + portion).min(write.jobs.len());
         let jobs = &mut write.jobs[i..end];
         let before: Vec<Option<Tile<Px>>> = jobs.iter().map(|(k, t)| if originals.contains_key(k) { None } else { t.clone() }).collect();
@@ -1936,6 +1961,23 @@ fn step_water_blur(
             }
         }
         i = end;
+        // Адаптация порции: по измеренной скорости следующей порции находим размер, который
+        // укладывается в остаток бюджета. Быстрая кисть получит одну большую порцию (как раньше),
+        // медленная — дробит работу и не перелетает бюджет кадра. min не больше остатка —
+        // иначе clamp паникует на последних мелких порциях.
+        if let Some(dl) = deadline {
+            if i < write.jobs.len() {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let done = (end - start_i).max(1) as f64;
+                let left = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                if elapsed > 1e-6 && left > 0.0 {
+                    let per = elapsed / done;
+                    let fits = (left / per).floor() as usize;
+                    let left_jobs = write.jobs.len() - i;
+                    portion = fits.max(threads.max(1)).min(left_jobs);
+                }
+            }
+        }
     }
     true
 }

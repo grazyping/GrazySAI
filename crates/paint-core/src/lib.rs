@@ -16,6 +16,7 @@ pub mod filters;
 pub mod gridwarp;
 pub mod io;
 pub mod layer;
+pub mod liquify;
 pub mod mix;
 pub mod history_disk;
 pub mod paper;

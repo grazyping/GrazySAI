@@ -105,6 +105,13 @@ PSD (со слоями) = PSD (avec calques)
 Выд.К. = Sél.Crayon
 Выд.Л. = Sél.Gomme
 Трансформация = Transformation
+Виды = Vues
+Панели = Panneaux
+Интерфейс = Interface
+Новый = Nouveau
+Операции = Actions
+Маска = Masque
+Слияние = Fusion
 Ближайший = Plus proche voisin
 Билинейный = Bilinéaire
 Бикубический = Bicubique
@@ -405,6 +412,7 @@ S-кривая = Courbe en S
 
 # Трансформация: режимы и перспектива (0.8.15)
 Версии рисунков = Versions des dessins
+Восстановить работу… = Récupérer le travail…
 Хранить до 20 копий после мазков на диске = Garder jusqu’à 20 copies après les traits
 Изменить размер = Redimensionner
 Деформация = Déformer
@@ -965,6 +973,7 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Журнал: = Journal :
 (из мастерской) = (depuis l’atelier)
 Команды: = Commandes :
+Команда = Commande
 Не загрузились: = Non chargés :
 ОК = OK
 Открыть папку плагинов = Ouvrir le dossier des extensions
@@ -983,7 +992,6 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Установить плагин = Installer l’extension
 До = Avant
 Как писать плагины (docs/36-plugins.md) = Écrire des extensions (docs/36-plugins.en.md)
-Команда = Commande
 Новый из примера = Nouveau depuis un exemple
 Ошибка — см. ниже = Erreur — voir ci-dessous
 Плагин = Extension
@@ -1126,6 +1134,7 @@ Zip с паролем = Zip protégé par mot de passe
 Окрашивание = Coloration
 Растуш. = Estomp.
 Растушёвка = Estompe
+Ликсеф = Liquéfier
 
 # симметрия по кругу
 С отражением = En miroir
@@ -1437,14 +1446,9 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Действие: {0} = Action : {0}
 В наборе есть действия с одинаковым именем. Измените имя. = Des actions de cet ensemble portent le même nom. Choisissez un autre nom.
 Действие «{0}» не найдено = Action « {0} » introuvable
-Добавить в быстрый доступ = Ajouter à l'accès rapide
-Добавить команду = Ajouter une commande
 Имя набора: = Nom du jeu :
 Левее = Vers la gauche
-Начните вводить название команды = Tapez le nom d'une commande
 Основной = Principal
-Поиск команд = Recherche de commandes
-Поиск команд… = Recherche de commandes…
 Правее = Vers la droite
 Пространство {0} = Espace {0}
 Пусто: «+» добавляет любую команду = Vide : « + » ajoute une commande

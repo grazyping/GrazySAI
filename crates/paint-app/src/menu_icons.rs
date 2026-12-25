@@ -123,7 +123,6 @@ pub fn icon(key: &str) -> Option<&'static str> {
         "Библиотека кистей…" => ph::BOOKS,
         "Менеджер ресурсов…" => ph::ARCHIVE,
         "Автодействия…" => ph::PLAY_CIRCLE,
-        "Поиск команд…" => ph::MAGNIFYING_GLASS,
         "Новая папка анимации" => ph::FILM_STRIP,
         "Марионетка (Puppet)…" => ph::PUSH_PIN,
         "Новый кадр (cel)" => ph::FILE_PLUS,

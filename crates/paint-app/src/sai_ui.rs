@@ -1049,6 +1049,20 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             p.rect_stroke(q, 0.0, s);
             p.rect_filled(Rect::from_min_size(q.min, Vec2::new(q.width(), k * 0.45)), 0.0, c);
         }
+        "liquify" => {
+            // Волнистые линии — вытеснение пикселей («Ликсеф», #372).
+            for k in 0..3 {
+                let y = r.top() + (k as f32 + 0.5) * r.height() / 3.0;
+                let pts: Vec<egui::Pos2> = (0..=12)
+                    .map(|i| {
+                        let x = r.left() + i as f32 * r.width() / 12.0;
+                        let dy = ((i as f32 / 12.0) * std::f32::consts::TAU).sin() * r.height() * 0.09;
+                        egui::Pos2::new(x, y + dy)
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
         _ => {}
     }
 }

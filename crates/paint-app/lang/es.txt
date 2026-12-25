@@ -105,6 +105,13 @@ PSD (со слоями) = PSD (con capas)
 Выд.К. = Sel.Lápiz
 Выд.Л. = Sel.Borr.
 Трансформация = Transformar
+Виды = Vistas
+Панели = Paneles
+Интерфейс = Interfaz
+Новый = Nuevo
+Операции = Acciones
+Маска = Máscara
+Слияние = Combinar
 Ближайший = Vecino más próximo
 Билинейный = Bilineal
 Бикубический = Bicúbico
@@ -405,6 +412,7 @@ S-кривая = Curva en S
 
 # Трансформация: режимы и перспектива (0.8.15)
 Версии рисунков = Versiones de dibujos
+Восстановить работу… = Recuperar trabajo…
 Хранить до 20 копий после мазков на диске = Guardar hasta 20 copias tras los trazos
 Изменить размер = Cambiar tamaño
 Деформация = Deformar
@@ -965,6 +973,7 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Журнал: = Registro:
 (из мастерской) = (del taller)
 Команды: = Comandos:
+Команда = Comando
 Не загрузились: = No se cargaron:
 ОК = Aceptar
 Открыть папку плагинов = Abrir carpeta de complementos
@@ -983,7 +992,6 @@ PNG, BMP и др.: тёмное на белом или непрозрачное 
 Установить плагин = Instalar complemento
 До = Antes
 Как писать плагины (docs/36-plugins.md) = Cómo escribir complementos (docs/36-plugins.en.md)
-Команда = Comando
 Новый из примера = Nuevo desde ejemplo
 Ошибка — см. ниже = Error: vea abajo
 Плагин = Complemento
@@ -1126,6 +1134,7 @@ Zip с паролем = Zip con contraseña
 Окрашивание = Coloreado
 Растуш. = Difumin.
 Растушёвка = Difuminar
+Ликсеф = Licuar
 
 # симметрия по кругу
 С отражением = Con reflejo
@@ -1437,14 +1446,9 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Действие: {0} = Acción: {0}
 В наборе есть действия с одинаковым именем. Измените имя. = Hay acciones con el mismo nombre en este conjunto. Elige otro nombre.
 Действие «{0}» не найдено = Acción «{0}» no encontrada
-Добавить в быстрый доступ = Añadir al acceso rápido
-Добавить команду = Añadir comando
 Имя набора: = Nombre del conjunto:
 Левее = A la izquierda
-Начните вводить название команды = Escriba el nombre de un comando
 Основной = Principal
-Поиск команд = Buscar comandos
-Поиск команд… = Buscar comandos…
 Правее = A la derecha
 Пространство {0} = Espacio {0}
 Пусто: «+» добавляет любую команду = Vacío: «+» añade cualquier comando
