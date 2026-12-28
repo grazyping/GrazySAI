@@ -533,6 +533,7 @@ S-кривая = S-Curve Gradation
 Создать холст = New Canvas
 
 # Плавающий вид (0.8.30)
+Холсты в отдельных окнах = Separate Canvas Windows
 Новый плавающий вид = New Floating View
 Плавающий вид = Floating View
 
@@ -1648,3 +1649,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 В одной кисти допускается до 256 отпечатков = A brush can contain up to 256 tips
 Слишком много файлов в ZIP. Разделите набор на части. = Too many files in the ZIP archive. Split the set into smaller parts.
 В палитре нет доступных цветов RGB = No usable RGB colors in the palette
+Настольный интерфейс = Desktop interface
+Мобильный интерфейс = Mobile interface

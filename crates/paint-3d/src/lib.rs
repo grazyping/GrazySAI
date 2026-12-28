@@ -84,11 +84,21 @@ pub fn to_colormap(rgba: &[u8], w: u32, h: u32) -> ColorMap {
 
 /// Nearest-neighbour preview directly into layer tiles, without a full-size RGBA copy.
 pub fn preview_colormap(rgba: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> ColorMap {
-    if (sw, sh) == (w, h) { return to_colormap(rgba, w, h); }
+    preview_strided(rgba, sw as usize * 4, sw, sh, w, h)
+}
+
+/// Read RGBA8 with GPU row padding. The stride is measured in bytes.
+pub fn preview_strided(rgba: &[u8], stride: usize, sw: u32, sh: u32, w: u32, h: u32) -> ColorMap {
+    if (sw, sh) == (w, h) {
+        return ColorMap::from_rgba_fn(w, h, |x, y| {
+            let i = y * stride + x * 4;
+            rgba[i..i + 4].try_into().unwrap()
+        });
+    }
     let xs: Vec<_> = (0..w).map(|x| (x as u64 * sw as u64 / w as u64) as usize).collect();
-    let ys: Vec<_> = (0..h).map(|y| (y as u64 * sh as u64 / h as u64) as usize * sw as usize).collect();
+    let ys: Vec<_> = (0..h).map(|y| (y as u64 * sh as u64 / h as u64) as usize * stride).collect();
     ColorMap::from_rgba_fn(w, h, |x, y| {
-        let i = (ys[y] + xs[x]) * 4;
+        let i = ys[y] + xs[x] * 4;
         rgba[i..i + 4].try_into().unwrap()
     })
 }
@@ -153,5 +163,12 @@ fn tiled_preview_matches_nearest_neighbour_at_odd_dimensions() {
             }
         }
         assert!(preview_colormap(&rgba, sw, sh, w, h) == reference);
+        let row = sw as usize * 4;
+        let stride = row.next_multiple_of(256);
+        let mut padded = vec![255; stride * sh as usize];
+        for (src, dst) in rgba.chunks(row).zip(padded.chunks_mut(stride)) {
+            dst[..row].copy_from_slice(src);
+        }
+        assert!(preview_strided(&padded, stride, sw, sh, w, h) == reference);
     }
 }

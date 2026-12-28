@@ -7,6 +7,7 @@ tool=${APPIMAGETOOL:?"set APPIMAGETOOL to the official appimagetool executable"}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 binary="$root/target/release/GrazySAI"
 test -x "$binary" || { echo "build GrazySAI first: $binary" >&2; exit 1; }
+python3 "$root/tools/check-linux-abi.py" "$binary"
 mkdir -p "$output_dir"
 output_dir=$(CDPATH= cd -- "$output_dir" && pwd)
 appdir="$output_dir/GrazySAI.AppDir"

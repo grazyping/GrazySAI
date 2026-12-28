@@ -486,7 +486,7 @@ impl PaintApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).resizable(true).show_fitted(ctx, |ui| self.timeline_panel(ui));
+        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(crate::safe_ui_rect(ctx).center()).resizable(true).show_fitted(ctx, |ui| self.timeline_panel(ui));
         if !open {
             self.timeline.show = false;
         }
@@ -1045,4 +1045,34 @@ fn long_timeline_paints_only_viewport_cells() {
     samples.sort_unstable();
     eprintln!("timeline 20k: {:?}, {count} shapes", samples[4]);
     assert!(count < 500, "{count} shapes");
+}
+
+#[test]
+fn pointer_regression_floating_timeline_moves_by_title() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.win.dock = false;
+    app.timeline.show = true;
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400., 900.))),
+            events, ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.timeline_window(ctx));
+        ctx.memory(|m| m.area_rect(egui::Id::new("timeline")).unwrap())
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let before = frame(vec![]);
+    let start = before.min + Vec2::new(100., 14.);
+    let end = start + Vec2::new(80., 40.);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+    };
+    frame(vec![egui::Event::PointerMoved(start)]);
+    frame(vec![button(start, true)]);
+    frame(vec![egui::Event::PointerMoved(end)]);
+    frame(vec![button(end, false)]);
+    let after = frame(vec![]);
+    assert!(after.left() > before.left() + 50., "{before:?} -> {after:?}");
 }

@@ -118,7 +118,7 @@ impl TabViewer for Viewer<'_> {
             if *tab == Tab::Timeline {
                 self.app.timeline_panel(ui);
             } else {
-                self.app.canvas(ui);
+                self.app.canvas_workspace(ui);
             }
             return;
         };

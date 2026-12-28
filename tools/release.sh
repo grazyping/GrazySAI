@@ -21,6 +21,7 @@ python3 tools/package-docs.py "$stage/Documentation"
 export CARGO_TARGET_DIR="$root/target"
 packages=(-p paint-app -p paint-studio -p paint-convert)
 cargo build --locked --release "${packages[@]}"
+python3 tools/check-linux-abi.py target/release/GrazySAI{,-Studio,-Convert}
 cargo build --locked --release "${packages[@]}" --target x86_64-pc-windows-gnullvm
 pack() {
     local platform=$1 name=GrazySAI-$version-$1-x86_64
@@ -64,6 +65,7 @@ if [[ ${WITH_MACOS:-0} == 1 ]]; then
 fi
 python3 tools/check-packages.py "$stage/Documentation" "$stage/files"
 (cd "$stage/files" && sha256sum -- * > SHA256SUMS && sha256sum -c SHA256SUMS)
+python3 tools/check-release-sums.py "$stage/files"
 result="$out/$version-$(date +%Y%m%d-%H%M%S)-$$"
 mv "$stage/files" "$result"
 echo "$result"

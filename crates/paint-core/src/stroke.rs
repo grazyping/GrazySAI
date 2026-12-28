@@ -61,23 +61,21 @@ impl Radial {
 impl Mirror {
     /// Точка и её отражения (сама точка — первой); в бесшовном режиме — ещё и копии со сдвигом на
     /// размер холста, которые достают до холста отпечатком радиуса `reach`.
-    fn images(&self, p: InputPoint, reach: f32) -> Vec<InputPoint> {
-        let mut out = self.reflections(p);
-        if let Some((w, h)) = self.wrap.filter(|&(w, h)| w > 0.0 && h > 0.0) {
-            let near = |v: f32, size: f32| v > -reach && v < size + reach;
-            out = out
-                .into_iter()
-                .flat_map(|q| {
-                    let base = InputPoint { x: q.x.rem_euclid(w), y: q.y.rem_euclid(h), ..q };
-                    let shifts = [0.0, -1.0, 1.0];
-                    shifts.into_iter().flat_map(move |kx| shifts.into_iter().map(move |ky| (kx, ky))).filter_map(move |(kx, ky)| {
-                        let c = InputPoint { x: base.x + kx * w, y: base.y + ky * h, ..base };
-                        (near(c.x, w) && near(c.y, h)).then_some(c)
-                    })
-                })
-                .collect();
-        }
-        out
+    fn images(&self, p: InputPoint, reach: f32) -> impl Iterator<Item = (CopyKey, InputPoint)> {
+        let wrap = self.wrap.filter(|&(w, h)| w > 0.0 && h > 0.0);
+        self.reflections(p).into_iter().enumerate().flat_map(move |(index, q)| {
+            let shifts = if wrap.is_some() { 0..9 } else { 0..1 };
+            shifts.filter_map(move |k| {
+                let Some((w, h)) = wrap else { return Some(((index as u8, 0, 0), q)) };
+                let offsets = [0., -1., 1.];
+                let (kx, ky) = (offsets[k / 3], offsets[k % 3]);
+                let c = InputPoint { x: q.x.rem_euclid(w) + kx * w, y: q.y.rem_euclid(h) + ky * h, ..q };
+                let near = |v: f32, size: f32| v > -reach && v < size + reach;
+                // Track the translation from the unwrapped point, even across a seam.
+                let key = (index as u8, (kx - q.x.div_euclid(w)) as i32, (ky - q.y.div_euclid(h)) as i32);
+                (near(c.x, w) && near(c.y, h)).then_some((key, c))
+            })
+        })
     }
 
     /// Точка и симметричные копии до переноса через границы холста.
@@ -323,7 +321,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use crate::pixel::{Px, ONE};
 use crate::tile::{index_of, key_of, ColorMap, Key, MaskMap, Tile, TILE};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Форма «пятно» и текстура кисти, как в SAI (docs/29-brush-form-texture.md). Обе текстуры
 /// привязаны к холсту, а не к отпечатку.
@@ -630,6 +628,8 @@ impl Placed {
 
 /// Отпечаток смешивающей кисти, ждущий своей пачки.
 struct Pending {
+    copy: CopyKey,
+    first_copy: bool,
     x: f32,
     y: f32,
     pressure: f32,
@@ -664,14 +664,18 @@ pub struct Stroke {
     /// Плитки, изменённые с прошлого вызова [`Stroke::take_touched`].
     touched: HashSet<Key>,
     /// Смешивающая кисть: отпечатки, ещё не нарисованные, и краска на кисти.
-    pending: Vec<Pending>,
+    pending: VecDeque<Pending>,
     /// Остаток большой смешивающей пачки, не поместившейся в бюджет кадра (см. `MixPartial`).
     mix_partial: Option<MixPartial>,
+    color_partial: Option<(Vec<Pending>, LayState)>,
+    color_ready: usize,
+    mix_input: MixInput,
     /// Отпечатки обычной кисти, ещё не наложенные в покрытие.
     queued: Vec<Placed>,
     mixer: Option<Mixer>,
     /// Растушёвка: запас под отпечатком (сторона `2r+1`, с предумножением) и прошлая точка.
-    smudge: Option<SmudgeState>,
+    smudge: HashMap<CopyKey, SmudgeState>,
+    previous_smudge: HashMap<CopyKey, SmudgeState>,
     /// Форма «пятно» и текстура кисти.
     grain: Option<Grain>,
     /// Значения текстур по плиткам холста: пятно и текстура.
@@ -711,11 +715,15 @@ impl Stroke {
             carry: 0.0,
             dab_count: 0,
             touched: HashSet::new(),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             mix_partial: None,
+            color_partial: None,
+            color_ready: 0,
+            mix_input: MixInput::Drawing,
             queued: Vec::new(),
             mixer: None,
-            smudge: None,
+            smudge: HashMap::new(),
+            previous_smudge: HashMap::new(),
             grain: None,
             grain_cache: Default::default(),
             level_cache: HashMap::new(),
@@ -805,6 +813,34 @@ impl Stroke {
     pub fn can_skip_resampling(&self) -> bool {
         !self.params.binary && self.params.scatter.is_none() && !self.is_mixing()
             && self.dynamics.is_empty() && self.dyn_hook.is_none()
+    }
+
+    /// Keep processing a large freehand stroke after pen-up, including queued points.
+    pub fn release_mix(&mut self) {
+        self.mix_input = MixInput::Draining;
+    }
+
+    pub fn mix_released(&self) -> bool {
+        !matches!(self.mix_input, MixInput::Drawing)
+    }
+
+    /// The last smoothed point arrived. Allow a short final batch within the frame budget.
+    pub fn finish_mix_input(&mut self) {
+        self.mix_input = MixInput::Complete;
+    }
+
+    /// A large mixing batch still needs processing even without more input.
+    pub fn has_partial_mix(&self) -> bool {
+        self.mix_partial.is_some() || self.color_partial.is_some() || (!self.pending.is_empty()
+            && (self.mix_released() || self.params.mix.is_none_or(|mix| mix.smudge)))
+    }
+
+    /// The layer already contains part of a batch, so keep its previous preview.
+    pub fn mix_write_in_progress(&self) -> bool {
+        self.color_partial.is_some() || self.mix_partial.as_ref().is_some_and(|part| {
+            part.lay.is_some() || part.blur.as_ref().and_then(|blur| blur.write.as_ref())
+                .is_some_and(|write| write.pos > 0)
+        })
     }
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
@@ -1107,12 +1143,15 @@ impl Stroke {
             }
             c => c,
         };
-        for q in self.mirror.images(p, shape.outer() + 1.0) {
+        for (i, (copy, q)) in self.mirror.images(p, shape.outer() + 1.0).enumerate() {
             self.dab_count += 1;
             let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
             if self.is_mixing() {
-                add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
-                self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color });
+                // Keep the coverage mask stable across every tile of a pending group.
+                if self.color_partial.is_none() && self.color_ready == 0 {
+                    add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
+                }
+                self.pending.push_back(Pending { copy, first_copy: i == 0, x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color });
             } else {
                 self.queued.push(Placed::new(q, shape.clone(), density, grain));
             }
@@ -1321,25 +1360,56 @@ impl Stroke {
         originals: &mut HashMap<Key, Option<Tile<Px>>>,
         finish: bool,
     ) -> Vec<Key> {
+        let deadline = if finish { None } else { Some(Instant::now() + MIX_CHUNK_BUDGET) };
         let Some(mix) = self.params.mix else {
-            // кисть-разброс с цветом у каждой формы: формы кладутся по очереди своей краской
-            let batch = std::mem::take(&mut self.pending);
+            // Coloured stamps do not sample the canvas. Preserve their order per tile,
+            // including when new points arrive before the previous group is complete.
             let mut changed = HashSet::new();
-            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed);
-            let keys: Vec<Key> = changed.into_iter().collect();
-            self.touched.extend(keys.iter().copied());
-            let _ = (rgb, finish);
-            return keys;
+            if self.color_partial.is_none() && self.color_ready == 0 {
+                self.color_ready = self.pending.len();
+            }
+            while self.color_partial.is_some() || !self.pending.is_empty() {
+                let (batch, mut lay) = self.color_partial.take().unwrap_or_else(|| {
+                    // Bound setup work and the cost of many overlapping stamps on one tile.
+                    let mut area = 0.;
+                    let mut count = 0;
+                    for d in self.pending.iter().take(self.color_ready.min(128)) {
+                        area += (2. * d.shape.outer()).powi(2);
+                        count += 1;
+                        if area >= 1_000_000. { break; }
+                    }
+                    self.color_ready -= count;
+                    let batch: Vec<_> = self.pending.drain(..count).collect();
+                    let lay = LayState::build(&batch, [0.; 4], None, preserve_opacity);
+                    (batch, lay)
+                });
+                if !step_lay(&mut lay, &batch, pixels, &self.hard_mask, sel, originals, &mut changed, deadline) {
+                    self.color_partial = Some((batch, lay));
+                    break;
+                }
+                if self.color_ready == 0 && !self.pending.is_empty() {
+                    for d in &self.pending {
+                        add_to_hard_mask(&mut self.hard_mask, d.x, d.y, &d.shape);
+                    }
+                    self.color_ready = self.pending.len();
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
+                }
+            }
+            self.touched.extend(changed.iter().copied());
+            return changed.into_iter().collect();
         };
         if mix.smudge {
-            return self.paint_smudge(pixels, rgb, preserve_opacity, sel, originals);
+            return self.paint_smudge(pixels, rgb, preserve_opacity, sel, originals, deadline);
         }
         let softness = 1.0 - self.params.hardness.clamp(0.0, 1.0);
         let mixer = self.mixer.get_or_insert_with(|| Mixer::new(mix, rgb));
         let mut changed = HashSet::new();
+        // The preview needs the union, but only the current batch invalidates the level cache.
+        let mut previous = HashSet::new();
         // Бюджет большой пачки: огромный отпечаток не помещается в кадр — остаток пачки
         // дорабатывается следующим вызовом `paint_mixed` (`MixPartial`), кадр не замирает.
-        let deadline = if finish { None } else { Some(Instant::now() + MIX_CHUNK_BUDGET) };
         loop {
             // Остаток прошлой большой пачки: пример чанками строк, затем укладка плиток
             // порциями — обе стадии с бюджетом кадра; не закончились — остаток в следующий вызов.
@@ -1359,25 +1429,38 @@ impl Stroke {
                     let paint = mixer.paint(part.sample, part.batch.len(), part.batch[0].pressure);
                     part.paint = Some(paint);
                 }
-                // Акварель: размытие — подготовка (атомарно, дёшева) и запись порциями.
+                // Акварель: размытие — копия уровня, проходы фильтра и запись порциями.
                 if let Some(blur) = &mut part.blur {
                     if !blur.done {
                         if blur.prep.is_none() {
-                            let tb0 = Instant::now();
-                            let bounds = blur.fb;
-                            blur.prep = water_blur_prep(pixels, bounds, blur.size, &mut self.level_cache);
-                            if std::env::var_os("PAINT_BLUR_TIMING").is_some() { eprintln!("[blur] prep {:?} bounds {:?}", tb0.elapsed(), bounds); }
+                            let start = Instant::now();
+                            blur.prep = water_level_copy(pixels, blur.fb, blur.size, &mut self.level_cache);
+                            if std::env::var_os("PAINT_BLUR_TIMING").is_some() {
+                                eprintln!("[blur] copy {:?} bounds {:?}", start.elapsed(), blur.fb);
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) && blur.prep.is_some() {
+                                self.mix_partial = Some(part);
+                                break;
+                            }
                         }
-                        if let Some(prep) = blur.prep.as_ref() {
+                        if let Some(prep) = blur.prep.as_mut() {
+                            if !prep.filter(deadline) {
+                                self.mix_partial = Some(part);
+                                break;
+                            }
                             if blur.write.is_none() {
                                 let (x0, y0, x1, y1) = blur.fb;
-                                let mut jobs: Vec<(Key, Option<Tile<Px>>)> = Vec::new();
+                                let mut jobs = Vec::new();
                                 for ty in y0.div_euclid(TILE)..=y1.div_euclid(TILE) {
                                     for tx in x0.div_euclid(TILE)..=x1.div_euclid(TILE) {
-                                        jobs.push(((tx, ty), pixels.tiles.remove(&(tx, ty))));
+                                        jobs.push((tx, ty));
                                     }
                                 }
-                                blur.write = Some(BlurWrite { jobs, paused: false });
+                                blur.write = Some(BlurWrite { jobs, pos: 0 });
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                self.mix_partial = Some(part);
+                                break;
                             }
                             let mut write = blur.write.take().expect("запись создана");
                             let tw0 = Instant::now();
@@ -1389,6 +1472,9 @@ impl Stroke {
                                 break;
                             }
                         }
+                        if let Some(prep) = blur.prep.take() {
+                            prep.recycle();
+                        }
                         blur.done = true;
                     }
                 }
@@ -1398,7 +1484,7 @@ impl Stroke {
                 if !mix.blur_only && !only_blur {
                     if part.lay.is_none() {
                         let paint = part.paint.expect("пример закончен");
-                        part.lay = Some(LayState::build(&part.batch, pixels, paint, part.marker, preserve_opacity));
+                        part.lay = Some(LayState::build(&part.batch, paint, part.marker, preserve_opacity));
                     }
                     let mut lay = part.lay.take().expect("укладка создана");
                     if !step_lay(&mut lay, &part.batch, pixels, &self.hard_mask, sel, originals, &mut changed, deadline) {
@@ -1417,8 +1503,15 @@ impl Stroke {
                 }
                 continue;
             }
+            // A straight line may queue thousands of small batches in one event.
+            if matches!(self.mix_input, MixInput::Complete) && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            if mix.blur && !self.pending.is_empty() {
+                previous.extend(changed.drain());
+            }
             let want = crate::mix::batch_dabs(softness).min(mixer.batch + 2);
-            if self.pending.is_empty() || (!finish && self.pending.len() < want) {
+            if self.pending.is_empty() || (!finish && !matches!(self.mix_input, MixInput::Complete) && self.pending.len() < want) {
                 break;
             }
             let n = mixer.next_batch(softness).min(self.pending.len());
@@ -1499,7 +1592,21 @@ impl Stroke {
                     }
                 }
             }
-        }        let keys: Vec<Key> = changed.into_iter().collect();
+        }
+        // Changed keys are local to this call. A later batch must not sample
+        // cached pixels from before a paused blur or paint pass.
+        if mix.blur && self.mix_partial.is_some() {
+            for key in &changed {
+                for level in 0..=3 {
+                    self.level_cache.remove(&(level, *key));
+                }
+            }
+        }
+        if !previous.is_empty() {
+            previous.extend(changed);
+            changed = previous;
+        }
+        let keys: Vec<Key> = changed.into_iter().collect();
         self.touched.extend(keys.iter().copied());
         keys
     }
@@ -1534,7 +1641,14 @@ pub fn set_mix_chunk_area_for_tests(v: usize) {
 const MIX_CHUNK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Чанк строк примера холста — примерно столько пикселей на чанк.
-const MIX_SAMPLE_CHUNK: usize = 500_000;
+const MIX_SAMPLE_CHUNK: usize = 65_536;
+
+// An empty edge is much cheaper than the painted centre. Recheck the deadline
+// after at most 24 tiles per worker even if the first estimate was optimistic.
+fn mix_portion(fits: usize, threads: usize, remaining: usize) -> usize {
+    let workers = threads.max(1);
+    fits.clamp(workers, workers.saturating_mul(24)).min(remaining)
+}
 
 /// Плитка большой пачки, вынутая из слоя для укладки.
 struct LayJob {
@@ -1545,9 +1659,7 @@ struct LayJob {
     dabs: Vec<usize>,
 }
 
-/// Состояние укладки большой пачки: плитки кладутся порциями с бюджетом кадра, остаток ждёт
-/// между вызовами `paint_mixed`. Арифметика на плитку та же, что в `lay_batch`, — меняется только
-/// порядок плиток; на паузе не уложенные плитки возвращаются в слой, чтобы показ не видел дыр.
+/// План укладки. Вне слоя находятся только плитки текущей порции.
 struct LayState {
     jobs: Vec<LayJob>,
     /// Индекс следующей не уложенной плитки.
@@ -1555,15 +1667,11 @@ struct LayState {
     paint: [f64; 4],
     marker: Option<[f64; 3]>,
     preserve_opacity: bool,
-    /// Плитки на паузе возвращены в слой — при возврате их нужно снова вынуть.
-    paused: bool,
 }
 
 impl LayState {
-    /// Плитки пачки, вынутые из слоя (первая половина `lay_batch`, без обрезки — как там).
     fn build(
         batch: &[Pending],
-        pixels: &mut ColorMap,
         paint: [f64; 4],
         marker: Option<[f64; 3]>,
         preserve_opacity: bool,
@@ -1581,15 +1689,13 @@ impl LayState {
         }
         let jobs = per_tile
             .into_iter()
-            .map(|(k, list)| LayJob { key: k, tile: pixels.tiles.remove(&k), dabs: list })
+            .map(|(k, list)| LayJob { key: k, tile: None, dabs: list })
             .collect();
-        LayState { jobs, pos: 0, paint, marker, preserve_opacity, paused: false }
+        LayState { jobs, pos: 0, paint, marker, preserve_opacity }
     }
 }
 
-/// Кладёт следующую порцию плиток. Ложет false, если бюджет вышел: не уложенные плитки возвращены
-/// в слой (показ не видит дыр), остаток продолжится следующим вызовом. На плитку — та же
-/// арифметика, что в `lay_batch`.
+/// Возвращает false при исчерпании бюджета между порциями.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
 fn step_lay(
     st: &mut LayState,
@@ -1601,13 +1707,6 @@ fn step_lay(
     changed: &mut HashSet<Key>,
     deadline: Option<Instant>,
 ) -> bool {
-    if st.paused {
-        // Возврат с паузы: плитки снова вынуть из слоя (на паузе они лежат в нём).
-        for job in st.jobs.iter_mut().skip(st.pos) {
-            job.tile = pixels.tiles.remove(&job.key);
-        }
-        st.paused = false;
-    }
     let (paint, marker, preserve_opacity) = (st.paint, st.marker, st.preserve_opacity);
     let run = |job: &mut LayJob| -> bool {
         let (tx0, ty0) = (job.key.0 * TILE, job.key.1 * TILE);
@@ -1618,9 +1717,9 @@ fn step_lay(
         for &n in job.dabs.iter() {
             let d = &batch[n];
             let opacity = d.shape.opacity() * if marker.is_some() { marker_dab_scale() } else { 1.0 };
-            // У обычной круглой кисти нет цвета в отдельных точках отпечатка. Не ищем его
-            // у каждого пикселя большой Акварели; цветной stamp и свои цвета оставлены ниже.
-            let plain = d.color.is_none() && !matches!(&d.shape, Shape::Stamp(st, ..) if st.color.is_some());
+            // Only a colour stamp needs a per-pixel colour lookup.
+            let dab_paint = d.color.unwrap_or(paint);
+            let plain = !matches!(&d.shape, Shape::Stamp(st, ..) if st.color.is_some());
             for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
                 if y < ty0 || y >= ty0 + TILE {
                     return;
@@ -1640,7 +1739,7 @@ fn step_lay(
                     let t = job.tile.get_or_insert_with(|| Tile::filled([0; 4]));
                     t.0[i] = match marker {
                         Some(brush) => lay_marker(t.0[i], paint, brush, (cov * opacity) as f64),
-                        None if plain => lay(t.0[i], paint, (cov * opacity) as f64, preserve_opacity),
+                        None if plain => lay(t.0[i], dab_paint, (cov * opacity) as f64, preserve_opacity),
                         None => {
                             // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`
                             let own = d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
@@ -1658,36 +1757,43 @@ fn step_lay(
     // Адаптивный размер порции (как в `step_water_blur`): старт с одной плитки на поток, рост
     // по измеренной скорости под остаток бюджета. Арифметика на плитку от группировки не
     // зависит — биты не меняются; меняется частота проверок дедлайна.
-    let mut round = if deadline.is_none() { st.jobs.len().max(1) } else { crate::threads().max(1) };
+    let mut round = if deadline.is_none() {
+        st.jobs.len().max(1)
+    } else if batch.first().is_some_and(|d| d.color.is_some()) && batch.len() <= 8 {
+        crate::threads().max(1) * 4
+    } else {
+        crate::threads().max(1)
+    };
     while st.pos < st.jobs.len() {
         // Порция: потоки делят остаток плиток поровну; бюджет проверяется между порциями.
         let threads = crate::threads().max(1);
         let take = round.min(st.jobs.len() - st.pos);
         let t0 = Instant::now();
-        let mut jobs: Vec<LayJob> = st.jobs.drain(st.pos..st.pos + take).collect();
+        let jobs = &mut st.jobs[st.pos..st.pos + take];
+        for job in jobs.iter_mut() {
+            job.tile = pixels.tiles.remove(&job.key);
+        }
         // прежний вид плиток — до правки (для отмены); снимок до `run`, как в `lay_batch`
         let befores: Vec<Option<Tile<Px>>> =
             jobs.iter().map(|j| if originals.contains_key(&j.key) { None } else { j.tile.clone() }).collect();
+        // Reuse workers across slices and let faster cores take more tiles.
         let hits: Vec<bool> = if jobs.len() < 2 || threads < 2 {
             jobs.iter_mut().map(run).collect()
         } else {
-            let chunk = jobs.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = jobs.chunks_mut(chunk).map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>())).collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-            })
+            use rayon::prelude::*;
+            jobs.par_iter_mut().map(run).collect()
         };
-        for ((job, hit), before) in jobs.into_iter().zip(hits).zip(befores) {
+        for ((job, hit), before) in jobs.iter_mut().zip(hits).zip(befores) {
             if hit {
                 originals.entry(job.key).or_insert(before);
                 changed.insert(job.key);
             }
-            if let Some(t) = job.tile {
+            if let Some(t) = job.tile.take() {
                 pixels.tiles.insert(job.key, t);
             }
         }
+        st.pos += take;
         // Адаптация: по измеренной скорости находим размер порции под остаток бюджета.
-        // min не больше остатка — иначе clamp паникует на последних мелких порциях.
         if let Some(dl) = deadline {
             if st.pos < st.jobs.len() {
                 let elapsed = t0.elapsed().as_secs_f64();
@@ -1697,22 +1803,21 @@ fn step_lay(
                     let per = elapsed / done;
                     let fits = (left / per).floor() as usize;
                     let left_jobs = st.jobs.len() - st.pos;
-                    round = fits.max(threads.max(1)).min(left_jobs);
+                    round = mix_portion(fits, threads, left_jobs);
                 }
             }
         }
         if st.pos < st.jobs.len() && deadline.is_some_and(|d| Instant::now() >= d) {
-            // Бюджет вышел: не уложенные плитки — в слой, иначе показ увидел бы дыры.
-            for job in st.jobs.iter_mut() {
-                if let Some(t) = job.tile.take() {
-                    pixels.tiles.insert(job.key, t);
-                }
-            }
-            st.paused = true;
             return false;
         }
     }
     true
+}
+
+enum MixInput {
+    Drawing,
+    Draining,
+    Complete,
 }
 
 /// Большая не-блюр пачка, не поместившаяся в бюджет кадра: пример холста идёт чанками строк,
@@ -1749,17 +1854,17 @@ struct BlurState {
     fb: (i32, i32, i32, i32),
     /// Следующая строка примерки (чанками строк с бюджетом кадра).
     row: i32,
-    /// Подготовка уровня (копия + размытие) — атомарна, делается один раз.
+    /// Копия уровня и позиция следующего прохода фильтра.
     prep: Option<WaterPrep>,
-    /// Посимвольная запись: снятые плитки + флаг паузы.
+    /// Порядок записи плиток и позиция продолжения.
     write: Option<BlurWrite>,
     done: bool,
 }
 
-/// Запись размытия порциями: плитки первого касания сняты с холста, пишутся с бюджетом кадра.
+/// Плитки первого касания и индекс первой ещё не обработанной плитки.
 struct BlurWrite {
-    jobs: Vec<(Key, Option<Tile<Px>>)>,
-    paused: bool,
+    jobs: Vec<Key>,
+    pos: usize,
 }
 
 /// Результат одного чанка примерки Акварели: целые суммы, количество, границы первого касания
@@ -1772,7 +1877,7 @@ type BlurChunk = (([u64; 4], u32, (i32, i32, i32, i32)), Vec<f64>);
 /// строк. Ложет false, если бюджет вышел — остаток продолжится следующим вызовом.
 fn step_sample_blur(part: &mut MixPartial, mask: &MaskMap, pixels: &ColorMap, deadline: Option<Instant>) -> bool {
     let w = (part.x1 - part.x0 + 1).max(1) as usize;
-    let rows = (MIX_SAMPLE_CHUNK / w).max(64) as i32;
+    let rows = (MIX_SAMPLE_CHUNK / w).max(1) as i32;
     let threads = crate::threads().max(1);
     while part.blur.as_ref().expect("акварель").row <= part.y1 {
         let ya = part.blur.as_ref().expect("акварель").row;
@@ -1787,21 +1892,17 @@ fn step_sample_blur(part: &mut MixPartial, mask: &MaskMap, pixels: &ColorMap, de
         // Каждый чанк владеет своей полосой весов; группа чанков считается параллельно.
         let results: Vec<BlurChunk> = {
             let pr: &MixPartial = part;
+            let sample = |&(a, b): &(i32, i32)| {
+                let mut buf = vec![-1.0f64; (b - a + 1) as usize * w];
+                let r = sample_rows_blur(a, b, w, pr, mask, pixels, &mut buf);
+                (r, buf)
+            };
+            // Keep row order for weight lookup and floating-point accumulation.
             if chunks.len() < 2 || threads < 2 {
-                chunks.iter().map(|&(a, b)| {
-                    let mut buf = vec![-1.0f64; (b - a + 1) as usize * w];
-                    let r = sample_rows_blur(a, b, w, pr, mask, pixels, &mut buf);
-                    (r, buf)
-                }).collect()
+                chunks.iter().map(sample).collect()
             } else {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunks.iter().map(|&(a, b)| scope.spawn(move || {
-                        let mut buf = vec![-1.0f64; (b - a + 1) as usize * w];
-                        let r = sample_rows_blur(a, b, w, pr, mask, pixels, &mut buf);
-                        (r, buf)
-                    })).collect();
-                    handles.into_iter().map(|h| h.join().expect("полоса весов")).collect()
-                })
+                use rayon::prelude::*;
+                chunks.par_iter().map(sample).collect()
             }
         };
         let k = 1.0 / ONE as f64;
@@ -1866,9 +1967,8 @@ fn sample_rows_blur(ya: i32, yb: i32, w: usize, part: &MixPartial, mask: &MaskMa
     (sum, count, bounds)
 }
 
-/// Запись размытия порциями: плитки первого касания сняты с холста, пишутся с бюджетом кадра.
-/// На паузе оставшиеся плитки возвращаются на холст (визуальных дыр нет), на возобновлении —
-/// снова снимаются. Арифметика та же, что в атомарном `water_blur` (тот же `run`-зазор).
+/// Снимаем с холста только текущую порцию. После неё все плитки снова на месте.
+/// При продолжении ни одна уже записанная плитка не размывается повторно.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
 fn step_water_blur(
     write: &mut BlurWrite,
@@ -1882,10 +1982,11 @@ fn step_water_blur(
 ) -> bool {
     let (x0, y0, x1, y1) = (prep.x0, prep.y0, prep.x1, prep.y1);
     let threads = crate::threads();
-    let run = |job: &mut (Key, Option<Tile<Px>>)| -> bool {
+    let run = |job: &mut (Key, Option<Tile<Px>>), saved: bool| {
         let ((tx, ty), tile) = job;
         let (tx0, ty0) = (*tx * TILE, *ty * TILE);
         let mut hit = false;
+        let mut before = None;
         let sel_all = sel.mask.tiles.is_empty();
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
         for y in y0.max(ty0)..=y1.min(ty0 + TILE - 1) {
@@ -1901,57 +2002,36 @@ fn step_water_blur(
                 if a <= 0.0 {
                     continue;
                 }
-                hit = true;
+                if !hit {
+                    if !saved { before = tile.clone(); }
+                    hit = true;
+                }
                 let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
                 t.0[i] = lay(t.0[i], prep.at(x, y), a, false);
             }
         }
-        hit
+        (hit, before)
     };
     // Порции плиток с бюджетом кадра. Размер порции адаптивный: старт с одной плитки на поток,
     // дальше — по измеренной скорости под остаток бюджета. Арифметика на плитку от группировки
     // не зависит (`run` трогает только свою плитку), поэтому биты не меняются; меняется лишь
     // частота проверок дедлайна — большая кисть не перелетает бюджет одной огромной порцией.
     let mut portion = if deadline.is_none() { write.jobs.len() } else { threads.max(1) };
-    let mut i = 0;
-    while i < write.jobs.len() {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                if !write.paused {
-                    // на паузе —остальное  плитки обратно на холст
-                    for job in write.jobs[i..].iter_mut() {
-                        if let Some(t) = job.1.take() {
-                            pixels.tiles.insert(job.0, t);
-                        }
-                    }
-                    write.paused = true;
-                }
-                return false;
-            }
-        }
-        if write.paused {
-            // возобновление — снова снимаем оставшиеся плитки
-            for job in write.jobs[i..].iter_mut() {
-                job.1 = pixels.tiles.remove(&job.0);
-            }
-            write.paused = false;
-        }
+    while write.pos < write.jobs.len() {
         let t0 = Instant::now();
-        let start_i = i;
-        let end = (i + portion).min(write.jobs.len());
-        let jobs = &mut write.jobs[i..end];
-        let before: Vec<Option<Tile<Px>>> = jobs.iter().map(|(k, t)| if originals.contains_key(k) { None } else { t.clone() }).collect();
+        let end = (write.pos + portion).min(write.jobs.len());
+        let mut jobs: Vec<_> = write.jobs[write.pos..end].iter()
+            .map(|&key| (key, pixels.tiles.remove(&key))).collect();
+        // Snapshot on the worker just before the first write. Empty edges need no copy.
+        let apply = |job: &mut (Key, Option<Tile<Px>>)| run(job, originals.contains_key(&job.0));
         let area = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
-        let hits: Vec<bool> = if area < 40_000 || threads < 2 || jobs.len() < 2 {
-            jobs.iter_mut().map(run).collect()
+        let hits: Vec<_> = if area < 40_000 || threads < 2 || jobs.len() < 2 {
+            jobs.iter_mut().map(apply).collect()
         } else {
-            let chunk = jobs.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let hs: Vec<_> = jobs.chunks_mut(chunk).map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>())).collect();
-                hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-            })
+            use rayon::prelude::*;
+            jobs.par_iter_mut().map(apply).collect()
         };
-        for (((key, tile), hit), old) in jobs.iter_mut().zip(hits).zip(before) {
+        for ((key, tile), (hit, old)) in jobs.iter_mut().zip(hits) {
             if hit {
                 originals.entry(*key).or_insert(old);
                 changed.insert(*key);
@@ -1960,22 +2040,17 @@ fn step_water_blur(
                 pixels.tiles.insert(*key, t);
             }
         }
-        i = end;
-        // Адаптация порции: по измеренной скорости следующей порции находим размер, который
-        // укладывается в остаток бюджета. Быстрая кисть получит одну большую порцию (как раньше),
-        // медленная — дробит работу и не перелетает бюджет кадра. min не больше остатка —
-        // иначе clamp паникует на последних мелких порциях.
+        let done = end - write.pos;
+        write.pos = end;
         if let Some(dl) = deadline {
-            if i < write.jobs.len() {
-                let elapsed = t0.elapsed().as_secs_f64();
-                let done = (end - start_i).max(1) as f64;
-                let left = dl.saturating_duration_since(Instant::now()).as_secs_f64();
-                if elapsed > 1e-6 && left > 0.0 {
-                    let per = elapsed / done;
-                    let fits = (left / per).floor() as usize;
-                    let left_jobs = write.jobs.len() - i;
-                    portion = fits.max(threads.max(1)).min(left_jobs);
-                }
+            let remaining = write.jobs.len() - end;
+            if remaining == 0 { break; }
+            let left = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+            if left == 0.0 { return false; }
+            let elapsed = t0.elapsed().as_secs_f64();
+            if elapsed > 1e-6 {
+                let fits = (left * done as f64 / elapsed).floor() as usize;
+                portion = mix_portion(fits, threads, remaining);
             }
         }
     }
@@ -1990,7 +2065,7 @@ fn step_water_blur(
 /// следующим вызовом.
 fn step_sample(part: &mut MixPartial, mask: &MaskMap, pixels: &ColorMap, deadline: Option<Instant>) -> bool {
     let w = (part.x1 - part.x0 + 1).max(1) as usize;
-    let rows = (MIX_SAMPLE_CHUNK / w).max(64) as i32;
+    let rows = (MIX_SAMPLE_CHUNK / w).max(1) as i32;
     let threads = crate::threads().max(1);
     while part.row <= part.y1 {
         let ya = part.row;
@@ -2007,13 +2082,15 @@ fn step_sample(part: &mut MixPartial, mask: &MaskMap, pixels: &ColorMap, deadlin
         // чтобы после слияния `part` снова был изменяем.
         let sums: Vec<([u64; 4], u32)> = {
             let pr: &MixPartial = part;
+            let sample = |&(a, b): &(i32, i32)| {
+                sample_rows(a, b, w, pr, mask, pixels)
+            };
+            // Keep row order for weight lookup and floating-point accumulation.
             if chunks.len() < 2 || threads < 2 {
-                chunks.iter().map(|&(a, b)| sample_rows(a, b, w, pr, mask, pixels)).collect()
+                chunks.iter().map(sample).collect()
             } else {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunks.iter().map(|&(a, b)| scope.spawn(move || sample_rows(a, b, w, pr, mask, pixels))).collect();
-                    handles.into_iter().map(|h| h.join().unwrap_or(([0u64; 4], 0))).collect()
-                })
+                use rayon::prelude::*;
+                chunks.par_iter().map(sample).collect()
             }
         };
         let k = 1.0 / ONE as f64;
@@ -2067,7 +2144,30 @@ fn sample_rows(ya: i32, yb: i32, w: usize, part: &MixPartial, mask: &MaskMap, pi
 }
 
 /// Запас растушёвки: радиус, точки (с предумножением), прошлая точка кисти.
-type SmudgeState = (i32, Vec<[f32; 4]>, (f32, f32));
+type CopyKey = (u8, i32, i32);
+type SmudgeState = (i32, SmudgeCarry, (f32, f32));
+
+#[derive(PartialEq)]
+enum SmudgeCarry {
+    Solid(Px),
+    Dense(Vec<[f32; 4]>),
+}
+
+impl SmudgeCarry {
+    fn pickup(pixels: &ColorMap, cx: i32, cy: i32, r: i32) -> Self {
+        if smudge_empty(pixels, cx, cy, r) {
+            return Self::Solid([0; 4]);
+        }
+        let n = (2 * r + 1) as usize;
+        let raw = pixels.read_rect(cx - r, cy - r, n, n);
+        let first = raw[0];
+        if raw.iter().all(|&p| p == first) {
+            Self::Solid(first)
+        } else {
+            Self::Dense(raw.into_iter().map(|p| p.map(f32::from)).collect())
+        }
+    }
+}
 
 /// Коэффициенты растушёвки, подобранные по живой SAI 2026 (`paint-brush/tests/smudge_live.rs`):
 /// отпечаток 0,87 размера; сдвиг под отпечатком — 0,83·плотность·покрытие шага; запас смешивается
@@ -2077,17 +2177,34 @@ const SMUDGE_MOVE: f32 = 0.833;
 const SMUDGE_CARRY: f32 = 0.222;
 const SMUDGE_PICKUP: f32 = 0.7;
 
+fn smudge_empty(pixels: &ColorMap, x: i32, y: i32, pad: i32) -> bool {
+    if pixels.tiles.is_empty() {
+        return true;
+    }
+    let (x0, y0) = key_of(x - pad, y - pad);
+    let (x1, y1) = key_of(x + pad, y + pad);
+    (y0..=y1).all(|ty| (x0..=x1).all(|tx| !pixels.tiles.contains_key(&(tx, ty))))
+}
+
+fn smudge_pad(radius: i32, dx: f32, dy: f32) -> i32 {
+    radius + (dx.abs().max(dy.abs()).ceil() as i32).min(TILE / 2) + 2
+}
+
 impl Stroke {
     /// Растушёвка: каждый отпечаток сдвигает пиксели под собой вдоль хода кисти на долю шага и
     /// смешивает их с запасом, который едет вместе с кистью.
-    fn paint_smudge(&mut self, pixels: &mut ColorMap, rgb: [u8; 3], preserve_opacity: bool, sel: &crate::selection::Selection, originals: &mut HashMap<Key, Option<Tile<Px>>>) -> Vec<Key> {
+    fn paint_smudge(&mut self, pixels: &mut ColorMap, rgb: [u8; 3], preserve_opacity: bool, sel: &crate::selection::Selection, originals: &mut HashMap<Key, Option<Tile<Px>>>, deadline: Option<Instant>) -> Vec<Key> {
         let Some(mix) = self.params.mix else { return Vec::new() };
         let softness = 1.0 - self.params.hardness.clamp(0.0, 1.0);
-        let dabs: Vec<Pending> = std::mem::take(&mut self.pending);
+        let mut bands: Vec<Vec<(i32, i32, Px)>> = Vec::new();
         let mut changed: HashSet<Key> = HashSet::new();
         let one = ONE as f32;
         let brush = [rgb[0] as f32 / 255.0 * one, rgb[1] as f32 / 255.0 * one, rgb[2] as f32 / 255.0 * one, one];
-        for d in dabs {
+        // Always process at least one dab, including the initial colour pickup.
+        let mut first = true;
+        while first || deadline.is_none_or(|dl| Instant::now() < dl) {
+            let Some(d) = self.pending.pop_front() else { break };
+            first = false;
             let diameter = self.params.diameter_at(d.pressure) * SMUDGE_DAB;
             let dab = Dab::new(DabInput { diameter, softness, density: 1.0, density_factor: 1.0, density_scale: 1.0, flat: false, ver1: false, blot: false, taper: 0.0, amplify: 0.0, amplify_by_pressure: false });
             let density = self.params.density_at(d.pressure);
@@ -2095,91 +2212,133 @@ impl Stroke {
             let n = (2 * r + 1) as usize;
             let (cx, cy) = (d.x.floor() as i32, d.y.floor() as i32);
             // запас — заново, если кисть только началась или размер сменился
-            let fresh = self.smudge.as_ref().is_none_or(|s| s.0 != r);
-            if fresh {
-                let carry = pixels.read_rect(cx - r, cy - r, n, n).into_iter().map(|p| p.map(|v| v as f32)).collect();
-                self.smudge = Some((r, carry, (d.x, d.y)));
-                continue;
+            // Keep only copies from the immediately preceding dab. Wrapped copies
+            // can disappear and return, and a frame deadline can split a group.
+            if d.first_copy {
+                self.previous_smudge.clear();
+                std::mem::swap(&mut self.smudge, &mut self.previous_smudge);
             }
-            let (_, carry, last) = self.smudge.as_mut().unwrap();
+            let Some(state) = self.previous_smudge.remove(&d.copy).filter(|s| s.0 == r) else {
+                let carry = SmudgeCarry::pickup(pixels, cx, cy, r);
+                self.smudge.insert(d.copy, (r, carry, (d.x, d.y)));
+                continue;
+            };
+            let (_, carry, last) = self.smudge.entry(d.copy).or_insert(state);
             let (mx, my) = (d.x - last.0, d.y - last.1);
             *last = (d.x, d.y);
-            // снимок области под отпечатком (с запасом на сдвиг)
-            let pad = r + (mx.abs().max(my.abs()).ceil() as i32) + 2;
+            // Reflected and wrapped dabs can jump across the canvas. Keep a small
+            // border for ordinary motion and read distant samples from sparse tiles.
+            let color = if mix.smudge_color > 0.0 && d.pressure > mix.smudge_uncolor { mix.smudge_color } else { 0.0 };
+            let pad = smudge_pad(r, mx, my);
+            // A long jump may sample beyond the snapshot, even when it looks uniform.
+            let local = mx.abs().max(my.abs()) <= (TILE / 2) as f32;
+            if color == 0.0 && matches!(carry, SmudgeCarry::Solid([0, 0, 0, 0]))
+                && (pixels.tiles.is_empty() || (local && smudge_empty(pixels, cx, cy, pad)))
+            {
+                continue;
+            }
             let (sx0, sy0, sn) = (cx - pad, cy - pad, (2 * pad + 1) as usize);
             // снимок и доля выделения — плотными буферами, прямоугольником плиток, а не поиском
             // плитки на каждую точку; прежнее значение точки — из того же снимка (каждая точка
             // отпечатка пишется один раз, до записи она равна снимку)
             let raw = pixels.read_rect(sx0, sy0, sn, sn);
-            let snap: Vec<[f32; 4]> = raw.iter().map(|p| p.map(|v| v as f32)).collect();
+            if let SmudgeCarry::Solid(value) = carry {
+                // Interpolation of identical samples leaves the brush and image unchanged.
+                if local && color == 0.0 && raw.iter().all(|p| p == value) {
+                    continue;
+                }
+                *carry = SmudgeCarry::Dense(vec![value.map(f32::from); n * n]);
+            }
+            let SmudgeCarry::Dense(carry) = carry else { unreachable!() };
             let sel_rect: Option<Vec<u16>> = (!sel.mask.tiles.is_empty()).then(|| sel.mask.read_rect(sx0, sy0, sn, sn));
-            let mut writes: Vec<(i32, i32, Px)> = Vec::new();
             let sample = |x: f32, y: f32| -> [f32; 4] {
                 let (fx, fy) = (x - 0.5, y - 0.5);
                 let (x0, y0) = (fx.floor(), fy.floor());
                 let (tx, ty) = (fx - x0, fy - y0);
                 let at = |xx: i32, yy: i32| -> [f32; 4] {
-                    let (u, v) = ((xx - sx0).clamp(0, sn as i32 - 1) as usize, (yy - sy0).clamp(0, sn as i32 - 1) as usize);
-                    snap[v * sn + u]
+                    let (u, v) = (xx.wrapping_sub(sx0) as usize, yy.wrapping_sub(sy0) as usize);
+                    // Writes are deferred until all samples for this dab have been read.
+                    let value = if u < sn && v < sn { raw[v * sn + u] } else { pixels.get(xx, yy) };
+                    value.map(f32::from)
                 };
                 let (a, b, c, e) = (at(x0 as i32, y0 as i32), at(x0 as i32 + 1, y0 as i32), at(x0 as i32, y0 as i32 + 1), at(x0 as i32 + 1, y0 as i32 + 1));
                 std::array::from_fn(|k| (a[k] * (1.0 - tx) + b[k] * tx) * (1.0 - ty) + (c[k] * (1.0 - tx) + e[k] * tx) * ty)
             };
-            let color = if mix.smudge_color > 0.0 && d.pressure > mix.smudge_uncolor { mix.smudge_color } else { 0.0 };
-            for (j, kk) in carry.iter_mut().enumerate() {
-                let (u, v) = (j as i32 % n as i32 - r, j as i32 / n as i32 - r);
-                let (x, y) = (cx + u, cy + v);
-                let dist = (((x as f32 + 0.5) - d.x).powi(2) + ((y as f32 + 0.5) - d.y).powi(2)).sqrt();
-                let cov = dab.coverage(dist);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let si = (y - sy0) as usize * sn + (x - sx0) as usize;
-                let s = sel_rect.as_ref().map_or(one, |m| m[si] as f32) / one;
-                if s <= 0.0 {
-                    continue;
-                }
-                let m = (cov * density * SMUDGE_MOVE).min(1.0) * s;
-                let mut px = sample(x as f32 + 0.5 - m * mx, y as f32 + 0.5 - m * my);
-                let mb = (cov * density * SMUDGE_CARRY).min(1.0) * s;
-                let before = px;
-                for c in 0..4 {
-                    px[c] += (kk[c] - px[c]) * mb;
-                    kk[c] += (before[c] - kk[c]) * SMUDGE_PICKUP;
-                }
-                if color > 0.0 {
-                    let mc = (cov * density * color).min(1.0) * s;
-                    for c in 0..4 {
-                        px[c] += (brush[c] - px[c]) * mc;
-                    }
-                }
-                let old = raw[si];
-                let mut out: Px = std::array::from_fn(|c| px[c].round().clamp(0.0, one) as u16);
-                out[3] = out[3].max(out[0]).max(out[1]).max(out[2]);
-                if preserve_opacity {
-                    // непрозрачность прежняя, цвет — новый
-                    let a = old[3] as f32;
-                    let na = (out[3] as f32).max(1.0);
-                    for v in out.iter_mut().take(3) {
-                        *v = (*v as f32 * a / na).round().clamp(0.0, a) as u16;
-                    }
-                    out[3] = old[3];
-                }
-                if out == old {
-                    continue;
-                }
-                writes.push((x, y, out));
+            // Bands have independent carry cells and read the same pre-dab snapshot.
+            // Reuse their buffers across dabs and commit in scan order after joining.
+            let parallel = n * n >= 40_000 && rayon::current_num_threads() > 1;
+            let rows = if parallel { 16 } else { n };
+            let count = n.div_ceil(rows);
+            if bands.len() < count {
+                bands.resize_with(count, Vec::new);
             }
-            // запись — после прохода (точки разные, порядок не важен); по плитке за раз
-            writes.sort_unstable_by_key(|&(x, y, _)| key_of(x, y));
-            for group in writes.chunk_by(|a, b| key_of(a.0, a.1) == key_of(b.0, b.1)) {
-                let key = key_of(group[0].0, group[0].1);
-                if changed.insert(key) {
-                    originals.entry(key).or_insert_with(|| pixels.tiles.get(&key).cloned());
+            let render = |band: usize, data: &mut [[f32; 4]], writes: &mut Vec<(i32, i32, Px)>| {
+                writes.clear();
+                for (row, line) in data.chunks_mut(n).enumerate() {
+                    let y = cy + ((band * rows + row) as i32 - r);
+                    let dy2 = ((y as f32 + 0.5) - d.y).powi(2);
+                    for (col, kk) in line.iter_mut().enumerate() {
+                        let x = cx + (col as i32 - r);
+                        let dist = (((x as f32 + 0.5) - d.x).powi(2) + dy2).sqrt();
+                        let cov = dab.coverage(dist);
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let si = (y - sy0) as usize * sn + (x - sx0) as usize;
+                        let s = sel_rect.as_ref().map_or(one, |m| m[si] as f32) / one;
+                        if s <= 0.0 {
+                            continue;
+                        }
+                        let m = (cov * density * SMUDGE_MOVE).min(1.0) * s;
+                        let mut px = sample(x as f32 + 0.5 - m * mx, y as f32 + 0.5 - m * my);
+                        let mb = (cov * density * SMUDGE_CARRY).min(1.0) * s;
+                        let before = px;
+                        for c in 0..4 {
+                            px[c] += (kk[c] - px[c]) * mb;
+                            kk[c] += (before[c] - kk[c]) * SMUDGE_PICKUP;
+                        }
+                        if color > 0.0 {
+                            let mc = (cov * density * color).min(1.0) * s;
+                            for c in 0..4 {
+                                px[c] += (brush[c] - px[c]) * mc;
+                            }
+                        }
+                        let old = raw[si];
+                        let mut out: Px = std::array::from_fn(|c| px[c].round().clamp(0.0, one) as u16);
+                        out[3] = out[3].max(out[0]).max(out[1]).max(out[2]);
+                        if preserve_opacity {
+                            // непрозрачность прежняя, цвет — новый
+                            let a = old[3] as f32;
+                            let na = (out[3] as f32).max(1.0);
+                            for v in out.iter_mut().take(3) {
+                                *v = (*v as f32 * a / na).round().clamp(0.0, a) as u16;
+                            }
+                            out[3] = old[3];
+                        }
+                        if out == old {
+                            continue;
+                        }
+                        writes.push((x, y, out));
+                    }
                 }
-                let tile = pixels.tile_mut(key);
-                for &(x, y, out) in group {
-                    tile.0[index_of(x, y)] = out;
+            };
+            if parallel {
+                use rayon::prelude::*;
+                carry.par_chunks_mut(rows * n).zip(bands[..count].par_iter_mut()).enumerate()
+                    .for_each(|(band, (data, writes))| render(band, data, writes));
+            } else {
+                render(0, carry, &mut bands[0]);
+            }
+            for writes in &bands[..count] {
+                for group in writes.chunk_by(|a, b| key_of(a.0, a.1) == key_of(b.0, b.1)) {
+                    let key = key_of(group[0].0, group[0].1);
+                    if changed.insert(key) {
+                        originals.entry(key).or_insert_with(|| pixels.tiles.get(&key).cloned());
+                    }
+                    let tile = pixels.tile_mut(key);
+                    for &(x, y, out) in group {
+                        tile.0[index_of(x, y)] = out;
+                    }
                 }
             }
         }
@@ -2352,6 +2511,8 @@ fn sample_batch<T: Copy + Send + Sync, const BOUNDS: bool>(
 /// Результат подготовки: буфер копии уровня (размытый), оси координат и границы первого
 /// касания. Чанковый write-loop читает его между вызовами; атомарный путь — сразу.
 struct WaterPrep {
+    radii: [usize; 2],
+    pass: usize,
     buf: Vec<[f64; 4]>,
     w: usize,
     lx0: i32,
@@ -2367,6 +2528,27 @@ struct WaterPrep {
 }
 
 impl WaterPrep {
+    // Keep one ordinary working buffer per drawing thread, not oversized outliers.
+    fn recycle(self) {
+        if self.buf.capacity() <= 16 * 1024 * 1024 / std::mem::size_of::<[f64; 4]>() {
+            WATER_BUF.with(|b| *b.borrow_mut() = self.buf);
+        }
+    }
+
+    /// Resume at a pass boundary. No layer pixels are written until all four finish.
+    fn filter(&mut self, deadline: Option<Instant>) -> bool {
+        let h = self.buf.len() / self.w;
+        while self.pass < 4 {
+            let radius = self.radii[self.pass / 2];
+            crate::mix::box_blur(&mut self.buf, self.w, h, radius, self.pass % 2 == 1);
+            self.pass += 1;
+            if self.pass < 4 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Размытое в точке слоя: на уровне 0 — сама точка копии, выше — двулинейно между центрами.
     fn at(&self, x: i32, y: i32) -> [f64; 4] {
         if self.k == 1 {
@@ -2389,8 +2571,19 @@ impl WaterPrep {
 thread_local!(static WATER_BUF: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) });
 
 /// Подготовка воды: копия уровня (недостающие плитки — среднее квадратов k×k, параллельно),
-/// заполнение буфера, размытие и оси координат. Атомарна и дёшева (уровень — с запасом k×k).
+/// заполнение буфера, размытие и оси координат. Синхронный путь.
 fn water_blur_prep(
+    pixels: &ColorMap,
+    bounds: (i32, i32, i32, i32),
+    size: f32,
+    cache: &mut HashMap<(u32, Key), Box<[[f64; 4]]>>,
+) -> Option<WaterPrep> {
+    let mut prep = water_level_copy(pixels, bounds, size, cache)?;
+    prep.filter(None);
+    Some(prep)
+}
+
+fn water_level_copy(
     pixels: &ColorMap,
     bounds: (i32, i32, i32, i32),
     size: f32,
@@ -2425,15 +2618,20 @@ fn water_blur_prep(
     let shrink = |key: &Key| -> Box<[[f64; 4]]> {
         let mut out = vec![[0.0f64; 4]; side * side];
         if let Some(t) = pixels.tiles.get(key) {
-            for (i, px) in t.0.iter().enumerate() {
-                let (x, y) = (i % TILE as usize, i / TILE as usize);
-                let v = &mut out[(y / k as usize) * side + x / k as usize];
-                for c in 0..4 {
-                    v[c] += px[c] as f64;
+            // Each cell sums at most 8×8 u16 pixels, exactly representable in u32.
+            let k = k as usize;
+            for (rows, line) in t.0.chunks_exact(TILE as usize * k).zip(out.chunks_mut(side)) {
+                for (x, cell) in line.iter_mut().enumerate() {
+                    let mut sum = [0u32; 4];
+                    for row in rows.as_chunks::<{ TILE as usize }>().0 {
+                        for px in &row[x * k..(x + 1) * k] {
+                            for c in 0..4 {
+                                sum[c] += u32::from(px[c]);
+                            }
+                        }
+                    }
+                    *cell = sum.map(|v| f64::from(v) * scale);
                 }
-            }
-            for v in out.iter_mut() {
-                *v = v.map(|c| c * scale);
             }
         }
         out.into_boxed_slice()
@@ -2441,11 +2639,8 @@ fn water_blur_prep(
     let blocks: Vec<Box<[[f64; 4]]>> = if missing.len() < 4 || threads < 2 {
         missing.iter().map(shrink).collect()
     } else {
-        let per = missing.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let hs: Vec<_> = missing.chunks(per).map(|c| scope.spawn(move || c.iter().map(shrink).collect::<Vec<_>>())).collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
+        use rayon::prelude::*;
+        missing.par_iter().map(shrink).collect()
     };
     cache.extend(missing.into_iter().map(|key| (level, key)).zip(blocks));
     let mut buf = WATER_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -2470,17 +2665,8 @@ fn water_blur_prep(
     if w * h < 40_000 || threads < 2 {
         fill(0, &mut buf);
     } else {
-        let per = h.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (n, part) in buf.chunks_mut(per * w).enumerate() {
-                let fill = &fill;
-                scope.spawn(move || fill(n * per, part));
-            }
-        });
-    }
-    for r in [r1, r2] {
-        crate::mix::box_blur(&mut buf, w, h, r, false);
-        crate::mix::box_blur(&mut buf, w, h, r, true);
+        use rayon::prelude::*;
+        buf.par_chunks_mut(w).enumerate().for_each(|(j, line)| fill(j, line));
     }
     // В каждой строке дробная координата Y одинакова, а в каждом столбце — X.
     // Сохраняем те же операции f64 и порядок интерполяции, только не повторяем деление и floor
@@ -2494,7 +2680,7 @@ fn water_blur_prep(
     };
     let xs = if k == 1 { Vec::new() } else { axis(x0, x1, lx0) };
     let ys = if k == 1 { Vec::new() } else { axis(y0, y1, ly0) };
-    Some(WaterPrep { buf, w, lx0, ly0, xs, ys, k, x0, y0, x1, y1 })
+    Some(WaterPrep { radii: [r1, r2], pass: 0, buf, w, lx0, ly0, xs, ys, k, x0, y0, x1, y1 })
 }
 
 /// Атомарный путь Акварели: подготовка + полный write-loop одним вызовом (как до дробления).
@@ -2509,7 +2695,7 @@ fn water_blur(
     changed: &mut HashSet<Key>,
     cache: &mut HashMap<(u32, Key), Box<[[f64; 4]]>>,
 ) {
-    let Some(mut prep) = water_blur_prep(pixels, bounds, size, cache) else { return; };
+    let Some(prep) = water_blur_prep(pixels, bounds, size, cache) else { return; };
     let (x0, y0, x1, y1) = (prep.x0, prep.y0, prep.x1, prep.y1);
     let threads = crate::threads();
     // Пиксели сдвигаются к размытому на свою долю — по плиткам, плитки параллельно.
@@ -2567,7 +2753,7 @@ fn water_blur(
             pixels.tiles.insert(key, t);
         }
     }
-    WATER_BUF.with(|b| *b.borrow_mut() = std::mem::take(&mut prep.buf));
+    prep.recycle();
 }
 
 /// Maximum squared distance to any pixel centre in this tile.
@@ -2997,5 +3183,475 @@ mod hard_mask_tests {
             assert!(stroke.hard_mask == expected);
             assert!(stroke.mask == coverage);
         }
+    }
+}
+
+#[cfg(test)]
+mod mix_resume_tests {
+    use super::*;
+    #[test]
+    fn scatter_resumes_before_new_input_and_forced_finish() {
+        let mut stroke = Stroke::new(BrushParams {
+            size: 72., min_size: 1., spacing: 0.15,
+            scatter: Some(crate::scatter::ScatterParams {
+                each_shape: true, hue_jitter: 0.8, scattering: 0.3, count: 3, ..Default::default()
+            }),
+            ..Default::default()
+        });
+        stroke.shape_colors = Some(([240, 60, 30], [60, 30, 240]));
+        for x in [0., 360.] {
+            stroke.add_point(InputPoint { x, y: 10., pressure: 1. });
+        }
+        let mut pixels = ColorMap::new();
+        pixels.tiles.insert((0, 0), Tile::filled([2000, 0, 0, 32768]));
+        let mut expected = pixels.clone();
+        let mut originals = HashMap::new();
+        let mut before = HashMap::new();
+        let mut changed = HashSet::new();
+        let sel = Default::default();
+        let batch = Vec::from(std::mem::take(&mut stroke.pending));
+        lay_batch(&mut expected, &batch, &stroke.hard_mask, [0.; 4], None, false, &sel, &mut before, &mut changed);
+        let mut lay = LayState::build(&batch, [0.; 4], None, false);
+        // Simulate a pause after one tile regardless of host CPU count.
+        let remaining = lay.jobs.split_off(1);
+        assert!(!remaining.is_empty());
+        step_lay(&mut lay, &batch, &mut pixels, &stroke.hard_mask, &sel, &mut originals, &mut stroke.touched, None);
+        lay.jobs.extend(remaining);
+        stroke.color_partial = Some((batch, lay));
+        assert!(stroke.has_partial_mix() && stroke.mix_write_in_progress());
+        stroke.add_point(InputPoint { x: 20., y: 10., pressure: 1. });
+        let mut mask = stroke.hard_mask.clone();
+        for d in &stroke.pending {
+            add_to_hard_mask(&mut mask, d.x, d.y, &d.shape);
+        }
+        lay_batch(&mut expected, stroke.pending.make_contiguous(), &mask, [0.; 4], None, false, &sel, &mut before, &mut changed);
+        stroke.paint_mixed(&mut pixels, [0; 3], false, &sel, &mut originals, true);
+        assert!(!stroke.has_partial_mix() && !stroke.mix_write_in_progress());
+        assert!(stroke.hard_mask == mask);
+        assert!(pixels == expected);
+        assert!(originals == before);
+        assert_eq!(stroke.touched, changed);
+    }
+
+    #[test]
+    fn smudge_reads_distant_color_with_bounded_snapshot() {
+        assert_eq!(smudge_pad(40, -8064., 0.), 40 + TILE / 2 + 2);
+        assert_eq!(smudge_pad(40, 0., 3.5), 46);
+        let mut pixels = ColorMap::new();
+        // Only the middle of the canvas is red. Neither dab overlaps this band.
+        for tx in 2..126 {
+            pixels.tiles.insert((tx, 0), Tile::filled([32768, 0, 0, 32768]));
+        }
+        let mut stroke = Stroke::new(BrushParams {
+            size: 32., min_size: 1., hardness: 0.5,
+            mix: Some(crate::mix::MixParams { smudge: true, ..crate::mix::MixParams::new(0., 0., 0.5) }),
+            ..Default::default()
+        });
+
+        stroke.add_point(InputPoint { x: 64., y: 32., pressure: 1. });
+        stroke.add_point(InputPoint { x: 8128., y: 32., pressure: 1. });
+        let last = stroke.pending.pop_back().unwrap();
+        stroke.pending.truncate(1);
+        stroke.pending.push_back(last);
+        let mut originals = HashMap::new();
+        stroke.paint_mixed(&mut pixels, [0; 3], false, &Default::default(), &mut originals, true);
+        assert!(pixels.get(8128, 32)[0] > 0);
+        assert_eq!(pixels.get(64, 32), [0; 4]);
+        assert!(!originals.is_empty() && originals.values().all(Option::is_none));
+    }
+
+    #[test]
+    fn solid_smudge_expands_at_color_boundary() {
+        let paint = |dense, color| {
+            let mut pixels = ColorMap::new();
+            let fill = [17235, 4331, 30001, 32768];
+            for x in 0..5 {
+                for y in -1..=1 {
+                    pixels.tiles.insert((x, y), Tile::filled(if x < 3 { fill } else { [2000, 21000, 0, 32768] }));
+                }
+            }
+            let mut stroke = Stroke::new(BrushParams {
+                size: 32., hardness: 0.1, min_size: 1., spacing: 0.25,
+                mix: Some(crate::mix::MixParams {
+                    smudge: true, smudge_color: color, smudge_uncolor: 0.,
+                    ..crate::mix::MixParams::new(0., 0., 0.5)
+                }),
+                ..Default::default()
+            });
+            let mut originals = HashMap::new();
+            for x in [48., 112., 216.] {
+                stroke.add_point(InputPoint { x, y: 32., pressure: 1. });
+                stroke.paint_mixed(&mut pixels, [255, 0, 0], false, &Default::default(), &mut originals, true);
+                let (r, carry, _) = stroke.smudge.values_mut().next().unwrap();
+                if x == 48. {
+                    assert!(*carry == SmudgeCarry::Solid(fill));
+                    if dense {
+                        *carry = SmudgeCarry::Dense(vec![fill.map(f32::from); (2 * *r + 1).pow(2) as usize]);
+                    }
+                } else if x == 112. && !dense && color == 0. {
+                    assert!(*carry == SmudgeCarry::Solid(fill));
+                    assert!(originals.is_empty());
+                } else {
+                    assert!(matches!(carry, SmudgeCarry::Dense(_)));
+                }
+            }
+            assert!(pixels.get(192, 32)[0] > 2000);
+            (pixels, originals)
+        };
+        for color in [0., 0.3] {
+            assert!(paint(false, color) == paint(true, color));
+        }
+    }
+
+    #[test]
+    fn sparse_smudge_matches_dense_pickup_and_drop() {
+        let draw = |dense: bool, color| {
+            let mut pixels = ColorMap::new();
+            if dense {
+                for x in 0..6 {
+                    pixels.tiles.insert((x, 0), Tile::filled([0; 4]));
+                }
+            }
+            pixels.tiles.insert((3, 0), Tile::filled([32768, 0, 0, 32768]));
+            let mut stroke = Stroke::new(BrushParams {
+                size: 32., hardness: 0.1, min_size: 1., spacing: 0.25,
+                mix: Some(crate::mix::MixParams {
+                    smudge: true, smudge_color: color, smudge_uncolor: 0.,
+                    ..crate::mix::MixParams::new(0., 0., 0.5)
+                }),
+                ..Default::default()
+            });
+            let mut originals = HashMap::new();
+            for x in [32., 96., 264.] {
+                stroke.add_point(InputPoint { x, y: 32., pressure: 1. });
+                stroke.paint_mixed(&mut pixels, [0, 255, 0], false, &Default::default(), &mut originals, true);
+                if x == 96. && color == 0. && !dense {
+                    assert_eq!(stroke.smudge.len(), 1);
+                    assert!(stroke.smudge.values().all(|s| s.1 == SmudgeCarry::Solid([0; 4])));
+                    assert!(originals.is_empty());
+                }
+            }
+            assert!(pixels.get(256, 39)[0] > 0);
+            assert_eq!(pixels.get(64, 32)[1] > 0, color > 0.);
+            pixels.read_rect(0, 0, 384, 64)
+        };
+        for color in [0., 0.3] {
+            assert!(draw(false, color) == draw(true, color));
+        }
+    }
+
+    #[test]
+    fn smudge_copies_match_independent_strokes() {
+        let mut base = ColorMap::new();
+        for x in 0..8 {
+            base.tiles.insert((x, 0), Tile::filled([((x + 1) * 4000) as u16, 0, 0, 32768]));
+        }
+        let draw = |pixels: &mut ColorMap, mirror, start, end| {
+            let mut stroke = Stroke::new(BrushParams {
+                size: 32., min_size: 1., spacing: 0.25,
+                mix: Some(crate::mix::MixParams { smudge: true, ..crate::mix::MixParams::new(0., 0., 0.5) }),
+                ..Default::default()
+            });
+            stroke.mirror = mirror;
+            let mut originals = HashMap::new();
+            for x in [start, end] {
+                stroke.add_point(InputPoint { x, y: 32., pressure: 1. });
+                while !stroke.pending.is_empty() {
+                    stroke.paint_smudge(pixels, [0; 3], false, &Default::default(), &mut originals, Some(Instant::now()));
+                }
+            }
+        };
+        let mut expected = base.clone();
+        draw(&mut expected, Mirror::default(), 48., 80.);
+        draw(&mut expected, Mirror::default(), 464., 432.);
+        assert!(expected != base);
+        let mut reflected = base.clone();
+        draw(&mut reflected, Mirror { x: Some(256.), ..Default::default() }, 48., 80.);
+        assert!(reflected == expected);
+
+        let mut wrapped = base.clone();
+        draw(&mut wrapped, Mirror { wrap: Some((512., 64.)), ..Default::default() }, 480., 544.);
+        let mut expected = base.clone();
+        draw(&mut expected, Mirror::default(), 480., 544.);
+        draw(&mut expected, Mirror::default(), -32., 32.);
+        assert!(wrapped.read_rect(0, 0, 512, 64) == expected.read_rect(0, 0, 512, 64));
+    }
+
+    #[test]
+    fn parallel_smudge_matches_single_thread_with_mask_and_undo() {
+        let draw = |threads, pause: bool| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let mut pixels = ColorMap::new();
+                let mut sel = crate::selection::Selection::default();
+                for y in -2..=2 {
+                    for x in -2..=2 {
+                        pixels.tiles.insert((x, y), Tile::filled([((x + 2) * 4000) as u16, 0, 0, 20000]));
+                        if y != 1 {
+                            sel.mask.tiles.insert((x, y), Tile::filled(16384));
+                        }
+                    }
+                }
+                let base = pixels.clone();
+                let mut stroke = Stroke::new(BrushParams {
+                    size: 288., min_size: 1., spacing: 0.07,
+                    mix: Some(crate::mix::MixParams {
+                        smudge: true, smudge_color: 0.2, smudge_uncolor: 0.,
+                        ..crate::mix::MixParams::new(0., 0., 0.5)
+                    }),
+                    ..Default::default()
+                });
+                for x in [-35.5, 59.25] {
+                    stroke.add_point(InputPoint { x, y: 12.75, pressure: 1. });
+                }
+                let mut originals = HashMap::new();
+                while !stroke.pending.is_empty() {
+                    stroke.paint_smudge(&mut pixels, [0, 255, 0], true, &sel, &mut originals, pause.then(Instant::now));
+                }
+                assert!(stroke.smudge.values().any(|s| (2 * s.0 + 1).pow(2) >= 40_000));
+                assert!(pixels != base);
+                assert_eq!(pixels.get(0, 0)[3], 20000);
+                assert_eq!(pixels.tiles[&(0, 1)], base.tiles[&(0, 1)]);
+                for (key, tile) in &originals {
+                    assert!(tile.as_ref() == base.tiles.get(key));
+                }
+                (pixels, originals, stroke.smudge, stroke.touched)
+            })
+        };
+        let expected = draw(1, false);
+        assert!(draw(3, false) == expected);
+        assert!(draw(3, true) == expected);
+    }
+
+    #[test]
+    fn smudge_resume_preserves_carry_pixels_and_undo() {
+        let mut base = ColorMap::new();
+        for x in -1..=4 {
+            base.tiles.insert((x, 0), Tile::filled([((x + 1) * 6000) as u16, 0, 0, 32768]));
+        }
+        let draw = |pause| {
+            let mut pixels = base.clone();
+            let mut stroke = Stroke::new(BrushParams {
+                size: 40., min_size: 1.,
+                mix: Some(crate::mix::MixParams { smudge: true, ..crate::mix::MixParams::new(0., 0., 0.5) }),
+                ..Default::default()
+            });
+            for x in [-22., 250.] {
+                stroke.add_point(InputPoint { x, y: 32., pressure: 1. });
+            }
+            assert!(stroke.pending.len() > 2);
+            let mut originals = HashMap::new();
+            let sel = Default::default();
+            if pause {
+                while !stroke.pending.is_empty() {
+                    let n = stroke.pending.len();
+                    stroke.paint_smudge(&mut pixels, [0; 3], false, &sel, &mut originals, Some(Instant::now()));
+                    assert_eq!(stroke.pending.len(), n - 1);
+                    assert_eq!(stroke.has_partial_mix(), n > 1);
+                }
+            } else {
+                stroke.paint_mixed(&mut pixels, [0; 3], false, &sel, &mut originals, true);
+            }
+            assert!(pixels != base);
+            for (key, tile) in &originals {
+                assert!(tile.as_ref() == base.tiles.get(key));
+            }
+            (pixels, originals, stroke.smudge)
+        };
+        assert!(draw(true) == draw(false));
+    }
+
+
+    #[test]
+    fn blur_preserves_first_undo_snapshot_and_skips_untouched_tiles() {
+        let mut pixels = ColorMap::new();
+        let mut originals = HashMap::new();
+        let mut changed = HashSet::new();
+        let keys: Vec<_> = (0..12).map(|x| (x, 0)).collect();
+        for &key in &keys {
+            pixels.tiles.insert(key, Tile::filled([0, 0, 0, 32768]));
+        }
+        let original = pixels.clone();
+        let width = 12 * TILE as usize;
+        let mut weights = vec![0.5; width * TILE as usize];
+        // The first tile remains untouched on every row.
+        for row in weights.chunks_mut(width) {
+            row[..TILE as usize].fill(-1.);
+        }
+        let weights = Bands { x0: 0, y0: 0, w: width, per: TILE as usize, parts: vec![weights] };
+        for _ in 0..2 {
+            let prep = water_blur_prep(&pixels, (0, 0, width as i32 - 1, TILE - 1), 32., &mut HashMap::new()).unwrap();
+            let mut write = BlurWrite { jobs: keys.clone(), pos: 0 };
+            assert!(step_water_blur(&mut write, &prep, &weights, &Default::default(),
+                &mut pixels, &mut originals, &mut changed, None));
+            assert_eq!(originals.len(), 11);
+            assert!(!originals.contains_key(&keys[0]));
+            for key in &keys[1..] {
+                assert!(originals[key].as_ref() == original.tiles.get(key));
+            }
+            assert!(pixels != original);
+        }
+    }
+
+    #[test]
+    fn fast_edge_cannot_schedule_the_whole_watercolor_centre() {
+        assert_eq!(mix_portion(usize::MAX, 12, 1444), 288);
+        assert_eq!(mix_portion(37, 12, 1444), 37);
+        assert_eq!(mix_portion(0, 12, 1444), 12);
+        assert_eq!(mix_portion(usize::MAX, 12, 3), 3);
+        assert_eq!(mix_portion(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn large_watercolor_recycles_level_and_overwrites_old_colors() {
+        WATER_BUF.with(|b| *b.borrow_mut() = Vec::new());
+        let mut pixels = ColorMap::new();
+        pixels.set(0, 0, [32768, 0, 0, 32768]);
+        let mut stroke = Stroke::new(BrushParams {
+            size: 1500., min_size: 1., hardness: 0.5,
+            mix: Some(crate::mix::MixParams { blur: true, ..crate::mix::MixParams::new(0.3, 0.3, 0.5) }),
+            ..Default::default()
+        });
+        stroke.add_point(InputPoint { x: 0., y: 0., pressure: 1. });
+        stroke.paint_mixed(&mut pixels, [0, 0, 255], false, &Default::default(), &mut HashMap::new(), true);
+        let ptr = WATER_BUF.with(|b| {
+            assert!(!b.borrow().is_empty());
+            b.borrow().as_ptr()
+        });
+        let copy = water_level_copy(&ColorMap::new(), (-128, -128, 128, 128), 128., &mut HashMap::new()).unwrap();
+        assert_eq!(copy.buf.as_ptr(), ptr);
+        assert!(copy.buf.iter().all(|px| *px == [0.; 4]));
+    }
+
+    #[test]
+    fn water_filter_resumes_each_pass_and_finishes_on_release() {
+        let mut base = ColorMap::new();
+        base.set(7, 9, [32768, 0, 0, 32768]);
+        base.set(-5, 13, [0, 12345, 0, 16384]);
+        let bounds = (-64, -64, 255, 191);
+        let size = 64.;
+        let mut cache = HashMap::new();
+        let reference = water_blur_prep(&base, bounds, size, &mut cache).unwrap();
+        for pause_after in 1..=4 {
+            let mut prep = water_level_copy(&base, bounds, size, &mut cache).unwrap();
+            assert_ne!(prep.buf, reference.buf);
+            for pass in 1..=pause_after {
+                assert_eq!(prep.filter(Some(Instant::now())), pass == 4);
+                assert_eq!(prep.pass, pass);
+            }
+            assert!(prep.filter(None));
+            assert_eq!(prep.buf, reference.buf);
+            assert!(prep.filter(None));
+            assert_eq!(prep.buf, reference.buf);
+        }
+    }
+    #[test]
+    fn water_level_matches_direct_average_at_all_scales() {
+        let mut base = ColorMap::new();
+        let mut tile = Tile::filled([0u16; 4]);
+        for (i, px) in tile.0.iter_mut().enumerate() {
+            *px = [i as u16, (i * 13) as u16, 32768, u16::MAX];
+        }
+        base.tiles.insert((-1, 0), tile.clone());
+        let mut cache = HashMap::new();
+        for level in 0..=3 {
+            let k = 1usize << level;
+            let side = TILE as usize / k;
+            let size = (16 * k) as f32;
+            let bounds = (-TILE, 0, 1, TILE - 1);
+            let first = water_blur_prep(&base, bounds, size, &mut cache).unwrap();
+            let mut expected = vec![[0.0; 4]; side * side];
+            for (i, px) in tile.0.iter().enumerate() {
+                let index = (i / TILE as usize / k) * side + (i % TILE as usize) / k;
+                for c in 0..4 {
+                    expected[index][c] += f64::from(px[c]) / (ONE as usize * k * k) as f64;
+                }
+            }
+            assert_eq!(&*cache[&(level, (-1, 0))], expected.as_slice());
+            assert!(cache[&(level, (0, 0))].iter().all(|p| *p == [0.; 4]));
+            let cached = water_blur_prep(&base, bounds, size, &mut cache).unwrap();
+            assert_eq!(first.buf, cached.buf);
+        }
+    }
+
+
+    #[test]
+    fn paused_lay_leaves_future_tiles_in_place() {
+        let mut stroke = Stroke::new(BrushParams {
+            size: 800., min_size: 1.,
+            mix: Some(crate::mix::MixParams::new(0.3, 0.3, 0.5)),
+            ..Default::default()
+        });
+        stroke.add_point(InputPoint { x: 500., y: 500., pressure: 1. });
+        let mut base = ColorMap::new();
+        base.tiles.insert((500 / TILE, 500 / TILE), Tile::filled([0, 0, 0, 32768]));
+        let batch = Vec::from(stroke.pending);
+        let render = |paused: bool| {
+            let mut pixels = base.clone();
+            let mut state = LayState::build(&batch, [1., 0., 0., 1.], None, false);
+            assert!(pixels == base, "planning removed tiles");
+            let count = state.jobs.len();
+            let mut originals = HashMap::new();
+            let mut changed = HashSet::new();
+            for _ in 0..count {
+                let start = state.pos;
+                let done = step_lay(&mut state, &batch, &mut pixels, &stroke.hard_mask,
+                    &Default::default(), &mut originals, &mut changed, paused.then(Instant::now));
+                assert!(state.pos > start);
+                assert_eq!(state.jobs.len(), count);
+                if done {
+                    assert_eq!(state.pos, count);
+                    for key in &changed { assert!(originals[key].as_ref() == base.tiles.get(key)); }
+                    return pixels;
+                }
+            }
+            panic!("lay did not finish");
+        };
+        let expected = render(false);
+        assert!(expected != base);
+        assert!(render(true) == expected);
+        // Indexed results must stay paired with the right tile even on a smaller pool.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        assert!(pool.install(|| render(true)) == expected);
+    }
+
+    #[test]
+    fn paused_blur_applies_each_tile_once() {
+        // Exercise the parallel branch (area >= 40,000) even on small machines.
+        let count = (crate::threads() * 3 + 1).max(12);
+        let width = count * TILE as usize;
+        let mut base = ColorMap::new();
+        let keys: Vec<_> = (0..count as i32).map(|tx| (tx, 0)).collect();
+        for &key in &keys {
+            base.tiles.insert(key, Tile::filled([0, 0, 0, 32768]));
+            base.set(key.0 * TILE + 4, 0, [32768, 0, 0, 32768]);
+        }
+        let prep = water_blur_prep(&base, (0, 0, width as i32 - 1, TILE - 1), 32., &mut HashMap::new()).unwrap();
+        let weights = Bands { x0: 0, y0: 0, w: width, per: TILE as usize, parts: vec![vec![0.5; width * TILE as usize]] };
+        let render = |paused: bool| {
+            let mut pixels = base.clone();
+            let jobs = keys.clone();
+            let mut write = BlurWrite { jobs, pos: 0 };
+            let mut originals = HashMap::new();
+            let mut seen = HashSet::new();
+            for _ in 0..=count {
+                let mut changed = HashSet::new();
+                let done = step_water_blur(&mut write, &prep, &weights, &Default::default(),
+                    &mut pixels, &mut originals, &mut changed, paused.then(Instant::now));
+                assert_eq!(pixels.tiles.len(), count);
+                assert!(!changed.is_empty(), "no progress");
+                assert!(changed.iter().all(|k| seen.insert(*k)), "tile blurred twice");
+                if done {
+                    assert_eq!(seen.len(), count);
+                    assert_eq!(originals.len(), count);
+                    for k in &keys { assert!(originals[k].as_ref() == base.tiles.get(k)); }
+                    return pixels;
+                }
+            }
+            panic!("blur did not finish");
+        };
+        let expected = render(false);
+        assert!(expected != base);
+        assert!(render(true) == expected);
     }
 }

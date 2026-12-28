@@ -58,6 +58,11 @@ impl VirtualPen {
         self.next >= self.samples.len()
     }
 
+    pub fn ends_with_navigation(&self) -> bool {
+        self.samples.last().is_some_and(|s| matches!(s.phase,
+            Phase::Wheel | Phase::MDown | Phase::MMove | Phase::MUp))
+    }
+
     /// Образцы, время которых пришло.
     pub fn due(&mut self) -> Vec<Sample> {
         if self.warmup > 0 {
@@ -167,6 +172,12 @@ mod tests {
         assert_eq!(s[3].phase, Phase::MDown);
         assert_eq!(s[4].phase, Phase::MMove);
         assert_eq!(s[5].phase, Phase::MUp);
+        let mut vp = VirtualPen { samples: s, next: 6, started: None, warmup: 0 };
+        assert!(vp.ends_with_navigation());
+        vp.samples.truncate(3);
+        assert!(vp.ends_with_navigation());
+        vp.samples.last_mut().unwrap().phase = Phase::Up;
+        assert!(!vp.ends_with_navigation());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

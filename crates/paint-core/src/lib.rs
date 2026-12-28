@@ -1,6 +1,9 @@
 //! Ядро редактора: пиксели, плитки, слои, наложение, кисть, штрих, документ.
 //! От интерфейса и планшета не зависит — всё проверяется тестами и рендером в файл.
 
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", not(target_feature = "crt-static")))]
+mod linux_libm;
+
 pub mod adjust;
 pub mod anim;
 pub mod colorize;

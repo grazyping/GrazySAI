@@ -133,18 +133,14 @@ fn blur_rows(buf: &mut [[f64; 4]], w: usize, r: usize) {
         buf.chunks_mut(w).for_each(one);
         return;
     }
-    let per = (buf.len() / w).div_ceil(threads) * w;
-    std::thread::scope(|scope| {
-        for part in buf.chunks_mut(per) {
-            scope.spawn(move || part.chunks_mut(w).for_each(one));
-        }
-    });
+    use rayon::prelude::*;
+    buf.par_chunks_mut(w).for_each(one);
 }
 
 /// Указатель на буфер для потоков, пишущих в непересекающиеся столбцы.
 #[derive(Clone, Copy)]
 struct Cols(*mut [f64; 4]);
-// SAFETY: каждый поток пишет только в свои столбцы, буфер живёт дольше потоков (thread::scope).
+// SAFETY: каждый поток пишет только в свои столбцы, буфер жив до завершения for_each.
 unsafe impl Send for Cols {}
 // SAFETY: то же — общие данные не читаются и не пишутся одновременно.
 unsafe impl Sync for Cols {}
@@ -162,7 +158,7 @@ fn blur_columns(buf: &mut [[f64; 4]], w: usize, h: usize, r: usize) {
         let bw = x1 - x0;
         let mut local = vec![[0.0f64; 4]; bw * h];
         // SAFETY: полоса k — только столбцы x0..x1, другие потоки их не трогают; буфер жив,
-        // пока идут потоки (scope).
+        // пока выполняется for_each.
         unsafe {
             for y in 0..h {
                 for j in 0..bw {
@@ -186,18 +182,8 @@ fn blur_columns(buf: &mut [[f64; 4]], w: usize, h: usize, r: usize) {
         (0..bands).for_each(band);
         return;
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k >= bands {
-                    break;
-                }
-                band(k);
-            });
-        }
-    });
+    use rayon::prelude::*;
+    (0..bands).into_par_iter().for_each(band);
 }
 
 /// Средний цвет холста под пачкой: сумма предумноженных каналов 0..=1 и число пикселей.

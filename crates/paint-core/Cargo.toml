@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon = "1.12"
 image = { version = "0.25.10", default-features = false }
 image-webp = "0.2"
 jpeg-encoder = "0.6"

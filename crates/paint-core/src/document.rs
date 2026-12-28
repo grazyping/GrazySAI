@@ -141,7 +141,7 @@ impl LiveStroke {
         Self { uid: Some(uid), ..Self::new(path, stroke, rgb) }
     }
 
-    fn resolve(&mut self, doc: &Document) -> bool {
+    pub fn resolve(&mut self, doc: &Document) -> bool {
         let current = doc.layer(&self.path).map(|l| l.uid);
         let Some(uid) = self.uid else {
             self.uid = current;
@@ -444,12 +444,17 @@ impl Document {
     }
 
     pub fn layer_mut(&mut self, path: &[usize]) -> Option<&mut Layer> {
+        self.layer_mut_with_selection(path).map(|(layer, _)| layer)
+    }
+
+    /// Borrow the active mask without cloning it on every pointer movement.
+    pub fn layer_mut_with_selection(&mut self, path: &[usize]) -> Option<(&mut Layer, &Selection)> {
         let (first, rest) = path.split_first()?;
         let mut layer = self.layers.get_mut(*first)?;
         for i in rest {
             layer = layer.children.as_mut()?.get_mut(*i)?;
         }
-        Some(layer)
+        Some((layer, &self.selection))
     }
 
     /// Завершает штрих: переносит его на слой и запоминает для отмены.

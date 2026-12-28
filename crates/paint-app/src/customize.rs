@@ -80,6 +80,15 @@ pub struct QuickSet {
     pub cmds: Vec<String>,
 }
 
+impl QuickSet {
+    fn add_command(&mut self, cmd: &Cmd) -> bool {
+        let id = cmd.id();
+        if self.cmds.contains(&id) { return false; }
+        self.cmds.push(id);
+        true
+    }
+}
+
 /// Состояние окон настройки.
 pub struct CustomUi {
     pub quick: Vec<QuickSet>,
@@ -183,12 +192,23 @@ impl CustomUi {
 }
 
 impl PaintApp {
-    /// Все команды для поиска.
     fn ensure_actions_loaded(&mut self) {
         if !self.actions.loaded {
             self.actions.sets = crate::actions::load();
             self.actions.loaded = true;
         }
+    }
+
+    fn all_commands(&mut self) -> Vec<Cmd> {
+        self.ensure_actions_loaded();
+        let mut v: Vec<Cmd> = keys::ALL.iter().map(|x| Cmd::Key(x.0)).collect();
+        v.extend(FILTERS.iter().map(|k| Cmd::Filter(*k)));
+        v.extend((0..crate::layer_style::kinds().len()).map(Cmd::Adjust));
+        v.extend((0..WINDOWS.len() as u8).map(Cmd::Window));
+        for s in &self.actions.sets {
+            v.extend(s.actions.iter().map(|a| Cmd::Auto(s.name.clone(), a.name.clone())));
+        }
+        v
     }
 
     pub(crate) fn run_cmd(&mut self, c: &Cmd) {
@@ -392,8 +412,8 @@ impl PaintApp {
         let mut run: Option<Cmd> = None;
         let mut changed = false;
         egui::Window::new(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show_fitted(ctx, |ui| {
-            let c = &mut self.custom;
             ui.horizontal(|ui| {
+                let c = &mut self.custom;
                 let cur = c.quick.get(c.quick_set).map(|s| s.name.clone()).unwrap_or_default();
                 egui::ComboBox::from_id_salt("quick_set").selected_text(cur).width(120.0).show_ui(ui, |ui| {
                     for (i, s) in c.quick.iter().enumerate() {
@@ -422,8 +442,22 @@ impl PaintApp {
                         changed |= ui.text_edit_singleline(&mut s.name).changed();
                     }
                 });
+                ui.menu_button_scrolled("+", |ui| {
+                    for cmd in self.all_commands() {
+                        let (icon, label) = cmd.label();
+                        if ui.button(menu_icons::with_icon(icon, &label)).clicked() {
+                            let c = &mut self.custom;
+                            if let Some(set) = c.quick.get_mut(c.quick_set) {
+                                changed |= set.add_command(&cmd);
+                            }
+                            ui.close_menu();
+                            break;
+                        }
+                    }
+                });
             });
             ui.separator();
+            let c = &mut self.custom;
             let Some(set) = c.quick.get_mut(c.quick_set) else { return };
             let mut remove = None;
             let mut swap = None;
@@ -570,6 +604,26 @@ mod tests {
             names.clear();
             assert_eq!(next_numbered_name(pattern, names.iter().map(String::as_str)), name(1));
         }
+    }
+
+    #[test]
+    fn empty_quick_set_accepts_commands_and_persists() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.actions.loaded = true;
+        let cmds = app.all_commands();
+        let set = &mut app.custom.quick[0];
+        set.cmds.clear();
+        assert!(!cmds.is_empty());
+        for cmd in cmds {
+            assert!(set.add_command(&cmd));
+            assert!(!set.add_command(&cmd));
+            assert_eq!(Cmd::from_id(set.cmds.last().unwrap()), Some(cmd));
+        }
+        let mut settings = crate::settings::Settings::default();
+        app.custom.save(&mut settings);
+        let mut restored = CustomUi::default();
+        restored.load(&crate::settings::Settings::from_text(&settings.to_text()));
+        assert_eq!(restored.quick, app.custom.quick);
     }
 
     #[test]

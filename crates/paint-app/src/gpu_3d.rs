@@ -141,7 +141,16 @@ impl Scene3dGpu {
         Scene3dGpu { targets: None, pipelines, layout, sampler, white, key: None, buffers: None, textures: HashMap::new(), gpu }
     }
 
+    #[cfg(test)]
     fn draw(&mut self, scene: &Scene, models: &[Arc<Model>], w: u32, h: u32) -> Option<Vec<u8>> {
+        self.draw_mapped(scene, models, w, h, |data, stride| {
+            if data.is_empty() { return vec![0; w as usize * h as usize * 4]; }
+            data.chunks(stride).flat_map(|line| line[..w as usize * 4].iter().copied()).collect()
+        })
+    }
+
+    fn draw_mapped<T>(&mut self, scene: &Scene, models: &[Arc<Model>], w: u32, h: u32,
+        convert: impl FnOnce(&[u8], usize) -> T) -> Option<T> {
         let mode = match scene.display {
             Display::Lit => 0u32,
             Display::Clay => 1,
@@ -163,10 +172,20 @@ impl Scene3dGpu {
             self.key = None;
             return None;
         }
-        done
+        let stride = done?;
+        if stride == 0 { return Some(convert(&[], 0)); }
+        let read = &self.targets.as_ref()?.read;
+        // Drop the mapped view before unmapping, including during unwinding.
+        struct Unmap<'a>(&'a wgpu::Buffer);
+        impl Drop for Unmap<'_> {
+            fn drop(&mut self) { self.0.unmap(); }
+        }
+        let _guard = Unmap(read);
+        let data = read.slice(..).get_mapped_range();
+        Some(convert(&data, stride))
     }
 
-    fn draw_inner(&mut self, scene: &Scene, models: &[Arc<Model>], w: u32, h: u32, mode: u32) -> Option<Vec<u8>> {
+    fn draw_inner(&mut self, scene: &Scene, models: &[Arc<Model>], w: u32, h: u32, mode: u32) -> Option<usize> {
         let device = self.gpu.device.clone();
         let queue = self.gpu.queue.clone();
         // поза, морфы, состав сцены — без камеры, света и вида
@@ -185,7 +204,7 @@ impl Scene3dGpu {
             if mesh.indices.is_empty() {
                 self.key = None;
                 self.buffers = None;
-                return Some(vec![0; w as usize * h as usize * 4]);
+                return Some(0);
             }
             let max = device.limits().max_buffer_size;
             if mesh.vertices.len() as u64 * 32 > max || mesh.indices.len() as u64 * 4 > max {
@@ -283,27 +302,23 @@ impl Scene3dGpu {
         if !rx.recv().unwrap_or(false) {
             return None;
         }
-        let data = slice.get_mapped_range();
-        let mut out = vec![0u8; w as usize * h as usize * 4];
-        for (o, line) in out.chunks_mut(w as usize * 4).zip(data.chunks(row as usize)) {
-            o.copy_from_slice(&line[..w as usize * 4]);
-        }
-        drop(data);
-        read.unmap();
-        Some(out)
+        Some(row as usize)
     }
 }
 
-/// Предпросмотр сцены `w`×`h`: RGBA8 без предумножения, как `paint_3d::render::render`.
+/// Предпросмотр сцены сразу в плитки слоя.
 /// `None` — лёгкая сцена, контур или нет видеокарты: считает процессор.
-pub fn render(scene: &Scene, models: &[Arc<Model>], w: u32, h: u32) -> Option<Vec<u8>> {
+pub fn render(scene: &Scene, models: &[Arc<Model>], w: u32, h: u32, output: (u32, u32)) -> Option<paint_core::tile::ColorMap> {
     if std::env::var("PAINT_GPU_3D").as_deref() == Ok("off") || models.iter().map(|m| m.triangles).sum::<usize>() < MIN_TRIS {
         return None;
     }
     let gpu = gpu_filter::current()?;
     let t = std::time::Instant::now();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let r = st.get_or_insert_with(|| Scene3dGpu::new(gpu)).draw(scene, models, w, h);
+    let r = st.get_or_insert_with(|| Scene3dGpu::new(gpu)).draw_mapped(scene, models, w, h, |data, stride| {
+        if data.is_empty() { return paint_core::tile::ColorMap::new(); }
+        paint_3d::preview_strided(data, stride, w, h, output.0, output.1)
+    });
     if std::env::var_os("PAINT_TIMING").is_some() {
         eprintln!("3D на видеокарте: {:?}, вышло {}", t.elapsed(), r.is_some());
     }
@@ -396,9 +411,9 @@ mod tests {
                 for pass in 0..7 {
                     scene.camera.yaw += 0.015;
                     let t = Instant::now();
-                    let img = renderer.draw(&scene, &models, rw, rh).expect("GPU preview");
-                    let gpu = t.elapsed();
-                    let px = paint_3d::preview_colormap(&img, rw, rh, w, h);
+                    let (gpu, px) = renderer.draw_mapped(&scene, &models, rw, rh, |data, stride| {
+                        (t.elapsed(), paint_3d::preview_strided(data, stride, rw, rh, w, h))
+                    }).expect("GPU preview");
                     eprintln!("scale {scale} pass {pass} GPU {gpu:?} total {:?} tiles {}", t.elapsed(), px.tiles.len());
                     assert!(!px.tiles.is_empty());
                 }
@@ -449,6 +464,13 @@ mod tests {
         let c = r.draw(&scene, &models, 200, 200).unwrap();
         assert_ne!(r.buffers.as_ref().unwrap().0.global_id(), p);
         assert_ne!(b, c);
+        // 800 bytes per row are padded to 1024 on the GPU.
+        for (w, h) in [(200, 200), (401, 403)] {
+            let direct = r.draw_mapped(&scene, &models, 200, 200, |bytes, stride| {
+                paint_3d::preview_strided(bytes, stride, 200, 200, w, h)
+            }).unwrap();
+            assert!(direct == paint_3d::preview_colormap(&c, 200, 200, w, h));
+        }
     }
 
     /// Замер: `cargo test --release -p paint-app scene_speed -- --ignored --nocapture`.

@@ -532,6 +532,7 @@ S-кривая = S-Kurve
 Создать холст = Neue Leinwand
 
 # Плавающий вид (0.8.30)
+Холсты в отдельных окнах = Leinwände in eigenen Fenstern
 Новый плавающий вид = Neue schwebende Ansicht
 Плавающий вид = Schwebende Ansicht
 
@@ -1647,3 +1648,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 В одной кисти допускается до 256 отпечатков = Ein Pinsel darf höchstens 256 Pinselspitzen enthalten
 Слишком много файлов в ZIP. Разделите набор на части. = Zu viele Dateien im ZIP-Archiv. Teilen Sie das Set auf.
 В палитре нет доступных цветов RGB = Die Palette enthält keine verwendbaren RGB-Farben
+Настольный интерфейс = Desktop-Oberfläche
+Мобильный интерфейс = Mobile Oberfläche

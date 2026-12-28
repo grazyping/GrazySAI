@@ -39,6 +39,7 @@ mod gpu_filter;
 mod puppet_ui;
 mod timeline;
 mod dock;
+mod document_windows;
 mod customize;
 mod lassofill;
 mod layer_style;
@@ -616,6 +617,7 @@ enum ShapeTool {
 /// Идёт правка кривых слоя контура: рабочая копия кривых, исходные кривые и пиксели (для
 /// отмены одной записью), захваченный узел.
 struct LineEdit {
+    tool: LineTool,
     uid: u64,
     path: Vec<usize>,
     shapes: Vec<paint_formats::sai2_vector::Shape>,
@@ -1165,6 +1167,9 @@ impl LayoutClass {
 /// Класс раскладки по меньшей стороне вьюпорта — не зависит от ориентации экрана:
 /// телефон и портретно, и горизонтально получает мобильную раскладку.
 fn layout_class(ctx: &egui::Context) -> LayoutClass {
+    if let Some(class) = ctx.data(|d| d.get_temp::<LayoutClass>(egui::Id::new("android_shell"))) {
+        return class;
+    }
     let r = ctx.screen_rect();
     LayoutClass::from_min_side(r.width().min(r.height()))
 }
@@ -1273,6 +1278,15 @@ fn resolve_preview(doc: &Document, uid: u64, path: &mut Vec<usize>) -> bool {
     let Some(current) = doc.picked_roots(&std::collections::HashSet::from([uid])).pop() else { return false };
     *path = current;
     true
+}
+
+fn selection_preview(old: u16, brush: u16, subtract: bool) -> u16 {
+    use paint_core::pixel::ONE;
+    if subtract {
+        (old as u32 * (ONE - brush as u32) / ONE) as u16
+    } else {
+        old.max(brush)
+    }
 }
 
 impl GradientEdit {
@@ -1616,6 +1630,7 @@ fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4
 /// Штрих «Ликсефа» (#372): путь слоя, снимки плиток для отмены (первое касание за штрих),
 /// последняя точка в координатах холста.
 struct DeformStroke {
+    released: bool,
     path: Vec<usize>,
     originals: std::collections::HashMap<Key, Option<paint_core::tile::Tile<paint_core::pixel::Px>>>,
     last: Option<Vec2>,
@@ -1959,6 +1974,9 @@ struct PaintApp {
     /// Телефон: холст-первым — один раз на запуск закрываем боковые панели (флаг не
     /// персистится, действует на каждый запуск; заново открыть можно меню «Вид»).
     phone_canvas_first: bool,
+    android_desktop: Option<bool>,
+    switch_shell: bool,
+    desktop_panels: [bool; 4],
     mobile_more: bool,
     mobile_menu_open: bool,
     mobile_menu_press: bool,
@@ -2064,8 +2082,8 @@ struct PaintApp {
     tile_pixels: Vec<Color32>,
     /// Заголовок окна, отправленный системе последним.
     last_title: String,
-    /// Сохранять допуск пера до отпускания кнопки.
-    click_focus_since: Option<Instant>,
+    /// Ignore tablet packets from before a focus change or a return to the mouse.
+    pen_sample_since: Option<Instant>,
     pen_click_active: bool,
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
@@ -2214,6 +2232,7 @@ struct PaintApp {
     transform_kind: TransformKind,
     /// Плавающий вид, если открыт.
     float_view: Option<FloatView>,
+    windows: document_windows::Workspace,
     /// Какой вид сейчас рисуется (0 — главный, 1 — плавающий) и какой принимает ввод.
     drawing_view: u8,
     input_view: u8,
@@ -2273,7 +2292,7 @@ struct PaintApp {
     /// Живой предпросмотр цвета выделения во время штриха SelPen (отдельный кэш: ключи
     /// плиток маски штриха совпадают с ключами выделения, но содержимое другое).
     sel_stroke_tint: std::collections::HashMap<Key, egui::TextureHandle>,
-    sel_stroke: Option<(Stroke, Vec<Vec2>)>,
+    sel_stroke: Option<Stroke>,
     /// Штрих «Ликсефа» (#372): вытеснение пикселей со снимками для отмены.
     deform_stroke: Option<DeformStroke>,
     /// Мазок пера на слое контура: точки с нажимом (станут кривой при отрыве пера).
@@ -2447,6 +2466,9 @@ impl PaintApp {
             settings_warning: Default::default(),
             chosen_language: None,
             phone_canvas_first: false,
+            android_desktop: None,
+            switch_shell: false,
+            desktop_panels: [true; 4],
             mobile_more: false,
             mobile_menu_open: false,
             mobile_menu_press: false,
@@ -2516,7 +2538,7 @@ impl PaintApp {
             disp_evicted: HashSet::new(),
             tile_pixels: Vec::new(),
             last_title: String::new(),
-            click_focus_since: None,
+            pen_sample_since: None,
             pen_click_active: false,
             queue: VecDeque::new(),
             queued: HashSet::new(),
@@ -2626,6 +2648,7 @@ impl PaintApp {
             win: WindowOpts::default(),
             tabs: vec![None],
             float_view: None,
+            windows: Default::default(),
             drawing_view: 0,
             input_view: 0,
             active_tab: 0,
@@ -2996,6 +3019,12 @@ app.open_canvas_dialog(d == "resolution")
         self.win.menu_size = s.f32("menu_size").filter(|v| v.is_finite()).unwrap_or(12.0).clamp(12.0, 18.0);
         if let Some(v) = s.f32("ui_scale") {
             self.win.ui_scale = v.clamp(1.0, 2.0);
+        }
+        if cfg!(target_os = "android") || cfg!(test) {
+            self.android_desktop = s.bool("android.desktop");
+            for (i, visible) in self.desktop_panels.iter_mut().enumerate() {
+                s.read_bool(&format!("android.panel.{i}"), visible);
+            }
         }
         s.read_bool("tools_right", &mut self.win.tools_right);
         for (i, k) in SHOW_KEYS.iter().enumerate() {
@@ -3452,6 +3481,13 @@ app.open_canvas_dialog(d == "resolution")
         s.set("menu_size", w.menu_size);
         s.set("ui_scale", w.ui_scale);
         s.set("opt.stages", self.stages_enabled as u8);
+        if let Some(desktop) = self.android_desktop {
+            s.set("android.desktop", desktop as u8);
+            for i in 0..4 {
+                let visible = if desktop { w.show[i] } else { self.desktop_panels[i] };
+                s.set(&format!("android.panel.{i}"), visible as u8);
+            }
+        }
         s.set("tools_right", w.tools_right as u8);
         for (i, k) in SHOW_KEYS.iter().enumerate() {
             s.set(k, w.show[i] as u8);
@@ -7353,6 +7389,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn frame_pending(&self) -> bool {
         self.gradient_pending || self.brush_pending || self.style_pending
+            || self.live.as_ref().is_some_and(|l| l.stroke.mix_write_in_progress())
     }
 
     fn tile_visible(&self, k: Key) -> bool {
@@ -7411,7 +7448,9 @@ app.open_canvas_dialog(d == "resolution")
         // а не волной по плиткам; штрих правит понемногу и виден сразу
         // (пока что-то тащат мышью — перенос, трансформация — показывать по ходу)
         let dragging = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.pointer.is_decidedly_dragging()));
-        if fresh.len() > 64 && !self.display.is_empty() && !dragging {
+        // A released Liquify stroke still advances in complete batches. Do not
+        // start another global hold before the previous batch can be presented.
+        if fresh.len() > 64 && !self.display.is_empty() && !dragging && !self.deform_released() {
             self.hold = Some(self.hold.unwrap_or_else(Instant::now));
         }
         for k in fresh {
@@ -7475,7 +7514,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         let changed = self.render_pending_tiles(budget);
-        if changed && (self.live.is_some() || self.brush_pending) {
+        if changed && (self.live.is_some() || self.deform_stroke.is_some() || self.brush_pending) {
             self.brush_pending = self.visible_pending();
         }
         if let Some(d) = preview.as_mut().filter(|_| swapped) {
@@ -7495,15 +7534,20 @@ app.open_canvas_dialog(d == "resolution")
             let mut batch = Vec::new();
             // Во время большого мазка не тратить бюджет кадра на скрытые плитки. Они остаются
             // в очереди и обновятся после подъёма пера; видимые изменения не ждут их.
-            let defer_offscreen = self.live.is_some() && self.view_tiles.is_some()
-                && self.queue.iter().any(|&key| !self.near_view(key));
+            // A dense Liquify tail updates the same tiles every step. Keep one
+            // source tile of filtering margin per mip scale, not an entire
+            // display block. The remaining keys stay queued for the final frame.
+            let margin = if self.deform_stroke.is_some() { 1 } else { SUB };
+            let margin = margin << self.disp_level;
+            let defer_offscreen = (self.live.is_some() || self.deform_stroke.is_some()) && self.view_tiles.is_some()
+                && self.queue.iter().any(|&key| !self.in_view_margin(key, margin));
             let use_gpu = !budget.is_zero() && self.gpu_race.wanted(self.queue.len());
             let want = if budget.is_zero() { threads.min(8) } else if use_gpu { gpu_composite::BATCH } else if !defer_offscreen && self.queue.len() >= gpu_composite::MIN_QUEUE { (threads * 4).max(256) } else { threads * 4 };
             let mut scanned = self.queue.len();
             while batch.len() < want && scanned > 0 {
                 let Some(key) = self.queue.pop_front() else { break };
                 scanned -= 1;
-                if defer_offscreen && !self.near_view(key) {
+                if defer_offscreen && !self.in_view_margin(key, margin) {
                     self.queue.push_back(key);
                     continue;
                 }
@@ -7725,7 +7769,10 @@ app.open_canvas_dialog(d == "resolution")
     /// Плитка холста — в виде или рядом (в пределах экранной плитки вокруг); без сведений о виде —
     /// всё «рядом».
     fn near_view(&self, key: Key) -> bool {
-        let m = SUB << self.disp_level;
+        self.in_view_margin(key, SUB << self.disp_level)
+    }
+
+    fn in_view_margin(&self, key: Key, m: i32) -> bool {
         self.view_tiles.is_none_or(|[x0, y0, x1, y1]| key.0 >= x0 - m && key.0 <= x1 + m && key.1 >= y0 - m && key.1 <= y1 + m)
     }
 
@@ -7821,14 +7868,15 @@ app.open_canvas_dialog(d == "resolution")
     /// Screen-space stylus hover position, but only while it is over this canvas
     /// and not hidden by a menu or another foreground layer.
     #[cfg(target_os = "android")]
-    fn stylus_hover_canvas_pos(&self, ctx: &egui::Context, rect: egui::Rect) -> Option<egui::Pos2> {
+    fn stylus_hover_canvas_pos(&self, ui: &egui::Ui, rect: egui::Rect) -> Option<egui::Pos2> {
+        let ctx = ui.ctx();
         let ppp = ctx.pixels_per_point();
         let (x, y) = android::stylus_hover_position()?;
         let pos = egui::pos2(x as f32 / ppp, y as f32 / ppp);
         if !rect.contains(pos) {
             return None;
         }
-        if ctx.layer_id_at(pos).is_some_and(|layer| layer.order != egui::Order::Background) {
+        if ctx.layer_id_at(pos).is_some_and(|layer| layer != ui.layer_id()) {
             return None;
         }
         Some(pos)
@@ -7846,10 +7894,15 @@ app.open_canvas_dialog(d == "resolution")
         (source, force)
     }
 
+    fn current_pen_sample(&self, at: Option<Instant>) -> Option<Instant> {
+        at.filter(|&t| self.pen_sample_since.is_none_or(|since| t >= since)
+            && t.elapsed() < Duration::from_millis(250))
+    }
+
     /// Текущий нажим и признак «ластик на обратном конце пера».
     fn pressure(&mut self) -> (f32, bool) {
         let (fresh, pose, api) = self.pen.lock().ok().map_or((None, [0.0; 3], ""), |s| {
-            let fresh = s.at.filter(|t| t.elapsed() < Duration::from_millis(250)).map(|_| (s.pressure, s.eraser));
+            let fresh = self.current_pen_sample(s.at).map(|_| (s.pressure, s.eraser));
             (fresh, [s.tilt, s.tilt_heading, s.rotation], s.api)
         });
         let (source, touch_force) = self.pressure_touch_context();
@@ -8073,6 +8126,7 @@ app.open_canvas_dialog(d == "resolution")
                         _ => Vec::new(),
                     };
                     self.line_edit = Some(LineEdit {
+                        tool,
                         uid: layer.uid,
                         path: self.selected.clone(),
                         shapes,
@@ -8086,7 +8140,7 @@ app.open_canvas_dialog(d == "resolution")
                         group,
                         stale: modified,
                     });
-                    self.line_apply(tool, p);
+                    self.line_apply(p);
                 }
                 Err(e) => self.status = trf("Кривые слоя не прочитаны: {0}", &[&e]),
             }
@@ -8162,7 +8216,7 @@ app.open_canvas_dialog(d == "resolution")
             let q = self.smoother.push(p);
             s.add_point(q);
             self.sel_stroke_tint.clear();
-            self.sel_stroke = Some((s, vec![Vec2::new(q.x, q.y)]));
+            self.sel_stroke = Some(s);
             return;
         }
         if !self.can_paint() {
@@ -8186,6 +8240,7 @@ app.open_canvas_dialog(d == "resolution")
             self.smoother = Stabilizer::with_level(self.stabilizer);
             let q = self.smoother.push(p);
             self.deform_stroke = Some(DeformStroke {
+                released: false,
                 path: self.selected.clone(),
                 originals: Default::default(),
                 last: Some(Vec2::new(q.x, q.y)),
@@ -8299,6 +8354,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
                 self.invalidate(keys);
+                self.brush_pending = self.visible_pending();
             }
         }
         self.sel_stroke = None;
@@ -8383,8 +8439,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         if self.line_edit.is_some() {
-            let tool = if self.pen.lock().is_ok_and(|s| s.eraser) { LineTool::Eraser } else { self.line_tool };
-            self.line_apply(tool, p);
+            self.line_apply(p);
             return;
         }
         let p = self.snap_to_ruler(p, false);
@@ -8393,45 +8448,14 @@ app.open_canvas_dialog(d == "resolution")
             pts.push(paint_core::vectorize::StrokePoint { at: [q.x as f64, q.y as f64], pressure: q.pressure as f64 });
             return;
         }
-        if let Some((s, path)) = self.sel_stroke.as_mut() {
+        if let Some(s) = self.sel_stroke.as_mut() {
             let q = self.smoother.push(p);
             s.add_point(q);
-            path.push(Vec2::new(q.x, q.y));
             return;
         }
-        if let Some(d) = self.deform_stroke.as_mut() {
-            // «Ликсеф» (#372): дубль вытеснения — смещение ограничено радиусом, чтобы
-            // быстрый рывок не рвал картинку; сила = плотность × нажим.
+        if self.deform_stroke.is_some() {
             let q = self.smoother.push(p);
-            if let Some(last) = d.last {
-                let (radius, strength, dv) = {
-                    let params = &self.brushes[self.brush].params;
-                    let radius = (params.size * 0.5).max(2.0);
-                    let mut dv = Vec2::new(q.x, q.y) - last;
-                    let len = dv.length();
-                    if len > radius * 0.5 && len > 1e-3 {
-                        dv *= radius * 0.5 / len;
-                    }
-                    (radius, params.density * q.pressure, dv)
-                };
-                d.last = Some(Vec2::new(q.x, q.y));
-                if dv.length() > 1e-3 && strength > 0.0 {
-                    let keys = match self.doc.layer_mut(&d.path) {
-                        Some(layer) => paint_core::liquify::liquify_dab(
-                            &mut layer.pixels,
-                            [q.x, q.y],
-                            [dv.x, dv.y],
-                            radius,
-                            strength,
-                            &mut d.originals,
-                        ),
-                        None => Vec::new(),
-                    };
-                    if !keys.is_empty() {
-                        self.invalidate(keys);
-                    }
-                }
-            }
+            self.pending_points.push_back(q);
             return;
         }
         if let Some(edit) = self.mask_stroke.as_mut() {
@@ -8520,11 +8544,40 @@ app.open_canvas_dialog(d == "resolution")
     /// кистях: штрих догоняет перо за несколько кадров, как в SAI), `None` — все.
     fn drain_points(&mut self, budget: Option<Duration>) {
         // Finish the visible batch before fresh dabs can requeue its tiles.
-        // Pen release and save always flush all accumulated samples.
+        // Explicit commits (including saves) always flush accumulated samples.
         if budget.is_some() && self.brush_pending && self.visible_pending() {
             return;
         }
-        if self.pending_points.is_empty() {
+        let idle = self.pending_points.is_empty();
+        if idle && (budget.is_none() || self.input_view != self.drawing_view
+            || !self.live.as_ref().is_some_and(|l| l.stroke.has_partial_mix())) {
+            return;
+        }
+        if self.deform_stroke.is_some() {
+            // Keep all real samples in order. A single large dab may exceed the
+            // budget; yield between dabs, never halfway through a deformation.
+            let started = Instant::now();
+            // After release there is no new pointer position to track. Use the
+            // normal stroke budget to avoid uploading redundant intermediate frames.
+            let limit = if self.deform_released() {
+                budget
+            } else {
+                budget.map(|b| b.min(Duration::from_millis(16)))
+            };
+            let mut count = 0;
+            while let Some(q) = self.pending_points.pop_front() {
+                self.deform_point(q);
+                count += 1;
+                if limit.is_some_and(|b| started.elapsed() >= b) { break; }
+            }
+            if let Some(stats) = &self.frame_stats {
+                let mut stats = stats.borrow_mut();
+                stats.cur_paint += started.elapsed().as_secs_f32() * 1000.;
+                stats.moves += count;
+            }
+            if !self.pending_points.is_empty() {
+                if let Some(ctx) = &self.ctx { ctx.request_repaint(); }
+            }
             return;
         }
         let Some(mut live) = self.live.take() else {
@@ -8536,13 +8589,20 @@ app.open_canvas_dialog(d == "resolution")
         // сколько отпечатков уже известно); обычной — пачкой, плитки накладываются один раз
         let per = if live.stroke.is_mixing() { 1 } else { 8 };
         let mut keys = Vec::new();
-        while !self.pending_points.is_empty() {
+        // Resume one time slice without introducing synthetic samples.
+        if idle && !live.resolve(&self.doc) {
+            return;
+        }
+        loop {
             let t0 = Instant::now();
             let mut n = 0;
             while n < per {
                 let Some(p) = self.pending_points.pop_front() else { break };
                 live.stroke.add_point(p);
                 n += 1;
+            }
+            if live.stroke.mix_released() && self.pending_points.is_empty() {
+                live.stroke.finish_mix_input();
             }
             let t = Instant::now();
             keys.extend(self.doc.live_update(&mut live));
@@ -8552,13 +8612,14 @@ app.open_canvas_dialog(d == "resolution")
                 s.cur_paint += t.elapsed().as_secs_f32() * 1000.0;
                 s.moves += n;
             }
-            if budget.is_some_and(|b| started.elapsed() > b) {
+            if self.pending_points.is_empty() || budget.is_some_and(|b| started.elapsed() > b) {
                 break;
             }
         }
         self.invalidate(keys);
+        let unfinished = live.stroke.has_partial_mix();
         self.live = Some(live);
-        if !self.pending_points.is_empty() {
+        if unfinished || !self.pending_points.is_empty() {
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint();
             }
@@ -8591,7 +8652,79 @@ app.open_canvas_dialog(d == "resolution")
         *s = FrameStats::default();
     }
 
+    fn deform_point(&mut self, q: InputPoint) {
+        if let Some(d) = self.deform_stroke.as_mut() {
+            // «Ликсеф» (#372): дубль вытеснения — смещение ограничено радиусом, чтобы
+            // быстрый рывок не рвал картинку; сила = плотность × нажим.
+            if let Some(last) = d.last {
+                let (radius, strength, dv) = {
+                    let params = &self.brushes[self.brush].params;
+                    let radius = (params.size * 0.5).max(2.0);
+                    let mut dv = Vec2::new(q.x, q.y) - last;
+                    let len = dv.length();
+                    if len > radius * 0.5 && len > 1e-3 {
+                        dv *= radius * 0.5 / len;
+                    }
+                    (radius, params.density * q.pressure, dv)
+                };
+                d.last = Some(Vec2::new(q.x, q.y));
+                if dv.length() > 1e-3 && strength > 0.0 {
+                    let keys = match self.doc.layer_mut_with_selection(&d.path) {
+                        Some((layer, selection)) => paint_core::liquify::liquify_selected(
+                            &mut layer.pixels,
+                            [q.x, q.y],
+                            [dv.x, dv.y],
+                            radius,
+                            strength,
+                            &mut d.originals,
+                            (selection, layer.preserve_opacity),
+                        ),
+                        None => Vec::new(),
+                    };
+                    if !keys.is_empty() {
+                        self.invalidate(keys);
+                    }
+                }
+            }
+        }
+    }
+
+    fn deform_released(&self) -> bool {
+        self.deform_stroke.as_ref().is_some_and(|stroke| stroke.released)
+    }
+
+    fn stroke_released(&self) -> bool {
+        self.deform_released() || self.live.as_ref().is_some_and(|l| l.stroke.mix_released())
+    }
+
+    // A queued tail belongs to the released stroke. Finish it before another
+    // command can change tools, layers or documents, but ignore hover motion.
+    fn flush_released_before_command(&mut self, ctx: &egui::Context) {
+        if self.stroke_released() && ctx.input(|i| {
+            !i.focused || i.viewport().close_requested() || !i.raw.dropped_files.is_empty()
+                || i.events.iter().any(|event| matches!(event,
+                    egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Copy))
+        }) {
+            self.end_stroke();
+        }
+    }
+
+    // Build the complete line mask before the first mixing batch samples the layer.
+    fn add_line_points(live: &mut LiveStroke, a: InputPoint, end: Option<InputPoint>) {
+        live.stroke.add_point(a);
+        if let Some(p) = end.filter(|p| (p.x - a.x).hypot(p.y - a.y) > 0.01) {
+            live.stroke.add_point(p);
+        }
+    }
+
     fn end_stroke(&mut self) {
+        self.end_stroke_with_dir(settings::dir);
+    }
+
+    fn end_stroke_with_dir(&mut self, directory: fn() -> Option<PathBuf>) {
         self.pending_start = None;
         self.shift_lock = None;
         self.stroke_touch = None;
@@ -8605,6 +8738,9 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             self.hook_flush();
+        }
+        if self.deform_stroke.is_some() && !self.deform_released() {
+            self.pending_points.extend(self.smoother.finish());
         }
         // перо поднято — остаток очереди дорисовать
         self.drain_points(None);
@@ -8688,12 +8824,14 @@ app.open_canvas_dialog(d == "resolution")
             // «Ликсеф» (#372): одна запись истории на весь штрих.
             if !d.originals.is_empty() {
                 self.doc.commit_tiles(&d.path, d.originals.into_iter().collect());
+                self.brush_pending = self.visible_pending();
                 self.thumbs.clear();
                 self.dirty = true;
+                self.save_stroke_stage(directory);
             }
             return;
         }
-        if let Some((mut s, _)) = self.sel_stroke.take() {
+        if let Some(mut s) = self.sel_stroke.take() {
             for q in self.smoother.finish() {
                 s.add_point(q);
             }
@@ -8708,10 +8846,7 @@ app.open_canvas_dialog(d == "resolution")
         let line_timer = (self.line_from.is_some() && self.frame_stats.is_some()).then(Instant::now);
         // прямой штрих сглаживателю не отдавался
         if let Some(a) = self.line_from.take() {
-            live.stroke.add_point(a);
-            if let Some(p) = self.last_point.filter(|p| (p.x - a.x).hypot(p.y - a.y) > 0.01) {
-                live.stroke.add_point(p);
-            }
+            Self::add_line_points(&mut live, a, self.last_point);
             // Обычной кисти достаточно live_finish. Смешивающей нужен
             // промежуточный проход перед завершением мазка.
             if live.stroke.is_mixing() {
@@ -8736,8 +8871,12 @@ app.open_canvas_dialog(d == "resolution")
         if self.doc.history_mark() == mark { return; }
         self.thumbs.clear();
         self.dirty = true;
+        self.save_stroke_stage(directory);
+    }
+
+    fn save_stroke_stage(&mut self, directory: fn() -> Option<PathBuf>) {
         if self.stages_enabled {
-            if let Some(dir) = settings::dir() {
+            if let Some(dir) = directory() {
                 self.stages.submit(dir.join("stroke-versions"), self.file_name(), self.doc.snapshot());
                 self.last_stage_at = Some(Instant::now());
             }
@@ -8746,7 +8885,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Инструмент слоя контура в точке `p` (ластик, толщина, цвет — по пути под точкой; узлы и
     /// нажим — по захваченному узлу). Показ — без истории.
-    fn line_apply(&mut self, tool: LineTool, p: InputPoint) {
+    fn line_apply(&mut self, p: InputPoint) {
         use paint_formats::linework as lw;
         let reach = 4.0 / self.zoom as f64;
         let size = self.brushes[self.brush].params.size;
@@ -8754,7 +8893,8 @@ app.open_canvas_dialog(d == "resolution")
         let Some(e) = self.line_edit.as_mut() else { return };
         let (x, y) = (p.x as f64, p.y as f64);
         let mut now = false;
-        match tool {
+        // A packet from another device must never turn a node drag into deletion.
+        match e.tool {
             LineTool::Eraser => {
                 while let Some((si, pi)) = lw::hit(&e.shapes, x, y, reach) {
                     lw::delete_path(&mut e.shapes, si, pi);
@@ -9038,7 +9178,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn stroke_in_progress(&self) -> bool {
-        self.live.is_some() || self.mask_stroke.is_some() || self.sel_stroke.is_some()
+        self.live.is_some() || self.mask_stroke.is_some() || self.sel_stroke.is_some() || self.deform_stroke.is_some()
             || self.shape_drag.is_some() || self.shape_node.is_some()
             || self.line_stroke.is_some() || self.line_edit.is_some()
     }
@@ -10796,6 +10936,48 @@ app.open_canvas_dialog(d == "resolution")
         width <= ui.available_width()
     }
 
+    fn update_android_shell(&mut self, ctx: &egui::Context) {
+        let switch = std::mem::take(&mut self.switch_shell);
+        if switch {
+            let desktop = layout_class(ctx) == LayoutClass::Phone;
+            if desktop {
+                self.win.show[..4].copy_from_slice(&self.desktop_panels);
+                self.win.panels_hidden = false;
+            } else {
+                self.desktop_panels.copy_from_slice(&self.win.show[..4]);
+                self.win.show[..4].fill(false);
+            }
+            self.mobile_more = false;
+            self.mobile_menu_open = false;
+            self.mobile_menu_press = false;
+            self.android_desktop = Some(desktop);
+            self.save_settings();
+            ctx.request_repaint();
+        }
+        if let Some(desktop) = self.android_desktop {
+            let class = if desktop { LayoutClass::Desktop } else { LayoutClass::Phone };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("android_shell"), class));
+        }
+    }
+
+    fn shell_button(&mut self, ui: &mut egui::Ui, desktop: bool) -> egui::Response {
+        let label = if desktop { tr("Мобильный интерфейс") } else { tr("Настольный интерфейс") };
+        let response = ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, 36.0)));
+        if response.clicked() {
+            self.switch_shell = true;
+            if !desktop { ui.close_menu(); }
+            ui.ctx().request_repaint();
+        }
+        response
+    }
+
+    fn shell_scale(&self, ctx: &egui::Context) -> f32 {
+        if self.android_desktop != Some(true) { return self.win.ui_scale; }
+        // Учитываем уже применённый масштаб, иначе при повороте возникнет колебание.
+        let size = ctx.screen_rect().size() * ctx.zoom_factor();
+        self.win.ui_scale.min((size.x / 760.0).min(size.y / 480.0).max(0.25))
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         if layout_class(ui.ctx()) == LayoutClass::Phone {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -10813,6 +10995,10 @@ app.open_canvas_dialog(d == "resolution")
                 self.mobile_menu_open = false;
                 ui.menu_button_scrolled(egui::RichText::new("☰").strong(), |ui| {
                     self.mobile_menu_open = true;
+                    if cfg!(target_os = "android") {
+                        self.shell_button(ui, false);
+                        ui.separator();
+                    }
                     self.menu_items(ui);
                 }).response.on_hover_text(tr("Меню"));
                 if ui.button(tr("Инструменты")).clicked() {
@@ -10820,7 +11006,18 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 self.mobile_shortcuts(ui);
             });
-        } else if ui.ctx().screen_rect().width() < 900.0 || !Self::menu_fits(ui) {
+        } else if cfg!(target_os = "android") {
+            ui.horizontal(|ui| {
+                self.shell_button(ui, true);
+                self.desktop_menu(ui);
+            });
+        } else {
+            self.desktop_menu(ui);
+        }
+    }
+
+    fn desktop_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.ctx().screen_rect().width() < 900.0 || !Self::menu_fits(ui) {
             ui.menu_button_scrolled(egui::RichText::new(format!("☰  {}", tr("Меню"))).strong(), |ui| self.menu_items(ui));
         } else {
             egui::menu::bar(ui, |ui| self.menu_items(ui));
@@ -11518,6 +11715,10 @@ app.open_canvas_dialog(d == "resolution")
                         self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
                         ui.close_menu();
                     }
+                    if sai_ui::menu_checkbox(ui, &mut self.windows.enabled, tr("Холсты в отдельных окнах")).clicked() {
+                        self.fit_pending = true;
+                        ui.close_menu();
+                    }
                     let many = self.views.len() > 1;
                     if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
                         self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
@@ -11763,7 +11964,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Быстрая панель над холстом: отмена, выделение, масштаб, угол, сглаживание.
     fn quick_bar(&mut self, ui: &mut egui::Ui) {
-        if cfg!(target_os = "android") {
+        if cfg!(target_os = "android") && self.android_desktop != Some(true) {
             ui.horizontal_wrapped(|ui| {
                 self.dock_undo(ui, Vec2::splat(40.0));
                 self.dock_redo(ui, Vec2::splat(40.0));
@@ -11946,6 +12147,16 @@ app.open_canvas_dialog(d == "resolution")
             });
     }
 
+    fn choose_aux_tool(&mut self, tool: Tool, mobile: bool) {
+        if mobile && self.tool == tool {
+            let linework = !self.mask_edit && self.doc.layer(&self.selected)
+                .is_some_and(|l| l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"));
+            self.mobile_draw(false, linework);
+        } else {
+            self.tool = tool;
+        }
+    }
+
     fn dock_tool(&mut self, ui: &mut egui::Ui, b: Vec2, tool: Tool, label: &'static str, glyph: &'static str) {
         if sai_ui::icon_button(
             ui,
@@ -11957,7 +12168,7 @@ app.open_canvas_dialog(d == "resolution")
         )
         .clicked()
         {
-            self.tool = tool;
+            self.choose_aux_tool(tool, true);
         }
     }
 
@@ -12003,7 +12214,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Режим телефона (Dev4): палец рисует/двигает холст — только Android (cfg).
     #[cfg(target_os = "android")]
     fn dock_finger(&mut self, ui: &mut egui::Ui, b: Vec2) {
-        let finger_pans = self.opts.finger_mode == FingerMode::Always;
+        let finger_pans = self.opts.finger_mode == FingerMode::Always
+            || (self.opts.finger_mode == FingerMode::UntilPenUsed && self.last_pen_use.is_some());
         if sai_ui::icon_button(
             ui,
             b,
@@ -12019,7 +12231,7 @@ app.open_canvas_dialog(d == "resolution")
         .clicked()
         {
             self.opts.finger_mode = if finger_pans {
-                FingerMode::UntilPenUsed
+                FingerMode::Never
             } else {
                 FingerMode::Always
             };
@@ -12052,7 +12264,7 @@ app.open_canvas_dialog(d == "resolution")
         let suitable = |b: &BrushTool| match b.kind {
             ToolKind::Eraser | ToolKind::BinEraser => erase,
             ToolKind::SelPen | ToolKind::SelErs | ToolKind::BinSelPen | ToolKind::BinSelErs
-            | ToolKind::Bucket | ToolKind::Gradient => false,
+            | ToolKind::Bucket | ToolKind::Gradient | ToolKind::Liquify => false,
             _ => !erase,
         };
         [Some(self.brush), self.mobile_brush].into_iter().flatten()
@@ -12180,8 +12392,13 @@ app.open_canvas_dialog(d == "resolution")
                         ui.separator();
                         let available = screen.height() - self.safe_insets[1] + bottom_off;
                         let sheet_h = (available * 0.55).clamp(340.0, 560.0).min((available - 80.0).max(48.0));
-                        egui::ScrollArea::vertical()
-                            .id_salt(("mobile_sheet_scroll", i))
+                        let mut scroll = egui::ScrollArea::vertical();
+                        if i == 3 {
+                            // Меняется набор свойств инструмента, но не место повторного тапа.
+                            scroll = scroll.hscroll(true).max_width(sheet_w).auto_shrink([false, false])
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                        }
+                        scroll.id_salt(("mobile_sheet_scroll", i))
                             .max_height(sheet_h)
                             .show(ui, |ui| {
                                 if i >= 2 {
@@ -12192,7 +12409,8 @@ app.open_canvas_dialog(d == "resolution")
                             });
                     });
                 });
-            self.win.show[i] = vis;
+            // Выбор кисти внутри панели тоже может закрыть её.
+            self.win.show[i] &= vis;
         }
     }
 
@@ -12521,18 +12739,18 @@ app.open_canvas_dialog(d == "resolution")
                             }
                         });
                         if button.clicked() {
-                            self.tool = tool;
+                            self.choose_aux_tool(tool, layout_class(ui.ctx()) == LayoutClass::Phone);
                         }
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::Fill, true, &keys::hint(tr("Заливка (Alt+Delete — залить выделенное)")), |p, r, c| sai_ui::glyph(p, r, c, "bucket"));
                     self.binding_menu(&button, keys::Action::Bucket);
                     if button.clicked() {
-                        self.tool = Tool::Fill;
+                        self.choose_aux_tool(Tool::Fill, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::Text, true, tr("Текст: щелчок — новая надпись, по текстовому слою — правка"), |p, r, c| sai_ui::glyph(p, r, c, "text"));
                     self.binding_menu(&button, keys::Action::TextTool);
                     if button.clicked() {
-                        self.tool = Tool::Text;
+                        self.choose_aux_tool(Tool::Text, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                 });
                 ui.horizontal(|ui| {
@@ -12546,7 +12764,7 @@ app.open_canvas_dialog(d == "resolution")
                     );
                     self.binding_menu(&button, keys::Action::MoveTool);
                     if button.clicked() {
-                        self.tool = Tool::Move;
+                        self.choose_aux_tool(Tool::Move, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                     let button = sai_ui::icon_button(
                         ui,
@@ -12558,12 +12776,12 @@ app.open_canvas_dialog(d == "resolution")
                     );
                     self.binding_menu(&button, keys::Action::ZoomTool);
                     if button.clicked() {
-                        self.tool = Tool::Zoom;
+                        self.choose_aux_tool(Tool::Zoom, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                     let button = sai_ui::icon_button(ui, b, self.tool == Tool::RotateView, true, tr("Поворот вида: тянуть по холсту, двойной щелчок — сброс"), |p, r, c| sai_ui::glyph(p, r, c, "rotate"));
                     self.binding_menu(&button, keys::Action::RotateTool);
                     if button.clicked() {
-                        self.tool = Tool::RotateView;
+                        self.choose_aux_tool(Tool::RotateView, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                     let button = sai_ui::icon_button(
                         ui,
@@ -12575,7 +12793,7 @@ app.open_canvas_dialog(d == "resolution")
                     );
                     self.binding_menu(&button, keys::Action::HandTool);
                     if button.clicked() {
-                        self.tool = Tool::Hand;
+                        self.choose_aux_tool(Tool::Hand, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                     let button = sai_ui::icon_button(
                         ui,
@@ -12587,7 +12805,7 @@ app.open_canvas_dialog(d == "resolution")
                     );
                     self.binding_menu(&button, keys::Action::Picker);
                     if button.clicked() {
-                        self.tool = Tool::Picker;
+                        self.choose_aux_tool(Tool::Picker, layout_class(ui.ctx()) == LayoutClass::Phone);
                     }
                 });
             });
@@ -14561,7 +14779,9 @@ app.open_canvas_dialog(d == "resolution")
         self.sync_figure();
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        if self.drawing_view == 0 && layout_class(ui.ctx()) == LayoutClass::Phone {
+        if self.drawing_view == 0
+            && (self.android_desktop == Some(true) || layout_class(ui.ctx()) == LayoutClass::Phone)
+        {
             self.resize_mobile_view(rect);
         }
         self.view = rect;
@@ -14697,7 +14917,7 @@ app.open_canvas_dialog(d == "resolution")
         // указатель над окном поверх холста (опорная картинка, «История», диалоги): колесо и
         // нажатие — этому окну, не холсту; начатый мазок отпускается как обычно
         let covered = (layout_class(ui.ctx()) == LayoutClass::Phone && (self.mobile_menu_open || self.mobile_menu_press || self.popup_at.is_some()))
-            || pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+            || pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id()));
         if covered {
             scroll = 0.0;
             zoom_delta = 1.0;
@@ -14882,6 +15102,17 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             ui.data_mut(|d| d.remove::<(Vec2, Pos2)>(response.id.with("wheel_anchor")));
         }
+        // egui clears press_origin on release, even if both events came in
+        // this frame. Recover the actual primary press, not the later hover.
+        let press_origin = ui.input(|i| {
+            if pressed {
+                if let Some(p) = i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
+                    _ => None,
+                }) { return Some(p); }
+            }
+            i.pointer.press_origin()
+        });
         let panning = middle || space || self.tool == Tool::Hand;
         let ctrl = ui.input(|i| i.modifiers.command);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
@@ -14889,13 +15120,17 @@ app.open_canvas_dialog(d == "resolution")
             let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
             let up = released || !ui.input(|i| i.pointer.primary_down());
             self.puppet_mouse(pointer.map(|p| xf.to_canvas(p)), pressed, up, ctrl);
-        } else if self.s3d_takes_mouse(pressed && response.hovered() && !panning) {
+        } else if self.s3d_takes_mouse(pressed && response.hovered() && !panning) && ui.input(|i| i.focused) {
             // слой 3D: мышь вращает камеру или сустав
             let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
-            let pts: Vec<Vec2> = moves.iter().map(|p| xf.to_canvas(*p)).collect();
-            let mods = ui.input(|i| i.modifiers);
-            let up = released || !ui.input(|i| i.pointer.primary_down());
-            self.s3d_mouse(pointer.map(|p| xf.to_canvas(p)), &pts, pressed, up, mods);
+            if self.input_view == self.drawing_view {
+                if self.touch_gesture {
+                    self.s3d_mouse(None, &[], false, true, Default::default());
+                } else {
+                    let accept_press = pressed && response.hovered() && !panning;
+                    ui.input(|i| self.s3d_pointer_frame(i, xf, accept_press));
+                }
+            }
         } else if self.transform.is_some() && !panning {
             let zoom = self.zoom;
             let vx = ViewXf::new(rect, zoom, self.offset, vang, vflip);
@@ -14973,7 +15208,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.cancel_figure();
             } else {
                 if pressed && response.hovered() && !self.finger_rejected() {
-                    if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer) {
+                    if let Some(pos) = press_origin.or(pointer) {
                         let p = to_canvas(pos, self.zoom, self.offset);
                         self.begin_stroke(InputPoint { x: p.x, y: p.y, pressure: 1.0 }, false);
                     }
@@ -14993,7 +15228,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.sel_shift = None;
             } else {
                 if pressed {
-                    self.sel_shift = ui.input(|i| i.pointer.press_origin()).or(pointer).map(|p|
+                    self.sel_shift = press_origin.or(pointer).map(|p|
                         (to_canvas(p, self.zoom, self.offset), Vec2::ZERO));
                 }
                 if let (Some((start, delta)), Some(pos)) = (&mut self.sel_shift, pointer.or_else(|| moves.last().copied())) {
@@ -15012,7 +15247,7 @@ app.open_canvas_dialog(d == "resolution")
             // и до пипетки (Alt+клик не пипеткой, когда нажат и Ctrl).
             if self.size_drag.is_none() {
                 if let Some(pos) = pointer {
-                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let origin = press_origin.unwrap_or(pos);
                     self.size_drag = Some((origin, self.brushes[self.brush].params.size, self.brush));
                 }
             }
@@ -15041,7 +15276,7 @@ app.open_canvas_dialog(d == "resolution")
                 if pressed {
                     self.begin_modified_stroke(p, false, Some(ui.input(|i| i.modifiers.alt)));
                 } else {
-                    self.line_apply(LineTool::Edit, p);
+                    self.line_apply(p);
                 }
             }
             self.render_line_edit();
@@ -15051,12 +15286,15 @@ app.open_canvas_dialog(d == "resolution")
         } else if self.move_drag.is_some() || (!panning && self.live.is_none() && pressed && response.hovered() && (self.tool == Tool::Move || (ctrl && !self.move_guarded()))) {
             // Перемещение: инструмент «Перемещение» или Ctrl + перетаскивание (как в SAI).
             if self.move_drag.is_none() {
-                if let Some(pos) = pointer {
+                if let Some(pos) = press_origin.or(pointer) {
                     self.begin_move(to_canvas(pos, self.zoom, self.offset));
                 }
-            } else if let Some(pos) = moves.last() {
-                // За один кадр виден только итоговый сдвиг: промежуточные события не пересчитывать.
-                self.update_move(to_canvas(*pos, self.zoom, self.offset));
+            }
+            // Apply only the final sample per frame. The button event can be
+            // the only sample, and hover after release must not move the layer.
+            let end = if released || pressed { pointer } else { moves.last().copied() };
+            if let Some(pos) = end {
+                self.update_move(to_canvas(pos, self.zoom, self.offset));
             }
             if released {
                 self.end_move();
@@ -15093,6 +15331,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.rot_last = None;
             }
         } else if self.tool == Tool::Zoom {
+            let mut click_zoom = response.clicked();
             if self.opts.scrubby_zoom && self.input_view == self.drawing_view {
                 // Якорь ставим на нажатии, а не после порога drag: egui 0.29 считает жест
                 // «перетаскиванием» лишь после 6 px от точки нажатия (max_click_dist), и
@@ -15104,7 +15343,7 @@ app.open_canvas_dialog(d == "resolution")
                 if self.zoom_drag_anchor.is_none()
                     && ((pressed && response.hovered()) || response.drag_started())
                 {
-                    let origin = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+                    let origin = press_origin.or_else(|| response.interact_pointer_pos());
                     self.zoom_drag_anchor = origin.map(|pos| {
                         let view = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
                         let (point, screen) = view.zoom_target(pos, Vec2::new(w, h), self.wrap_around);
@@ -15113,6 +15352,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui.input(|i| i.pointer.primary_down()) || released {
                     if let (Some((anchor, start_zoom, canvas_anchor, fixed)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
+                        // Without an intermediate move egui can also report a long drag as a click.
+                        if click_zoom && pos.distance(anchor) > ui.ctx().options(|o| o.input_options.max_click_dist) {
+                            click_zoom = false;
+                        }
                         let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
                         if zoom != self.zoom {
                             // Solve from the original pair, never from the previous frame.
@@ -15131,7 +15374,7 @@ app.open_canvas_dialog(d == "resolution")
                     self.zoom_drag_anchor = None;
                 }
             }
-            if response.clicked() {
+            if click_zoom {
                 if let Some(pos) = response.interact_pointer_pos() {
                     // Якорь притянут к документу: зум мимо холста не уводит его
                     // за пределы интерфейса (проблема #126).
@@ -15164,19 +15407,18 @@ app.open_canvas_dialog(d == "resolution")
             }
         } else if self.tool == Tool::Brush && self.kind() == ToolKind::Gradient && !ui.input(|i| i.modifiers.alt) {
             if pressed && response.hovered() {
-                if let Some(pos) = pointer {
+                if let Some(pos) = press_origin.or(pointer) {
                     self.gradient_press(to_canvas(pos, self.zoom, self.offset));
                 }
-            } else if let (Some(e), Some(pos)) = (self.gradient.as_mut(), moves.last()) {
-                if let Some(h) = e.drag {
-                    let c = to_canvas(*pos, self.zoom, self.offset);
-                    let p = [c.x as f64, c.y as f64];
-                    e.drag_to(h, p);
-                    ui.ctx().request_repaint();
-                }
             }
-            if released {
-                if let Some(e) = self.gradient.as_mut() {
+            if let Some(e) = self.gradient.as_mut() {
+                let end = if released || pressed { pointer } else { moves.last().copied() };
+                if let (Some(h), Some(pos)) = (e.drag, end) {
+                    let c = to_canvas(pos, self.zoom, self.offset);
+                    e.drag_to(h, [c.x as f64, c.y as f64]);
+                    if e.dirty { ui.ctx().request_repaint(); }
+                }
+                if released || !ui.input(|i| i.pointer.primary_down() && i.focused) {
                     e.drag = None;
                 }
             }
@@ -15259,7 +15501,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
         } else if self.tool == Tool::Picker
-            || (ui.input(|i| i.modifiers.alt) && self.live.is_none() && !(self.tool == Tool::Brush && self.sel_tool()))
+            || (ui.input(|i| i.modifiers.alt) && self.live.is_none() && self.deform_stroke.is_none() && !(self.tool == Tool::Brush && self.sel_tool()))
         {
             if let Some(pos) = response.interact_pointer_pos() {
                 let c = to_canvas(pos, self.zoom, self.offset);
@@ -15324,7 +15566,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.pending_start = None;
                 self.raw_last = Some((pos, pressure, ui.input(|i| i.time)));
                 self.begin_stroke(point(pos, self.zoom, self.offset), er);
-            } else if self.live.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some() || self.line_edit.is_some() || self.shape_drag.is_some() || self.shape_node.is_some() {
+            } else if self.stroke_in_progress() && !self.stroke_released() {
                 // Сглаживание SAI — среднее последних N точек пера, а планшет шлёт их с постоянной
                 // частотой. Windows склеивает движения, пока кадр занят (тяжёлые кисти), — точек
                 // меньше, и то же N сглаживает сильнее. Поэтому точки кадра дополняются до 240 в
@@ -15357,9 +15599,39 @@ app.open_canvas_dialog(d == "resolution")
                     self.continue_stroke(q);
                 }
             }
-            self.drain_points(Some(Duration::from_millis(25)));
-            self.render_line_edit();
             if released {
+                if let Some(d) = self.deform_stroke.as_mut().filter(|d| !d.released) {
+                    d.released = true;
+                    self.pending_points.extend(self.smoother.finish());
+                } else if self.live.as_ref().is_some_and(|l|
+                    l.stroke.is_mixing() && !l.stroke.mix_released())
+                {
+                    if let Some(a) = self.line_from.take() {
+                        if let Some(live) = self.live.as_mut() {
+                            Self::add_line_points(live, a, self.last_point);
+                        }
+                    } else if self.hook.is_some() {
+                        self.hook_flush();
+                    } else {
+                        self.pending_points.extend(self.smoother.finish());
+                    }
+                    if let Some(live) = self.live.as_mut() {
+                        live.stroke.release_mix();
+                    }
+                }
+            }
+            // Floating views share one input queue and one processing budget.
+            if (self.deform_stroke.is_none() && !self.stroke_released()) || self.input_view == self.drawing_view {
+                self.drain_points(Some(Duration::from_millis(25)));
+            }
+            self.render_line_edit();
+            if self.stroke_released() {
+                if self.pending_points.is_empty() && !self.live.as_ref().is_some_and(|l| l.stroke.has_partial_mix()) {
+                    self.end_stroke();
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            } else if released {
                 self.end_stroke();
             }
         }
@@ -15370,7 +15642,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut prepared = false;
         // Build freshly painted tiles before recording the canvas meshes.
         // Otherwise the first dab on a blank layer can miss this frame.
-        if early && (pressed || primary_down || released) && (self.live.is_some() || released)
+        if early && (pressed || primary_down || released) && (self.live.is_some() || self.deform_stroke.is_some() || released)
             // A partial early pass would hide the last completed batch every frame.
             && (1..=paint_core::threads().min(8)).contains(&self.queue.len())
             && self.tool == Tool::Brush && response.contains_pointer() {
@@ -15620,19 +15892,35 @@ app.open_canvas_dialog(d == "resolution")
         let shown_selection = self.grow_dialog.as_ref().and_then(|d| d.shown.as_ref()).unwrap_or(&self.doc.selection);
         if self.sel_dirty {
             self.sel_tint.clear();
+            self.sel_stroke_tint.clear();
             self.sel_outline = shown_selection.outline();
             self.sel_dirty = false;
         }
         let to_screen = |x: f32, y: f32| xf.to_screen(Vec2::new(x, y));
         if self.show_selection && self.tool == Tool::Brush && self.sel_tool() {
             let delta = self.sel_shift.map_or(Vec2::ZERO, |(_, d)| d);
-            for (&(x, y), tile) in &shown_selection.mask.tiles {
+            // Each visible tile is drawn once. Apply the same coverage as
+            // Selection::combine so overlap and Alt erase do not flash on release.
+            let subtract = self.sel_subtract || self.sel_eraser();
+            if let Some(s) = &mut self.sel_stroke {
+                for key in s.take_touched() { self.sel_stroke_tint.remove(&key); }
+            }
+            let base = &shown_selection.mask.tiles;
+            let stroke = self.sel_stroke.as_ref().map(|s| &s.mask.tiles);
+            let extra = stroke.into_iter().flat_map(|tiles| tiles.keys())
+                .filter(|key| !subtract && !base.contains_key(*key));
+            for &key @ (x, y) in base.keys().chain(extra) {
                 let origin = Vec2::new((x * TILE) as f32, (y * TILE) as f32) + delta;
                 let uv = [Vec2::ZERO, Vec2::X, Vec2::splat(1.0), Vec2::Y];
                 let quad = uv.map(|v| xf.to_screen(origin + v * TILE as f32));
                 if !rect.intersects(Rect::from_points(&quad)) { continue; }
-                let texture = self.sel_tint.entry((x, y)).or_insert_with(|| {
-                    let pixels = tile.0.iter().map(|&value| {
+                let live = stroke.and_then(|tiles| tiles.get(&key));
+                let cache = if live.is_some() { &mut self.sel_stroke_tint } else { &mut self.sel_tint };
+                let texture = cache.entry(key).or_insert_with(|| {
+                    let original = base.get(&key);
+                    let pixels = (0..paint_core::tile::TILE_LEN).map(|i| {
+                        let old = original.map_or(0, |t| t.0[i]);
+                        let value = live.map_or(old, |t| selection_preview(old, t.0[i], subtract));
                         let alpha = (value as u32 * 108 / paint_core::pixel::ONE).min(108) as u8;
                         Color32::from_rgba_unmultiplied(60, 110, 230, alpha)
                     }).collect();
@@ -15646,36 +15934,6 @@ app.open_canvas_dialog(d == "resolution")
                 mesh.add_triangle(0,1,2);
                 mesh.add_triangle(0,2,3);
                 painter.add(egui::Shape::mesh(mesh));
-            }
-            // Живой предпросмотр цвета выделения во время штриха SelPen (issue #367):
-            // как в SAI — выделение проступает цветом по мере рисования, а не только
-            // после отпускания. Отдельный кэш: ключи плиток маски штриха совпадают с
-            // ключами выделения. В режиме вычитания предпросмотром остаётся красная
-            // полоса ниже — разницу масок по кадрам не считаем.
-            if let Some((s, _)) = &self.sel_stroke {
-                if !(self.sel_subtract || self.sel_eraser()) {
-                    for (&(x, y), tile) in &s.mask.tiles {
-                        let origin = Vec2::new((x * TILE) as f32, (y * TILE) as f32);
-                        let uv = [Vec2::ZERO, Vec2::X, Vec2::splat(1.0), Vec2::Y];
-                        let quad = uv.map(|v| xf.to_screen(origin + v * TILE as f32));
-                        if !rect.intersects(Rect::from_points(&quad)) { continue; }
-                        let texture = self.sel_stroke_tint.entry((x, y)).or_insert_with(|| {
-                            let pixels = tile.0.iter().map(|&value| {
-                                let alpha = (value as u32 * 108 / paint_core::pixel::ONE).min(108) as u8;
-                                Color32::from_rgba_unmultiplied(60, 110, 230, alpha)
-                            }).collect();
-                            let image = egui::ColorImage { size: [TILE as usize; 2], pixels };
-                            ui.ctx().load_texture("selection stroke mask", image, egui::TextureOptions::NEAREST)
-                        });
-                        let mut mesh = egui::Mesh::with_texture(texture.id());
-                        for (pos, uv) in quad.into_iter().zip(uv) {
-                            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv.to_pos2(), color: Color32::WHITE });
-                        }
-                        mesh.add_triangle(0,1,2);
-                        mesh.add_triangle(0,2,3);
-                        painter.add(egui::Shape::mesh(mesh));
-                    }
-                }
             }
         } else if self.show_selection && !self.sel_outline.is_empty() {
             let phase = (self.started.elapsed().as_millis() / 300).is_multiple_of(2);
@@ -15731,21 +15989,6 @@ app.open_canvas_dialog(d == "resolution")
                 egui::Rect::from_two_pos(to_screen(0.0, 0.0), to_screen(w, h))
             };
             self.draw_straight_preview(&painter.with_clip_rect(clip), to_screen);
-        }
-        // Мазок пера или ластика выделения — полупрозрачная полоса по пути. В режиме
-        // добавления его сменил живой цветной предпросмотр маски штриха (выше); полоса
-        // остаётся для вычитания, где разницу масок по кадрам не считаем.
-        if let Some((s, path)) = &self.sel_stroke {
-            if self.sel_subtract || self.sel_eraser() {
-                let width = (s.params.size * self.zoom).max(1.0);
-                let color = Color32::from_rgba_unmultiplied(220, 60, 60, 110);
-                let pts: Vec<Pos2> = path.iter().map(|p| to_screen(p.x, p.y)).collect();
-                if pts.len() == 1 {
-                    painter.circle_filled(pts[0], width / 2.0, color);
-                } else {
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(width, color)));
-                }
-            }
         }
         // Мазок пера на слое контура — тонкая линия по пути, пока перо не поднято.
         if let Some(pts) = &self.line_stroke {
@@ -15832,7 +16075,7 @@ app.open_canvas_dialog(d == "resolution")
             #[cfg(target_os = "android")]
             {
                 if self.touch_gesture {
-                    self.stylus_hover_canvas_pos(ui.ctx(), rect)
+                    self.stylus_hover_canvas_pos(ui, rect)
                 } else {
                     pointer_in_canvas
                 }
@@ -16011,7 +16254,7 @@ impl PaintApp {
         if self.show_keys {
             let mut open = true;
             let mut reset = false;
-            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).default_height(480.0).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Клавиши")).open(&mut open).resizable(true).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 ui.label(tr("Нажмите на клавишу действия, затем новое сочетание (Esc — отмена)."));
                 ui.horizontal(|ui| {
                     ui.label(tr("Поиск:"));
@@ -16020,8 +16263,11 @@ impl PaintApp {
                 ui.label(egui::RichText::new(tr("Свою клавишу инструмента сетки задают в его «Свойствах…» (правый щелчок по инструменту).")).small().weak());
                 let filter = self.keys_filter.to_lowercase();
                 let phone = layout_class(ctx) == LayoutClass::Phone;
-                let list_h = if phone { (safe_ui_rect(ctx).height() - 215.0).clamp(64.0, 420.0) } else { 420.0 };
-                egui::ScrollArea::new([phone, true]).id_salt("keys_list").max_height(list_h).show(ui, |ui| {
+                let safe_h = safe_ui_rect(ctx).height();
+                // Скролл — только когда места не хватает: на десктопе список занимает
+                // всю доступную высоту окна (owner 25.12: «скроллинг только когда места не хватает»).
+                let list_h = if phone { (safe_h - 215.0).clamp(64.0, 420.0) } else { (safe_h - 170.0).max(240.0) };
+                egui::ScrollArea::new([phone, true]).id_salt("keys_list").max_height(list_h).min_scrolled_height(list_h).show(ui, |ui| {
                     egui::Grid::new("keys").num_columns(2).striped(true).show(ui, |ui| {
                         for (a, _, name, _) in keys::ALL {
                             if !filter.is_empty() && !tr(name).to_lowercase().contains(&filter) {
@@ -17654,6 +17900,7 @@ impl PaintApp {
     fn active_dirty(&self) -> bool {
         self.dirty || self.scene_pending() || self.move_drag.as_ref().is_some_and(|d| d.offset != (0, 0))
             || self.live.is_some() || self.mask_stroke.is_some()
+            || self.deform_stroke.as_ref().is_some_and(|d| !d.originals.is_empty() || !self.pending_points.is_empty())
             || self.line_stroke.is_some() || self.line_edit.as_ref().is_some_and(|e| e.changed)
             || self.shape_moved || self.shape_drag.is_some_and(|(a,b)| a != b)
             || self.text_edit.as_ref().is_some_and(|e| !e.text.is_empty() && (e.created || e.changed))
@@ -18112,12 +18359,23 @@ impl eframe::App for PaintApp {
                 self.cancel_touch_stroke();
             }
         }
+        // A release may land in another window. Do not carry a stylus press
+        // or a stale tablet sample into the first mouse click after returning.
+        if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(_))) {
+            self.handoff = Default::default();
+            self.pen_click_active = false;
+            self.pen_sample_since = Some(Instant::now());
+        }
         // CursorPosition is unsupported by native Wayland. Never rebase
         // clicks there without a corresponding system cursor move.
         if cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
             && std::env::var_os("WAYLAND_DISPLAY").is_none()) {
-            let sample = self.pen.lock().ok().and_then(|p| p.at);
+            let sample = self.pen.lock().ok().and_then(|p| self.current_pen_sample(p.at));
             if let Some(pos) = self.handoff.process(raw, sample) {
+                if self.handoff.rebased_mouse {
+                    self.pen_sample_since = Some(Instant::now());
+                    self.pen_click_active = false;
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(pos));
             }
         }
@@ -18138,15 +18396,9 @@ impl eframe::App for PaintApp {
                 _ => true,
             });
         }
-        // A release may land in another window. Do not carry a stylus press
-        // or a stale tablet sample into the first mouse click after returning.
-        if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(_))) {
-            self.pen_click_active = false;
-            self.click_focus_since = Some(Instant::now());
-        }
         // Pick the tolerance before egui processes the press. Keep it through Up.
         let ink = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { force: Some(_), .. }));
-        let tablet = self.pen.lock().is_ok_and(|p| p.at.is_some_and(|t| self.click_focus_since.is_none_or(|focus| t >= focus) && t.elapsed() < Duration::from_millis(250)));
+        let tablet = self.pen.lock().is_ok_and(|p| self.current_pen_sample(p.at).is_some());
         let mut tolerant = self.pen_click_active;
         for event in &raw.events {
             if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
@@ -18210,8 +18462,9 @@ impl eframe::App for PaintApp {
         }
         if finished {
             self.virtual_done += 1;
-            if self.virtual_done == 1 {
-                // Итог сценария: у кадров колеса/панорамы штриха для отчёта нет (#382).
+            // raw_input_hook вызывается до обработки последнего пакета. Дождаться
+            // его кадра для навигации. Штрих сам отчитается после drain_points.
+            if self.virtual_done == 2 && vp.ends_with_navigation() {
                 self.report_frames();
             }
             if self.virtual_done == 20 {
@@ -18227,6 +18480,10 @@ impl eframe::App for PaintApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.flush_released_before_command(ctx);
+        if cfg!(target_os = "android") {
+            self.update_android_shell(ctx);
+        }
         if !ctx.input(|i| i.focused || i.pointer.primary_released()) {
             self.size_drag = None;
         }
@@ -18954,8 +19211,9 @@ impl eframe::App for PaintApp {
                 });
             }
         }
-        if (ctx.zoom_factor() - self.win.ui_scale).abs() > 0.001 {
-            ctx.set_zoom_factor(self.win.ui_scale);
+        let scale = self.shell_scale(ctx);
+        if (ctx.zoom_factor() - scale).abs() > 0.001 {
+            ctx.set_zoom_factor(scale);
         }
         let side = |right: bool, id: &'static str| if right { egui::SidePanel::right(id) } else { egui::SidePanel::left(id) };
         let docked = self.win.dock && !self.win.panels_hidden;
@@ -19000,6 +19258,7 @@ impl eframe::App for PaintApp {
             (tab_click, tab_close) = self.document_tabs(ui).inner;
         });
         if let Some(i) = tab_click {
+            self.windows.focus = None;
             self.switch_view(i);
         }
         if let Some(i) = tab_close {
@@ -19015,14 +19274,14 @@ impl eframe::App for PaintApp {
                     ..Default::default()
                 });
             }
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.canvas(ui));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.canvas_workspace(ui));
         }
         if let Some(mut fv) = self.float_view {
             // плавающий вид рисуется тем же холстом со своим масштабом, сдвигом и поворотом
             let mut open = true;
             let main_tiles = self.view_tiles;
             let main = (self.zoom, self.offset, self.view_angle, self.view_flip, self.view);
-            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).show_fitted(ctx, |ui| {
+            egui::Window::new(tr("Плавающий вид")).id(egui::Id::new("float_view")).open(&mut open).default_size(fit_win_size(ctx, 480.0, 360.0)).resizable(true).frame(egui::Frame::window(&ctx.style()).inner_margin(11.0)).show_fitted(ctx, |ui| {
                 (self.zoom, self.offset, self.view_angle, self.view_flip) = (fv.zoom, fv.offset, fv.angle, fv.flip);
                 self.drawing_view = 1;
                 ui.set_min_size(Vec2::new(160.0, 120.0));
@@ -19032,7 +19291,7 @@ impl eframe::App for PaintApp {
             });
             (self.zoom, self.offset, self.view_angle, self.view_flip, self.view) = main;
             // The two views upload the same textures. Wait for both visible regions.
-            if self.frame_pending() || self.gradient.is_some() || self.live.is_some() {
+            if self.frame_pending() || self.gradient.is_some() || self.live.is_some() || self.deform_stroke.is_some() {
                 self.view_tiles = match (main_tiles, self.view_tiles) {
                     (Some([a,b,c,d]), Some([x,y,u,v])) => Some([a.min(x), b.min(y), c.max(u), d.max(v)]),
                     _ => None,
@@ -19077,9 +19336,10 @@ impl eframe::App for PaintApp {
         if let Some(s) = &self.frame_stats {
             s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
         }
-        if rendered || (!self.queue.is_empty() && (self.live.is_none() || self.visible_pending())) {
+        let painting = self.live.is_some() || self.deform_stroke.is_some();
+        if rendered || (!self.queue.is_empty() && (!painting || self.visible_pending())) {
             ctx.request_repaint();
-        } else if cfg!(target_os = "linux") && self.live.is_some() && focused {
+        } else if cfg!(target_os = "linux") && painting && focused {
             // XWayland may miss the wakeup for a move arriving as the last
             // batch is presented. Bound the wait only during a live stroke.
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -19132,9 +19392,14 @@ fn menu_scroll<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) ->
         }
         return scroll.show(ui, add_contents).inner;
     }
-    let screen = ui.ctx().screen_rect();
+    let screen = safe_ui_rect(ui.ctx());
+    // Leave room for the adjacent submenu and reserve a gap before shortcuts.
+    let font = egui::TextStyle::Button.resolve(ui.style()).size;
+    let width = (font * 32.).clamp(420., 560.).min((screen.width() * 0.5 - 20.).max(240.));
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.max(16.);
     let h = (screen.height() - 40.0).max(120.0);
-    egui::ScrollArea::vertical().max_height(h).show(ui, add_contents).inner
+    egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, add_contents).inner
 }
 
 /// Обёртка над `egui::Ui::menu_button` с той же сигнатурой: содержимое меню прокручивается,
@@ -19705,6 +19970,58 @@ mod input_tests {
     }
 
     #[test]
+    fn android_shell_taps_rotate_and_restore() {
+        for size in [Vec2::new(360.0, 800.0), Vec2::new(800.0, 360.0)] {
+            let mut app = PaintApp::new(None, pen::new_feed());
+            let ctx = egui::Context::default();
+            app.win.show[..4].fill(false);
+            app.mobile_more = true;
+            let mut center = Pos2::ZERO;
+            for desktop in [true, false, true] {
+                for press in [None, None, Some(true), Some(false), None] {
+                    let events = press.map_or_else(Vec::new, |pressed| vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    ]);
+                    let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+                    let _ = ctx.run(raw, |ctx| {
+                        app.update_android_shell(ctx);
+                        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+                            let r = app.shell_button(ui, layout_class(ctx) == LayoutClass::Desktop);
+                            assert!(ctx.screen_rect().contains_rect(r.rect));
+                            center = r.rect.center();
+                        });
+                    });
+                }
+                assert_eq!(app.android_desktop, Some(desktop));
+                assert!(!app.mobile_more);
+                let expected = if desktop { LayoutClass::Desktop } else { LayoutClass::Phone };
+                assert_eq!(layout_class(&ctx), expected);
+                let mut restored = PaintApp::new(None, pen::new_feed());
+                restored.apply_settings(app.collect_settings(settings::Settings::default()));
+                let other = egui::Context::default();
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size.y, size.x))), ..Default::default() };
+                let _ = other.run(raw, |ctx| {
+                    restored.update_android_shell(ctx);
+                    assert_eq!(layout_class(ctx), expected);
+                    if desktop {
+                        let effective = ctx.screen_rect().size() / restored.shell_scale(ctx);
+                        assert!(effective.x >= 759.9 && effective.y >= 479.9);
+                    }
+                });
+                assert_eq!(app.win.show[..4], restored.win.show[..4]);
+                if desktop {
+                    assert!(app.win.show[1]);
+                    app.win.show[0] = false;
+                } else {
+                    assert_eq!(app.win.show[..4], [false; 4]);
+                }
+            }
+            assert!(!app.win.show[0]);
+        }
+    }
+
+    #[test]
     fn mobile_menu_dismissal_consumes_one_press() {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new(None, pen::new_feed());
@@ -19817,6 +20134,33 @@ mod input_tests {
     }
 
     #[test]
+    fn android_desktop_preserves_canvas_through_shell_and_rotation() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(1200, 900);
+        app.selected = vec![0];
+        app.fit_pending = true;
+        for (desktop, size) in [
+            (false, Vec2::new(380., 620.)),
+            (true, Vec2::new(330., 1350.)),
+            (true, Vec2::new(650., 350.)),
+            (false, Vec2::new(710., 295.)),
+        ] {
+            app.android_desktop = Some(desktop);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.update_android_shell(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+            let doc = Vec2::new(1200., 900.);
+            assert!((app.zoom - ViewXf::fit_zoom(app.view.size(), doc, 0.)).abs() < 0.00001);
+            assert!((app.offset + app.view.size() * (0.5 / app.zoom) - doc * 0.5).length() < 0.1);
+        }
+    }
+
+    #[test]
     fn mobile_rotation_preserves_manual_center_or_refits() {
         let mut app = PaintApp::new(None, pen::new_feed());
         let doc = Vec2::new(app.doc.width as f32, app.doc.height as f32);
@@ -19908,6 +20252,83 @@ mod input_tests {
     }
 
     #[test]
+    fn mobile_tool_sheet_keeps_position_across_tool_changes() {
+        for size in [Vec2::new(384., 832.), Vec2::new(832., 384.)] {
+            let ctx = egui::Context::default();
+            let mut app = PaintApp::new(None, pen::new_feed());
+            app.win.show[..4].fill(false);
+            app.mobile_sheet(3);
+            let mut first = None;
+            for tool in [Tool::Brush, Tool::Move, Tool::Hand, Tool::Zoom, Tool::Brush] {
+                app.tool = tool;
+                for _ in 0..4 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default()
+                    };
+                    let _ = ctx.run(raw, |ctx| app.mobile_panel_overlays(ctx));
+                }
+                let r = ctx.memory(|m| m.area_rect(egui::Id::new(("mobile_sheet", 3usize)))).unwrap();
+                let origin = *first.get_or_insert(r.min);
+                assert!((r.min - origin).length() < 1.0, "{origin:?} -> {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_aux_toggle_returns_to_first_painted_stroke() {
+        for tool in [Tool::Move, Tool::Hand, Tool::Fill, Tool::Picker, Tool::Zoom,
+                     Tool::RotateView, Tool::Text, Tool::Marquee, Tool::Lasso, Tool::Wand] {
+            let mut app = PaintApp::new(None, pen::new_feed());
+            app.doc = Document::new(256, 256);
+            app.selected = vec![0];
+            app.brush = 2;
+            app.tool = Tool::Brush;
+            app.mobile_more = true;
+            app.win.show[3] = true;
+            let ctx = egui::Context::default();
+            let mut center = Pos2::ZERO;
+            let mut frame = |app: &mut PaintApp, events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360., 720.))),
+                    events, ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::TopBottomPanel::top("tools").show(ctx, |ui| {
+                        let r = ui.horizontal(|ui| app.dock_tool(ui, Vec2::splat(40.), tool, "Перемещение", "move"));
+                        center = r.response.rect.left_center() + Vec2::new(20., 0.);
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+                });
+                center
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            let tap = frame(&mut app, vec![]);
+            for expected in [tool, Tool::Brush] {
+                frame(&mut app, vec![egui::Event::PointerMoved(tap)]);
+                frame(&mut app, vec![button(tap, true)]);
+                frame(&mut app, vec![button(tap, false)]);
+                assert!(app.tool == expected);
+            }
+            assert!(!app.mobile_more && !app.win.show[3]);
+            assert_eq!(app.brush, 2);
+            let xf = ViewXf::new(app.view, app.zoom, app.offset, app.view_angle, app.view_flip);
+            let start = xf.to_screen(Vec2::new(100., 96.));
+            let end = xf.to_screen(Vec2::new(140., 96.));
+            let before = app.doc.layers[0].pixels.clone();
+            frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+            frame(&mut app, vec![button(start, true)]);
+            frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+            frame(&mut app, vec![button(end, false)]);
+            assert!(app.doc.layers[0].pixels != before);
+            app.choose_aux_tool(tool, false);
+            app.choose_aux_tool(tool, false);
+            assert!(app.tool == tool);
+        }
+    }
+
+    #[test]
     fn mobile_dock_fits_and_accepts_taps() {
         for (w, h) in [(320.0, 640.0), (384.0, 800.0), (800.0, 360.0)] {
             let ctx = egui::Context::default();
@@ -19952,6 +20373,85 @@ mod input_tests {
         // Границы те же, что у клавиш «[» и «]».
         assert!((size_drag_value(0.5, -10_000.0) - 0.1).abs() < 1e-6);
         assert!((size_drag_value(4000.0, 10_000.0) - 5000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pen_handoff_mouse_does_not_inherit_pressure_or_eraser() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let ctx = egui::Context::default();
+        {
+            let mut sample = app.pen.lock().unwrap();
+            sample.api = "WinTab";
+            sample.pressure = 0.0;
+            sample.eraser = true;
+            sample.at = Some(Instant::now());
+        }
+        assert!(app.pressure().1);
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        raw.focused = true;
+        raw.events = vec![egui::Event::WindowFocused(true), egui::Event::PointerButton {
+            pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!app.pen_click_active);
+        assert_eq!(app.pressure(), (1.0, false));
+        app.pen.lock().unwrap().at = Some(Instant::now());
+        assert!(app.pressure().1);
+    }
+
+    #[test]
+    fn pen_handoff_stale_eraser_does_not_delete_edited_line() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 128);
+        app.selected = vec![0];
+        app.add_linework_layer();
+        app.commit_nodes(&paint_formats::linework::plot_nodes(&[[32.,32.],[200.,32.]],false,false),false);
+        {
+            let mut sample = app.pen.lock().unwrap();
+            sample.eraser = true;
+            sample.at = Some(Instant::now() - Duration::from_secs(1));
+        }
+        app.line_tool = LineTool::Edit;
+        let p = InputPoint { x: 32., y: 32., pressure: 1. };
+        let (_, eraser) = app.pressure();
+        app.begin_stroke(p, eraser);
+        app.continue_stroke(InputPoint { x: 44., ..p });
+        app.end_stroke();
+        let v = app.doc.layers[1].vector.as_ref().unwrap();
+        let shapes = paint_formats::sai2_vector::parse(&v.raw, true).unwrap();
+        assert_eq!(shapes.iter().map(|s| s.paths.len()).sum::<usize>(), 1);
+        assert_eq!(node_pos(&shapes, (0, 0, 0)), Some([44., 32.]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pen_handoff_rebased_mouse_click_uses_mouse_pressure() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        let mouse = Pos2::new(20., 40.);
+        let pen = Pos2::new(600., 300.);
+        raw.events = vec![egui::Event::PointerMoved(mouse)];
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        {
+            let mut sample = app.pen.lock().unwrap();
+            sample.api = "WinTab";
+            sample.pressure = 0.2;
+            sample.eraser = true;
+            sample.at = Some(Instant::now());
+        }
+        raw.events = vec![egui::Event::PointerMoved(pen)];
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        raw.events = vec![egui::Event::PointerButton {
+            pos: mouse, button: egui::PointerButton::Primary, pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(matches!(raw.events[0], egui::Event::PointerButton { pos, .. } if pos == pen));
+        assert_eq!(app.pressure(), (1., false));
+        assert!(!app.pen_click_active);
     }
 
     #[test]
@@ -21159,6 +21659,117 @@ mod input_tests {
         }
     }
 
+    fn short_canvas_drag(tool: Tool, kind: ToolKind, same_frame: bool) -> PaintApp {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(512, 512);
+        app.selected = vec![0];
+        app.tool = tool;
+        app.opts.scrubby_zoom = true;
+        app.brush = app.brushes.iter().position(|t| t.kind == kind).unwrap();
+        app.fit_pending = false;
+        app.zoom = 1.;
+        app.offset = Vec2::ZERO;
+        let ctx = egui::Context::default();
+        let mut modifiers = egui::Modifiers::default();
+        if tool == Tool::Move || kind == ToolKind::Eraser {
+            app.doc.layers[0].pixels.set(120, 105, [32768, 0, 0, 32768]);
+            modifiers.command = tool == Tool::Brush;
+            modifiers.ctrl = modifiers.command;
+        }
+        if kind == ToolKind::SelPen {
+            app.doc.selection.mask = paint_core::selection::rect(8., 8., 40., 40.);
+            modifiers.command = true;
+            modifiers.ctrl = true;
+        }
+        if tool == Tool::Brush && kind == ToolKind::Pencil {
+            modifiers.command = true;
+            modifiers.ctrl = true;
+            modifiers.alt = true;
+            app.size_from_min = false;
+            app.brushes[app.brush].params.size = 10.;
+        }
+        let frame = |app: &mut PaintApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(528.))),
+                events, modifiers, ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let start = Pos2::new(185., 170.);
+        let end = start + Vec2::new(64., 24.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        let mut events = vec![button(start, true)];
+        if !same_frame { frame(&mut app, std::mem::take(&mut events)); }
+        events.extend([button(end, false), egui::Event::PointerMoved(start)]);
+        frame(&mut app, events);
+        app
+    }
+
+    #[test]
+    fn short_drag_moves_pixels_and_undoes_once() {
+        for (tool, kind) in [(Tool::Move, ToolKind::Pencil), (Tool::Brush, ToolKind::Eraser)] {
+            for same in [true, false] {
+                let mut app = short_canvas_drag(tool, kind, same);
+                let red = [32768, 0, 0, 32768];
+                assert!(app.move_drag.is_none());
+                assert_eq!(app.doc.layers[0].pixels.get(184, 129), red);
+                assert_eq!(app.doc.layers[0].pixels.get(120, 105), [0; 4]);
+                assert_eq!(app.doc.undo_steps(), 1);
+                app.undo();
+                assert_eq!(app.doc.layers[0].pixels.get(120, 105), red);
+                assert_eq!(app.doc.layers[0].pixels.get(184, 129), [0; 4]);
+                app.redo();
+                assert_eq!(app.doc.layers[0].pixels.get(184, 129), red);
+            }
+        }
+    }
+
+    #[test]
+    fn short_drag_gradient_includes_release() {
+        for same in [true, false] {
+            let app = short_canvas_drag(Tool::Brush, ToolKind::Gradient, same);
+            let e = app.gradient.as_ref().unwrap();
+            assert_eq!([e.g.to[0] - e.g.from[0], e.g.to[1] - e.g.from[1]], [64., 24.]);
+            assert!(e.drag.is_none());
+        }
+    }
+
+    #[test]
+    fn short_drag_selection_moves_once() {
+        for same in [true, false] {
+            let mut app = short_canvas_drag(Tool::Brush, ToolKind::SelPen, same);
+            assert_ne!(app.doc.selection.mask.get(74, 34), 0);
+            assert_eq!(app.doc.selection.mask.get(10, 10), 0);
+            app.doc.undo().unwrap();
+            assert_ne!(app.doc.selection.mask.get(10, 10), 0);
+        }
+    }
+
+    #[test]
+    fn short_drag_figures_match_across_frames() {
+        let fast = short_canvas_drag(Tool::Figures, ToolKind::Pencil, true);
+        let slow = short_canvas_drag(Tool::Figures, ToolKind::Pencil, false);
+        assert!(!fast.doc.layers[0].pixels.tiles.is_empty());
+        assert!(fast.doc.layers[0].pixels == slow.doc.layers[0].pixels);
+    }
+
+    #[test]
+    fn short_drag_zoom_and_size_use_the_press_position() {
+        for same in [true, false] {
+            let zoom = short_canvas_drag(Tool::Zoom, ToolKind::Pencil, same);
+            assert!((zoom.zoom - 0.4_f32.exp()).abs() < 0.0001, "zoom {}", zoom.zoom);
+            assert!(zoom.zoom_drag_anchor.is_none());
+            let size = short_canvas_drag(Tool::Brush, ToolKind::Pencil, same);
+            assert_eq!(size.brushes[size.brush].params.size, size_drag_value(10., 64.));
+            assert!(size.size_drag.is_none());
+        }
+    }
+
     #[test]
     fn zoom_scrub_stops_at_release_even_with_later_hover() {
         let mut app = PaintApp::new(None, pen::new_feed());
@@ -21297,6 +21908,62 @@ mod input_tests {
         assert_eq!(app.offset, before, "wrap_around не ограничивается");
     }
 
+    #[test]
+    fn selpen_live_overlap_matches_committed_mask() {
+        for subtract in [false, true] {
+            let mut selection = paint_core::selection::Selection::default();
+            let mut stroke = paint_core::tile::MaskMap::new();
+            let samples = [(0, 32768), (32768, 32768), (32768, 0), (16385, 8193), (1, 1)];
+            for (x, (old, brush)) in samples.into_iter().enumerate() {
+                selection.mask.set(x as i32, 0, old);
+                stroke.set(x as i32, 0, brush);
+            }
+            selection.combine(&stroke, if subtract { Combine::Subtract } else { Combine::Add });
+            for (x, (old, brush)) in samples.into_iter().enumerate() {
+                assert_eq!(selection_preview(old, brush, subtract), selection.mask.get(x as i32, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_regression_selpen_refreshes_touched_tile() {
+        for kind in [ToolKind::SelPen, ToolKind::BinSelPen] {
+            let mut app = PaintApp::new(None, pen::new_feed());
+            app.doc = Document::new(256, 256);
+            app.selected = vec![0];
+            app.tool = Tool::Brush;
+            app.brush = app.brushes.iter().position(|t| t.kind == kind).unwrap();
+            app.brushes[app.brush].params.size = 10.;
+            let ctx = egui::Context::default();
+            let frame = |app: &mut PaintApp, events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 500.))),
+                    events, ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+                });
+            };
+            frame(&mut app, vec![]);
+            let xf = ViewXf::new(app.view, app.zoom, app.offset, app.view_angle, app.view_flip);
+            let pos = |x| xf.to_screen(Vec2::new(x, 96.));
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos(80.))]);
+            frame(&mut app, vec![button(pos(80.), true)]);
+            let old = app.sel_stroke_tint[&(1, 1)].id();
+            frame(&mut app, vec![egui::Event::PointerMoved(pos(110.))]);
+            let updated = app.sel_stroke_tint[&(1, 1)].id();
+            assert_ne!(old, updated);
+            frame(&mut app, vec![]);
+            assert_eq!(updated, app.sel_stroke_tint[&(1, 1)].id());
+            frame(&mut app, vec![button(pos(110.), false)]);
+            assert!(!app.doc.selection.is_empty());
+            assert!(app.sel_stroke_tint.is_empty());
+        }
+    }
+
     /// #367: живой предпросмотр цвета выделения во время штриха SelPen — плитки маски
     /// штриха тонируются (кэш sel_stroke_tint) уже во время рисования, после отпускания
     /// кэш очищается, а выделение применяется к документу (как в SAI).
@@ -21389,6 +22056,46 @@ mod input_tests {
         assert!(win.center().distance(screen.center()) <= 2., "единое центрирование (#369): {win:?}");
     }
 
+    #[test]
+    fn pointer_regression_liquify_drag_changes_pixels_and_undoes() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 256);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.brushes[app.brush].params.size = 48.0;
+        app.doc.layers[0].pixels.tiles.insert((1, 1), paint_core::tile::Tile::filled(
+            paint_core::pixel::from_rgba8([255, 0, 0, 255])));
+        let before = app.doc.layers[0].pixels.clone();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut PaintApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 500.))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        frame(&mut app, vec![]);
+        let xf = ViewXf::new(app.view, app.zoom, app.offset, app.view_angle, app.view_flip);
+        let start = xf.to_screen(Vec2::new(120., 96.));
+        let end = xf.to_screen(Vec2::new(134., 96.));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![button(start, true)]);
+        assert!(app.deform_stroke.is_some());
+        frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert_ne!(app.doc.layers[0].pixels, before);
+        assert!(app.stroke_in_progress() && app.active_dirty());
+        frame(&mut app, vec![button(end, false)]);
+        assert!(!app.stroke_in_progress());
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers[0].pixels, before);
+    }
+
     /// #372: «Ликсеф» — штрих вытесняет пиксели слоя и пишет одну запись истории;
     /// отмена (Esc/жест) возвращает пиксели в исходное состояние.
     #[test]
@@ -21399,17 +22106,37 @@ mod input_tests {
         app.doc = Document::new(256, 256);
         app.selected = vec![0];
         app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).expect("Ликсеф в сетке по умолчанию");
-        for k in [(0, 0), (1, 0)] {
-            app.doc.layers[0].pixels.tiles.insert(k, Tile::filled(from_rgba8([255, 0, 0, 255])));
-        }
+        // Cross a visible edge even with the default three-sample stabilizer.
+        app.doc.layers[0].pixels.tiles.insert((0, 0), Tile::filled(from_rgba8([255, 0, 0, 255])));
         let before = app.doc.layers[0].pixels.clone();
         let point = |x: f32, y: f32| InputPoint { x, y, pressure: 1.0 };
         app.begin_stroke(point(48.0, 32.0), false);
         assert!(app.deform_stroke.is_some(), "штрих деформации начался");
         app.continue_stroke(point(96.0, 32.0));
         app.continue_stroke(point(144.0, 32.0));
+        app.drain_points(None);
         assert_ne!(app.doc.layers[0].pixels, before, "пиксели смещаются во время штриха");
-        app.end_stroke();
+        fn checkpoint_dir() -> Option<PathBuf> {
+            Some(std::env::temp_dir().join(format!("gs-deform-{}", std::process::id())))
+        }
+        let dir = checkpoint_dir().unwrap().join("stroke-versions");
+        let _ = std::fs::remove_dir_all(&dir);
+        app.end_stroke_with_dir(checkpoint_dir);
+        drop(std::mem::take(&mut app.stages));
+        let paths = stages::list(&dir);
+        assert_eq!(paths.len(), 1);
+        let saved = paint_formats::sai2_doc::load(&paths[0]).unwrap();
+        // Допускаем округление канала при записи и чтении SAI2.
+        for y in 0..256 {
+            for x in 0..256 {
+                let actual = saved.document.layers[0].pixels.get(x, y);
+                let expected = app.doc.layers[0].pixels.get(x, y);
+                assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "({x}, {y}): {actual:?} vs {expected:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(dir.parent().unwrap());
         assert!(app.deform_stroke.is_none());
         assert!(app.dirty, "документ грязный после коммита");
         app.doc.undo().unwrap();
@@ -21418,7 +22145,8 @@ mod input_tests {
         let before2 = app.doc.layers[0].pixels.clone();
         app.begin_stroke(point(48.0, 32.0), false);
         app.continue_stroke(point(120.0, 32.0));
-        assert_ne!(app.doc.layers[0].pixels, before2);
+        app.drain_points(None);
+        assert_ne!(app.doc.layers[0].pixels.get(64, 32), before2.get(64, 32));
         app.cancel_palette_stroke();
         assert!(app.deform_stroke.is_none());
         assert_eq!(app.doc.layers[0].pixels, before2, "отмена возвращает пиксели");
@@ -21451,6 +22179,82 @@ mod input_tests {
             frame(vec![egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers: Default::default(), physical_key: Some(egui::Key::Escape), repeat: false }]);
             frame(vec![egui::Event::Key { key: egui::Key::Escape, pressed: false, modifiers: Default::default(), physical_key: Some(egui::Key::Escape), repeat: false }]);
         }
+    }
+
+    #[test]
+    fn desktop_menu_keeps_long_shortcut_on_one_line() {
+        let ctx = egui::Context::default();
+        for width in [900., 1920.] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.));
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(egui::Id::new("shortcut")).default_width(160.).show(ctx, |ui| {
+                    crate::menu_scroll(ui, |ui| {
+                        assert!(ui.available_width() <= width / 2.);
+                        assert!(ui.spacing().item_spacing.x >= 16.);
+                        let short = ui.button("Open").rect.height();
+                        let long = ui.add(egui::Button::new("Create a new canvas from clipboard")
+                            .shortcut_text("Ctrl+Shift+N")).rect.height();
+                        assert!(long <= short + 1., "{short} vs {long}");
+                    });
+                });
+            });
+        }
+    }
+
+    /// Диагностика прокрутки меню: механизм `menu_scroll` в авторазмерной области должен
+    /// sizing'иться по содержимому (короткое меню не занимает высоту экрана); длинное меню
+    /// ограничивается высотой экрана и прокручивается — это единственная допустимая прокрутка.
+    #[test]
+    fn menu_scroll_mechanism_sizes_to_content() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let run = |id: &str, items: usize| {
+            let area_id = egui::Id::new(id);
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(area_id).fixed_pos(egui::pos2(50., 30.)).show(ctx, |ui| {
+                    crate::menu_scroll(ui, |ui| {
+                        for i in 0..items { let _ = ui.button(format!("Item {i}")); }
+                    });
+                });
+            });
+            ctx.memory(|m| m.area_rect(area_id)).expect("область найдена").height()
+        };
+        // Короткое меню (4 пункта ≈ 120 px) — не должно занимать высоту экрана (800−40).
+        let short = run("short", 4);
+        assert!(short < 300., "короткое меню заняло {short} px — прокрутка при достаточном месте");
+        // Длинное меню (40 пунктов ≈ 1000 px) — ограничивается экраном, прокрутка законна.
+        let long = run("long", 40);
+        assert!(long <= 800. - 40. + 2., "длинное меню выше экрана: {long}");
+        assert!(long > 300., "длинное меню ужато: {long}");
+    }
+
+    /// Скролл только когда места не хватает: на высоком экране окно «Клавиши» разворачивается
+    /// на доступную высоту, а не зажимается в маленький фиксированный бокс (owner 25.12).
+    #[test]
+    fn keys_dialog_uses_available_height() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.show_keys = true;
+        i18n::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 900.));
+        for _ in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| app.dialogs(ctx));
+        }
+        let win = ctx.memory(|m| m.area_rect(egui::Id::new(tr("Клавиши")))).expect("окно клавиш открыто");
+        // Старый кап: 420 + шапка ≈ 560 px; на экране 900 px окно должно быть заметно выше.
+        assert!(win.height() > 600., "список клавиш зажат в маленький бокс: {win:?}");
+        assert!(win.height() <= screen.height(), "окно выше экрана: {win:?}");
+        // После фильтрации бокс сжимается по содержимому — высокой пустоты не остаётся.
+        app.keys_filter = "перо".to_string();
+        for _ in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| app.dialogs(ctx));
+        }
+        let win2 = ctx.memory(|m| m.area_rect(egui::Id::new(tr("Клавиши")))).expect("окно клавиш открыто");
+        assert!(win2.height() < win.height() * 0.75, "бокс не сжался после фильтрации: {:?} → {:?}", win, win2);
     }
 
     #[test]
@@ -22906,7 +23710,7 @@ mod input_tests {
         app.commit_nodes(&paint_formats::linework::plot_nodes(&[[32.0,32.0],[200.0,32.0]],false,false),false);
         let p = InputPoint { x: 116.0, y: 32.0, pressure: 1.0 };
         app.begin_modified_stroke(p,false,Some(false));
-        app.line_apply(LineTool::Edit, InputPoint { y: 60.0, ..p });
+        app.line_apply(InputPoint { y: 60.0, ..p });
         app.end_stroke();
         let count = |a: &PaintApp| paint_formats::sai2_vector::parse(&a.doc.layers[1].vector.as_ref().unwrap().raw,true).unwrap()[0].paths[0].points.len();
         assert_eq!(count(&app), 3);
@@ -23751,6 +24555,312 @@ mod input_tests {
     }
 
     #[test]
+    fn liquify_8k_holds_partial_frame_and_preserves_backlog() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8192, 8192);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.brushes[app.brush].params.size = 512.;
+        app.stabilizer = paint_core::stabilizer::Level::Plain(0);
+        app.view_tiles = Some([0, 0, 20, 20]);
+        for y in 0..12 {
+            for x in 0..12 {
+                if (x + y) % 2 == 0 {
+                    app.doc.layers[0].pixels.tiles.insert((x, y), paint_core::tile::Tile::filled([32768, 0, 0, 32768]));
+                }
+            }
+        }
+        let before = app.doc.layers[0].pixels.clone();
+        let pt = |x| InputPoint { x, y: 384., pressure: 1. };
+        let draw = |app: &mut PaintApp| {
+            app.begin_stroke(pt(330.), false);
+            for x in [348., 374., 397., 415.] { app.continue_stroke(pt(x)); }
+        };
+        draw(&mut app);
+        app.drain_points(Some(Duration::ZERO));
+        assert!(app.render_pending(Duration::ZERO));
+        assert!(app.brush_pending, "partial frame must not reach the canvas");
+        assert_eq!(app.pending_points.len(), 3);
+        app.drain_points(Some(Duration::ZERO));
+        assert_eq!(app.pending_points.len(), 3);
+        while app.visible_pending() { assert!(app.render_pending(Duration::from_millis(12))); }
+        assert!(!app.brush_pending);
+        app.drain_points(Some(Duration::ZERO));
+        assert_eq!(app.pending_points.len(), 2);
+        app.end_stroke();
+        assert!(app.pending_points.is_empty() && app.brush_pending);
+        let expected = app.doc.layers[0].pixels.clone();
+        assert!(expected != before);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels == before);
+        draw(&mut app);
+        app.end_stroke();
+        assert!(app.doc.layers[0].pixels == expected);
+        draw(&mut app);
+        app.drain_points(None);
+        app.continue_stroke(pt(434.));
+        app.cancel_palette_stroke();
+        assert!(app.pending_points.is_empty());
+        assert!(app.doc.layers[0].pixels == expected);
+    }
+
+    #[test]
+    fn straight_watercolor_yields_on_release_and_matches_synchronous_commit() {
+        check_straight_mix_release(BrushParams {
+            size: 80., hardness: 0.5, min_size: 1.,
+            mix: Some(paint_core::mix::MixParams { blur: true, ..paint_core::mix::MixParams::new(0.3, 0.3, 0.5) }),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn straight_color_scatter_yields_and_matches_synchronous_commit() {
+        check_straight_mix_release(BrushParams {
+            size: 96., hardness: 0.5, min_size: 1., spacing: 0.12,
+            scatter: Some(paint_core::scatter::ScatterParams {
+                each_shape: true, fg_bg_jitter: 0.7, count: 2, scattering: 0.2, ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    fn check_straight_mix_release(params: BrushParams) {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8192, 8192);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.straight = true;
+        app.fit_pending = false;
+        app.zoom = 1. / 16.;
+        app.offset = Vec2::ZERO;
+        app.brushes[app.brush].params = params;
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        let frame = |app: &mut PaintApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(528.))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.flush_released_before_command(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let start = Pos2::new(48., 120.);
+        let end = Pos2::new(440., 164.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let drag = |app: &mut PaintApp| {
+            frame(app, vec![egui::Event::PointerMoved(start)]);
+            frame(app, vec![button(start, true)]);
+            frame(app, vec![egui::Event::PointerMoved(end)]);
+            assert!(app.line_from.is_some());
+            // Replay identical scatter positions and colours on both paths.
+            app.live.as_mut().unwrap().stroke.seed = 12345;
+        };
+        drag(&mut app);
+        let t = Instant::now();
+        app.end_stroke();
+        let expected = app.doc.layers[0].pixels.clone();
+        let endpoint = app.last_end.unwrap();
+        assert!(!expected.tiles.is_empty());
+        eprintln!("sync {:?}", t.elapsed());
+        frame(&mut app, vec![button(end, false)]);
+        app.doc.undo().unwrap();
+        drag(&mut app);
+        app.brush_pending = false;
+        let t = Instant::now();
+        frame(&mut app, vec![button(end, false)]);
+        eprintln!("release {:?}", t.elapsed());
+        assert!(app.stroke_released(), "release computed the entire line");
+        for _ in 0..2000 {
+            if app.live.is_none() { break; }
+            app.render_pending(Duration::from_millis(20));
+            app.update_hold();
+            frame(&mut app, Vec::new());
+        }
+        assert!(app.live.is_none());
+        assert_eq!(app.last_end.unwrap().x, endpoint.x);
+        assert!(app.doc.layers[0].pixels == expected);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn watercolor_release_survives_hover_and_commits_before_command() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8192, 8192);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.fit_pending = false;
+        app.zoom = 1.;
+        app.offset = Vec2::ZERO;
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        let frame = |app: &mut PaintApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(528.))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.flush_released_before_command(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let pos = Pos2::new(185., 170.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        app.brushes[app.brush].params = BrushParams {
+            size: 1500., hardness: 0.5, min_size: 1.,
+            mix: Some(paint_core::mix::MixParams { blur: true, ..paint_core::mix::MixParams::new(0.3, 0.3, 0.5) }),
+            ..Default::default()
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut app, vec![button(true)]);
+        assert!(app.live.as_ref().unwrap().stroke.has_partial_mix());
+        app.invalidate([(2, 2)]);
+        app.brush_pending = true;
+        frame(&mut app, vec![button(false)]);
+        assert!(app.live.is_some() && app.active_dirty(), "release blocked until commit");
+        let n = app.pending_points.len();
+        frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(410., 430.))]);
+        assert_eq!(app.pending_points.len(), n);
+        frame(&mut app, vec![egui::Event::Copy]);
+        assert!(app.live.is_none() && app.pending_points.is_empty());
+        assert!(app.doc.layers[0].pixels.get(185, 170)[3] > 0);
+        assert!(app.last_end.unwrap().x < 200.);
+        let expected = app.doc.layers[0].pixels.clone();
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+
+        // The same release without a command must finish on idle frames.
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut app, vec![button(true)]);
+        frame(&mut app, vec![button(false)]);
+        for _ in 0..150 {
+            if app.live.is_none() { break; }
+            app.render_pending(Duration::from_millis(20));
+            app.update_hold();
+            frame(&mut app, Vec::new());
+        }
+        assert!(app.live.is_none(), "released stroke never committed");
+        assert!(app.doc.layers[0].pixels == expected);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn liquify_release_ignores_hover_and_commits_before_next_command() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(512, 512);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.brushes[app.brush].params.size = 100.;
+        app.fit_pending = false;
+        app.zoom = 1.;
+        app.offset = Vec2::ZERO;
+        app.doc.layers[0].pixels.tiles.insert((2, 2), paint_core::tile::Tile::filled([32768, 0, 0, 32768]));
+        let before = app.doc.layers[0].pixels.clone();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        let frame = |app: &mut PaintApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(528.))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.flush_released_before_command(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+        };
+        let start = Pos2::new(185., 170.);
+        let end = Pos2::new(215., 170.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![button(start, true)]);
+        // A previous visible batch blocks draining while new input arrives.
+        app.invalidate([(2, 2)]);
+        app.brush_pending = true;
+        frame(&mut app, vec![egui::Event::PointerMoved(end), button(end, false)]);
+        assert!(app.deform_released() && app.active_dirty());
+        let n = app.pending_points.len();
+        assert!(n > 0);
+        frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(410., 430.))]);
+        assert_eq!(app.pending_points.len(), n);
+        let key = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::COMMAND };
+        frame(&mut app, vec![key]);
+        assert!(app.dirty && app.deform_stroke.is_none() && app.pending_points.is_empty());
+        assert!(app.doc.layers[0].pixels != before);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels == before);
+    }
+
+    #[test]
+    #[ignore = "manual 8K Liquify input and presentation timing"]
+    fn liquify_8k_frame_probe() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8192, 8192);
+        app.selected = vec![0];
+        app.tool = Tool::Brush;
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.brushes[app.brush].params.size = 2000.;
+        app.fit_pending = false;
+        app.zoom = 1.;
+        app.offset = Vec2::new(3500., 3700.);
+        for y in 45..84 {
+            for x in 45..84 {
+                let mut tile = paint_core::tile::Tile::filled([0; 4]);
+                for (i, p) in tile.0.iter_mut().enumerate() {
+                    *p = [(i * 11 % 32000) as u16, (i * 73 % 32768) as u16, 2000, 32768];
+                }
+                app.doc.layers[0].pixels.tiles.insert((x, y), tile);
+            }
+        }
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        let frame = |app: &mut PaintApp, events| {
+            let t = Instant::now();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.))),
+                events, ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            });
+            let input = t.elapsed();
+            app.render_pending(Duration::from_millis(12));
+            app.update_hold();
+            eprintln!("input={:.2} frame={:.2} pending={} visible={} textures={}",
+                input.as_secs_f64()*1000., t.elapsed().as_secs_f64()*1000.,
+                app.pending_points.len(), app.visible_pending(), out.textures_delta.set.len());
+        };
+        let pos = |i: i32| Pos2::new(360. + 12. * i as f32, 390.);
+        let button = |i, pressed| egui::Event::PointerButton {
+            pos: pos(i), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(pos(0))]);
+        frame(&mut app, vec![button(0, true)]);
+        for n in 0..4 {
+            frame(&mut app, (1..=8).map(|i| egui::Event::PointerMoved(pos(n*8+i))).collect());
+        }
+        frame(&mut app, vec![button(32, false)]);
+        for _ in 0..120 {
+            frame(&mut app, vec![egui::Event::PointerMoved(pos(55))]);
+            if app.deform_stroke.is_none() && !app.visible_pending() { break; }
+        }
+        assert!(app.dirty && app.pending_points.is_empty() && app.deform_stroke.is_none());
+        assert!(!app.visible_pending() && !app.brush_pending);
+        frame(&mut app, vec![]);
+    }
+
+    #[test]
     fn wide_pencil_on_8k_uploads_only_complete_frames() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = new_document(7680, 4320);
@@ -23802,6 +24912,42 @@ mod input_tests {
     }
 
     #[test]
+    fn idle_pen_finishes_watercolor_without_more_points() {
+        use paint_core::mix::MixParams;
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(8192, 8192);
+        app.selected = vec![0];
+        let params = BrushParams {
+            size: 1700., hardness: 0.5, min_size: 1.,
+            mix: Some(MixParams { blur: true, ..MixParams::new(0.3, 0.3, 0.5) }),
+            ..Default::default()
+        };
+        let mut live = LiveStroke::new(vec![0], Stroke::new(params), [210, 10, 70]);
+        live.stroke.add_point(InputPoint { x: 4096., y: 4096., pressure: 1. });
+        let keys = app.doc.live_update(&mut live);
+        app.invalidate(keys);
+        app.live = Some(live);
+        // An 8 ms slice may complete only one tile on a throttled debug build.
+        // Bound by the footprint plus a second pass for sampling and blur.
+        let side = 1700 / paint_core::tile::TILE + 3;
+        for _ in 0..2 * side * side {
+            if !app.live.as_ref().unwrap().stroke.has_partial_mix() { break; }
+            assert!(app.pending_points.is_empty());
+            app.drain_points(Some(Duration::ZERO));
+            if app.live.as_ref().unwrap().stroke.mix_write_in_progress() {
+                assert!(app.frame_pending(), "partial write reached the preview");
+            }
+        }
+        assert!(!app.live.as_ref().unwrap().stroke.has_partial_mix(), "idle stroke stalled");
+        let painted = app.doc.layers[0].pixels.clone();
+        assert!(painted.get(4096, 4096)[3] > 0);
+        app.end_stroke();
+        assert!(painted == app.doc.layers[0].pixels);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
     fn wide_stroke_waits_for_visible_batch_without_losing_input() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(7680, 4320);
@@ -23824,6 +24970,31 @@ mod input_tests {
         app.end_stroke();
         assert!(app.pending_points.is_empty());
         assert!(!app.doc.layers[0].pixels.tiles.is_empty());
+    }
+
+    #[test]
+    fn liquify_defers_repeated_offscreen_render_but_keeps_filter_border() {
+        for level in [0, 1, 2] {
+            let mut app = PaintApp::new(None, pen::new_feed());
+            app.doc = Document::new(8192, 8192);
+            app.selected = vec![0];
+            app.tool = Tool::Brush;
+            app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+            app.begin_stroke(InputPoint { x: 100., y: 100., pressure: 1. }, false);
+            assert!(app.deform_stroke.is_some());
+            app.disp_level = level;
+            app.view_tiles = Some([0, 0, 3, 3]);
+            let border = (3 + (1 << level), 0);
+            let outside = (border.0 + 1, 0);
+            app.queue = VecDeque::from([outside, border, (0, 0)]);
+            app.queued = app.queue.iter().copied().collect();
+            assert!(app.render_pending(Duration::from_secs(1)));
+            assert_eq!(app.queue, VecDeque::from([outside]));
+            assert!(app.queued.contains(&outside));
+            app.end_stroke();
+            assert!(app.render_pending(Duration::from_secs(1)));
+            assert!(app.queue.is_empty() && app.queued.is_empty());
+        }
     }
 
     #[test]

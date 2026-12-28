@@ -4,6 +4,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct Handoff {
+    pub(crate) rebased_mouse: bool,
     mouse: Option<Pos2>,
     pen: Option<Pos2>,
     sample: Option<Instant>,
@@ -12,6 +13,7 @@ pub(crate) struct Handoff {
 
 impl Handoff {
     pub(crate) fn process(&mut self, raw: &mut RawInput, sample: Option<Instant>) -> Option<Pos2> {
+        self.rebased_mouse = false;
         if !raw.focused {
             *self = Self::default();
             return None;
@@ -94,6 +96,7 @@ impl Handoff {
             self.pen = Some(end);
             return Some(end);
         }
+        self.rebased_mouse = correction.is_some();
         correction.and(self.mouse)
     }
 }
@@ -164,6 +167,7 @@ mod tests {
             Event::PointerGone,
         ];
         assert_eq!(h.process(&mut raw, None), Some(end));
+        assert!(!h.rebased_mouse);
         raw.events = vec![touch(eframe::egui::TouchPhase::End, None)];
         assert_eq!(h.process(&mut raw, None), None);
     }
@@ -193,6 +197,7 @@ mod tests {
         ];
         let target = pos2(602.0, 200.0);
         assert_eq!(h.process(&mut raw, sample), Some(target));
+        assert!(h.rebased_mouse);
         assert!(matches!(raw.events[1], Event::PointerButton { pos, .. } if pos == target));
         raw.events = vec![Event::PointerMoved(a)];
         assert_eq!(h.process(&mut raw, sample), None);

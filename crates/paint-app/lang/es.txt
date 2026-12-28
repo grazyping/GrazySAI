@@ -532,6 +532,7 @@ S-кривая = Curva en S
 Создать холст = Nuevo lienzo
 
 # Плавающий вид (0.8.30)
+Холсты в отдельных окнах = Lienzos en ventanas separadas
 Новый плавающий вид = Nueva vista flotante
 Плавающий вид = Vista flotante
 
@@ -1647,3 +1648,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 В одной кисти допускается до 256 отпечатков = Un pincel admite hasta 256 puntas
 Слишком много файлов в ZIP. Разделите набор на части. = Hay demasiados archivos en el ZIP. Divide el conjunto en varias partes.
 В палитре нет доступных цветов RGB = La paleta no contiene colores RGB válidos
+Настольный интерфейс = Interfaz de escritorio
+Мобильный интерфейс = Interfaz móvil

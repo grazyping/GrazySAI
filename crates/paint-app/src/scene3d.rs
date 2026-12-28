@@ -34,6 +34,7 @@ enum Drag {
 const REACH_CHAIN: usize = 2;
 
 struct Job {
+    data: Scene3dData,
     gen: u64,
     full: bool,
     rx: Receiver<(Result<ColorMap, String>, f32)>,
@@ -277,6 +278,9 @@ impl PaintApp {
     /// Раз в кадр: забрать готовую отрисовку, начать следующую, записать законченную правку.
     pub(crate) fn s3d_tick(&mut self, ctx: &egui::Context) {
         let Some(e) = self.s3d.as_mut() else { return };
+        // Mouse-up can go to a different window, even on a stationary click
+        // where there is no pending edit for save_on_pause to finish.
+        if e.drag.is_some() && !ctx.input(|i| i.focused) { e.drag = None; }
         if let Some(job) = &e.job {
             let result = match job.rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok((Err("сбой отрисовки".to_string()), 0.0)),
@@ -288,10 +292,9 @@ impl PaintApp {
                     if full {
                         e.last_ms = ms;
                     }
-                    e.job = None;
+                    let data = e.job.take().unwrap().data;
                     e.shown_gen = gen;
                     let path = e.path.clone();
-                    let data = e.data();
                     // Full jobs are already debounced at dispatch. A second delay
                     // would leave fast renders pending after completion.
                     let settled = full && gen == e.gen && e.drag.is_none() && e.changed_at.is_some();
@@ -302,8 +305,9 @@ impl PaintApp {
                         e.orig_px = px.clone();
                         e.changed_at = None;
                         self.s3d_commit(&path, orig, orig_px, data, px);
-                    } else if !full || gen == e.gen {
-                        // A delayed full render must not replace a more recent camera pose.
+                    } else if gen == e.gen || (!full && (e.drag.is_some() || ctx.dragged_id().is_some())) {
+                        // Keep moving during camera and slider drags, with the pose that
+                        // produced these pixels. After release only show the latest pose.
                         let keys = self.doc.set_scene_quiet(&path, Some(data), px);
                         if self.wrap_around {
                             self.invalidate(keys);
@@ -364,14 +368,18 @@ impl PaintApp {
                     let t = Instant::now();
                     let r = std::panic::catch_unwind(|| {
                         // тяжёлую сцену, пока её двигают, рисует видеокарта; итог — всегда процессор
-                        let img = (!full).then(|| crate::gpu_3d::render(&scene, &models, rw, rh)).flatten()
-                            .unwrap_or_else(|| paint_3d::render::render(&scene, &models, rw, rh, if full { 2 } else { 1 }));
+                        if !full {
+                            if let Some(px) = crate::gpu_3d::render(&scene, &models, rw, rh, (w, h)) {
+                                return px;
+                            }
+                        }
+                        let img = paint_3d::render::render(&scene, &models, rw, rh, if full { 2 } else { 1 });
                         paint_3d::preview_colormap(&img, rw, rh, w, h)
                     });
                     let _ = tx.send((r.map_err(|_| "сбой отрисовки".to_string()), t.elapsed().as_secs_f32() * 1000.0));
                     c.request_repaint();
                 });
-                e.job = Some(Job { gen, full, rx });
+                e.job = Some(Job { data: e.data(), gen, full, rx });
             }
         }
         if self.s3d.as_ref().is_some_and(|e| e.changed_at.is_some() || e.job.is_some()) {
@@ -510,6 +518,36 @@ impl PaintApp {
         self.s3d_mode != MouseMode::Off && self.s3d.as_ref().is_some_and(|e| e.drag.is_some() || start)
     }
 
+    /// Keep separate gestures in order even when a frame contains both a
+    /// release and a new press. A button event may be the only final sample.
+    pub(crate) fn s3d_pointer_frame(&mut self, input: &egui::InputState, xf: ViewXf, accept_press: bool) {
+        let mut points = Vec::new();
+        let mut start = None;
+        let mut active = self.s3d_takes_mouse(false);
+        for event in &input.events {
+            match event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, pressed: true, .. } if accept_press => {
+                    start = Some(xf.to_canvas(*pos));
+                    points.clear();
+                    active = true;
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, pressed: false, .. } if active => {
+                    let end = xf.to_canvas(*pos);
+                    if points.last().copied().or(start) != Some(end) { points.push(end); }
+                    self.s3d_mouse(start, &points, start.is_some(), true, input.modifiers);
+                    points.clear();
+                    start = None;
+                    active = false;
+                }
+                egui::Event::PointerMoved(pos) if active => points.push(xf.to_canvas(*pos)),
+                _ => {}
+            }
+        }
+        if active {
+            self.s3d_mouse(start, &points, start.is_some(), !input.pointer.primary_down(), input.modifiers);
+        }
+    }
+
     pub(crate) fn s3d_mouse(&mut self, at: Option<Vec2>, moves: &[Vec2], pressed: bool, released: bool, mods: egui::Modifiers) {
         let (w, h) = (self.doc.width as f32, self.doc.height as f32);
         let (zoom, mode) = (self.zoom, self.s3d_mode);
@@ -546,6 +584,7 @@ impl PaintApp {
             Some(Drag::Camera(last)) => {
                 for &p in moves {
                     let d = p - *last;
+                    if d == Vec2::ZERO { continue; }
                     *last = p;
                     let c = &mut e.scene.camera;
                     if mods.shift {
@@ -615,8 +654,11 @@ impl PaintApp {
         if released {
             e.drag = None;
         }
-        if changed || released {
+        if changed {
             e.changed();
+        } else if released && e.changed_at.is_some() {
+            // Debounce the final render without repeating the last preview.
+            e.changed_at = Some(Instant::now());
         }
     }
 
@@ -1254,13 +1296,13 @@ mod persistence_tests {
         app.doc.set_scene_quiet(&[0], Some(e.data()), ColorMap::new());
         let (tx, rx) = channel();
         tx.send((Err("preview".into()), 0.0)).unwrap();
-        e.job = Some(Job { gen: e.gen, full: false, rx });
+        e.job = Some(Job { data: e.data(), gen: e.gen, full: false, rx });
         app.s3d_tick(&ctx);
         let e = app.s3d.as_mut().unwrap();
         assert!(e.job.is_none() && e.changed_at.is_some());
         let (tx, rx) = channel();
         drop(tx);
-        e.job = Some(Job { gen: e.gen, full: true, rx });
+        e.job = Some(Job { data: e.data(), gen: e.gen, full: true, rx });
         app.s3d_tick(&ctx);
         app.s3d_tick(&ctx);
         assert!(!app.s3d.as_ref().unwrap().blocks_history());
@@ -1270,12 +1312,111 @@ mod persistence_tests {
     }
 
     #[test]
+    fn camera_gesture_uses_button_positions_and_excludes_hover() {
+        let xf = ViewXf::new(egui::Rect::from_min_size(
+            egui::Pos2::ZERO, Vec2::splat(120.)), 2., Vec2::ZERO, 0.3, true);
+        let p = egui::pos2(8., 9.);
+        let q = egui::pos2(12., 10.);
+        let r = egui::pos2(15., 12.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        };
+        let events = [egui::Event::PointerMoved(r), button(p, true), egui::Event::PointerMoved(q),
+            button(r, false), egui::Event::PointerMoved(p)];
+        let mut app = edited();
+        app.s3d_mode = MouseMode::Camera;
+        let yaw = app.s3d.as_ref().unwrap().scene.camera.yaw;
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { events: events.to_vec(), focused: true, ..Default::default() };
+        let _ = ctx.run(raw, |ctx| ctx.input(|i| app.s3d_pointer_frame(i, xf, true)));
+        let expected = yaw - (xf.to_canvas(r).x - xf.to_canvas(p).x) * 360. / 32.;
+        assert!((app.s3d.as_ref().unwrap().scene.camera.yaw - expected).abs() < 0.001);
+        // Two quick drags in one frame must not connect across the hover gap.
+        let raw = egui::RawInput {
+            events: vec![button(p, true), button(q, false), button(r, true), button(q, false)],
+            focused: true, ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| ctx.input(|i| app.s3d_pointer_frame(i, xf, true)));
+        let expected = expected - (2. * xf.to_canvas(q).x - xf.to_canvas(p).x - xf.to_canvas(r).x) * 360. / 32.;
+        assert!((app.s3d.as_ref().unwrap().scene.camera.yaw - expected).abs() < 0.001);
+        assert!(!app.s3d_takes_mouse(false));
+    }
+
+    #[test]
+    fn unfocused_camera_drops_unreleased_press() {
+        let mut app = edited();
+        app.s3d_begin(vec![0]);
+        app.s3d_mode = MouseMode::Camera;
+        app.s3d_mouse(Some(Vec2::ZERO), &[], true, false, Default::default());
+        assert!(app.s3d_takes_mouse(false));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput { focused: false, ..Default::default() }, |ctx| app.s3d_tick(ctx));
+        assert!(!app.s3d_takes_mouse(false));
+        assert!(!app.s3d.as_ref().unwrap().blocks_history());
+    }
+
+    #[test]
+    fn camera_click_does_not_queue_a_preview() {
+        let mut app = edited();
+        app.s3d_begin(vec![0]);
+        app.s3d_mode = MouseMode::Camera;
+        let p = Vec2::new(8., 9.);
+        app.s3d_mouse(Some(p), &[p], true, true, Default::default());
+        let e = app.s3d.as_ref().unwrap();
+        assert!(!e.blocks_history());
+        assert_eq!(e.gen, e.shown_gen);
+    }
+
+    #[test]
+    fn camera_release_reuses_the_last_preview() {
+        let mut app = edited();
+        app.s3d_mode = MouseMode::Camera;
+        let p = Vec2::new(8., 9.);
+        let q = Vec2::new(10., 9.);
+        app.s3d_mouse(Some(p), &[q], true, false, Default::default());
+        let e = app.s3d.as_mut().unwrap();
+        let gen = e.gen;
+        e.shown_gen = gen;
+        app.s3d_mouse(Some(q), &[q], false, true, Default::default());
+        app.s3d_tick(&egui::Context::default());
+        let e = app.s3d.as_ref().unwrap();
+        assert_eq!(e.gen, gen);
+        assert!(e.job.is_none() && e.drag.is_none() && e.changed_at.is_some());
+    }
+
+    #[test]
+    fn camera_preview_tracks_the_rendered_pose_and_skips_late_frames() {
+        for dragging in [false, true] {
+            let mut app = edited();
+            let e = app.s3d.as_mut().unwrap();
+            let before = e.orig.state.clone();
+            let rendered = e.data().state;
+            let (tx, rx) = channel();
+            let mut px = ColorMap::new();
+            px.set(1, 1, [1; 4]);
+            tx.send((Ok(px), 2.)).unwrap();
+            e.job = Some(Job { data: e.data(), gen: e.gen, full: false, rx });
+            e.scene.camera.yaw += 7.;
+            e.changed();
+            if dragging { e.drag = Some(Drag::Camera(Vec2::ZERO)); }
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput { focused: true, ..Default::default() }, |ctx| app.s3d_tick(ctx));
+            let layer = &app.doc.layers[0];
+            assert_eq!(layer.scene3d.as_ref().unwrap().state, if dragging { rendered } else { before });
+            assert_eq!(layer.pixels.get(1, 1), [u16::from(dragging); 4]);
+            let e = app.s3d.as_ref().unwrap();
+            assert_eq!(e.job.as_ref().unwrap().gen, e.gen);
+            assert!(!app.doc.can_undo());
+        }
+    }
+
+    #[test]
     fn current_full_render_finishes_without_a_second_delay() {
         let mut app = edited();
         let e = app.s3d.as_mut().unwrap();
         let (tx, rx) = channel();
         tx.send((Ok(ColorMap::new()), 1.0)).unwrap();
-        e.job = Some(Job { gen: e.gen, full: true, rx });
+        e.job = Some(Job { data: e.data(), gen: e.gen, full: true, rx });
         app.s3d_tick(&egui::Context::default());
         assert!(app.doc.can_undo());
         assert!(app.dirty);
