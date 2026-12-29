@@ -8,6 +8,8 @@ on PaintTool SAI 2.** It runs on Windows, Linux, FreeBSD and Android, works with
 
 ![GrazySAI: the painting window with the navigator, color wheel, layers and tools](docs/screenshot.png)
 
+Thanks to [@sakurahomesay](https://github.com/sakurahomesay) for [finding and documenting bugs](https://github.com/grazyping/GrazySAI/issues/126), recording pen and brush behavior, and retesting fixes across releases.
+
 ## Try it in a minute
 
 1. Open [**Releases**](https://github.com/grazyping/GrazySAI/releases/latest) and choose the file for your system.
