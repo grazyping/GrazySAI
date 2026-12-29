@@ -4,6 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Workspace {
     pub enabled: bool,
+    pub(super) drop_at: Option<Pos2>,
     pub(super) focus: Option<u64>,
     sizes: HashMap<u64, Vec2>,
     previews: HashMap<u64, Preview>,
@@ -90,7 +91,68 @@ fn window_id(id: u64) -> egui::Id {
     egui::Id::new(("canvas_document", id))
 }
 
+pub(super) fn drop_id() -> egui::Id {
+    egui::Id::new("canvas_tab_drop")
+}
+
 impl PaintApp {
+    pub(super) fn activate_document_tab(&mut self, ctx: &egui::Context, i: usize) {
+        self.windows.focus = None;
+        self.switch_view(i);
+        if let Some(pos) = ctx.data_mut(|d| d.remove_temp::<Pos2>(drop_id())) {
+            if self.active_view == i {
+                self.windows.enabled = true;
+                self.windows.drop_at = Some(pos);
+            }
+        }
+    }
+
+    pub(super) fn window_controls(&mut self, ui: &mut egui::Ui) {
+        let size = Vec2::splat(20.);
+        let id = window_id(self.canvas.id).with("collapsing");
+        if sai_ui::icon_button(ui, size, false, true, tr("Свернуть холст"), |p, r, c| {
+            p.line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.5_f32, c));
+        })
+        .clicked()
+        {
+            self.windows.enabled = true;
+            self.windows.focus = Some(self.canvas.id);
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+            state.set_open(false);
+            state.store(ui.ctx());
+        }
+        let enabled = self.windows.enabled;
+        let hint = if enabled {
+            tr("Развернуть холст")
+        } else {
+            tr("Холсты в отдельных окнах")
+        };
+        if sai_ui::icon_button(ui, size, false, true, hint, |p, r, c| {
+            let stroke = egui::Stroke::new(1.0_f32, c);
+            if enabled {
+                p.rect_stroke(r, 0., stroke);
+            } else {
+                p.rect_stroke(Rect::from_min_max(r.min, r.max - Vec2::splat(3.)), 0., stroke);
+                p.rect_stroke(Rect::from_min_max(r.min + Vec2::splat(3.), r.max), 0., stroke);
+            }
+        })
+        .clicked()
+        {
+            self.windows.enabled = !enabled;
+            self.windows.focus = None;
+            self.fit_pending = true;
+        }
+        if sai_ui::icon_button(ui, size, false, true, tr("Закрыть холст"), |p, r, c| {
+            let stroke = egui::Stroke::new(1.5_f32, c);
+            p.line_segment([r.left_top(), r.right_bottom()], stroke);
+            p.line_segment([r.left_bottom(), r.right_top()], stroke);
+        })
+        .clicked()
+        {
+            self.request_close_tab(self.active_tab);
+        }
+    }
+
     pub(super) fn canvas_workspace(&mut self, ui: &mut egui::Ui) {
         if !self.windows.enabled {
             self.windows = Workspace::default();
@@ -137,7 +199,7 @@ impl PaintApp {
             let title = format!("{}{}{}", if focused { "● " } else { "" }, name, if dirty { " *" } else { "" });
             let size = (bounds.size() * 0.68).max(Vec2::new(165., 108.));
             let pos = bounds.min + Vec2::splat(8. + (i % 6) as f32 * 24.);
-            let response = egui::Window::new(title)
+            let mut window = egui::Window::new(title)
                 .id(wid)
                 .open(&mut open)
                 .constrain_to(bounds)
@@ -145,8 +207,13 @@ impl PaintApp {
                 .default_size(size)
                 .min_size(Vec2::new(150., 92.))
                 .max_size(bounds.size() - Vec2::new(28., 60.))
-                .frame(egui::Frame::window(&ctx.style()).inner_margin(11.))
-                .show(&ctx, |ui| {
+                .frame(egui::Frame::window(&ctx.style()).inner_margin(11.));
+            if focused {
+                if let Some(pos) = self.windows.drop_at.take() {
+                    window = window.current_pos(pos - Vec2::new(size.x * 0.5, 15.));
+                }
+            }
+            let response = window.show(&ctx, |ui| {
                     if focused {
                         if let Some(old) = self.windows.sizes.insert(id, ui.available_size()) {
                             self.view = Rect::from_min_size(self.view.min, old);
@@ -201,6 +268,99 @@ impl PaintApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_inactive_tab_up_selects_it_without_closing() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.dirty = true;
+        app.new_canvas(256, 256);
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut result = (None, None);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
+                        result = app.document_tabs(ui).inner;
+                    });
+                },
+            );
+            result
+        };
+        let start = Pos2::new(70., 709.);
+        let end = Pos2::new(360., 250.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        let (selected, close) = frame(vec![button(end, false)]);
+        assert_eq!((selected, close), (Some(0), None));
+        app.activate_document_tab(&ctx, selected.unwrap());
+        assert_eq!(app.active_view, 0);
+        assert!(app.windows.enabled);
+        assert_eq!(app.windows.drop_at, Some(end));
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas_workspace(ui));
+            });
+        }
+        let rect = ctx.memory(|m| m.area_rect(window_id(app.canvas.id)).unwrap());
+        assert!(rect.contains(end), "{rect:?}");
+        assert!(app.windows.drop_at.is_none());
+    }
+
+    #[test]
+    fn toolbar_minimizes_restores_and_confirms_dirty_close() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.dirty = true;
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        let frame = |app: &mut PaintApp, events| {
+            let mut right = Pos2::ZERO;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 720.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::TopBottomPanel::top("quick").show(ctx, |ui| {
+                    right = ui.max_rect().right_top() + Vec2::new(-10., 10.);
+                    app.quick_bar(ui);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas_workspace(ui));
+            });
+            right
+        };
+        let close = frame(&mut app, vec![]);
+        let click = |app: &mut PaintApp, index: f32| {
+            let pos = close - Vec2::new(index * (20. + ctx.style().spacing.item_spacing.x), 0.);
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default()
+                }]);
+            }
+        };
+        click(&mut app, 2.);
+        assert!(app.windows.enabled);
+        let id = window_id(app.canvas.id).with("collapsing");
+        assert!(!egui::collapsing_header::CollapsingState::load(&ctx, id).unwrap().is_open());
+        click(&mut app, 1.);
+        assert!(!app.windows.enabled);
+        click(&mut app, 1.);
+        assert!(app.windows.enabled);
+        assert!(egui::collapsing_header::CollapsingState::load(&ctx, id).unwrap().is_open());
+        click(&mut app, 0.);
+        assert_eq!(app.close_ask, Some(app.active_tab));
+    }
 
     #[test]
     fn window_click_switches_document_then_draws_only_on_active_layer() {

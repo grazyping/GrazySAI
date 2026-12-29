@@ -864,7 +864,12 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 /// делится на `want` равных по длине шагов (нажим — плавно от прошлого к `pressure`).
 fn resample_moves(last: (Pos2, f32), moves: &[Pos2], pressure: f32, want: usize) -> Vec<(Pos2, f32)> {
     if moves.len() >= want {
-        return moves.iter().map(|&p| (p, pressure)).collect();
+        // A single driver packet may end a whole frame of movement at zero
+        // pressure. Preserve the real path and taper along it, including the tip.
+        return moves.iter().enumerate().map(|(i, &p)| {
+            let t = (i + 1) as f32 / moves.len() as f32;
+            (p, if i + 1 == moves.len() { pressure } else { last.1 + (pressure - last.1) * t })
+        }).collect();
     }
     let mut path = vec![last.0];
     path.extend_from_slice(moves);
@@ -1630,6 +1635,7 @@ fn move_source_view([x0, y0, x1, y1]: [i32; 4], (dx, dy): (i32, i32)) -> [i32; 4
 /// Штрих «Ликсефа» (#372): путь слоя, снимки плиток для отмены (первое касание за штрих),
 /// последняя точка в координатах холста.
 struct DeformStroke {
+    warp: paint_core::liquify::Warp,
     released: bool,
     path: Vec<usize>,
     originals: std::collections::HashMap<Key, Option<paint_core::tile::Tile<paint_core::pixel::Px>>>,
@@ -6536,7 +6542,19 @@ app.open_canvas_dialog(d == "resolution")
                     let active = i == self.active_view;
                     let (total, ordinal) = &mut counts[v.canvas];
                     *ordinal += 1;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), egui::Sense::click());
+                    let desktop = !cfg!(target_os = "android") || self.android_desktop == Some(true);
+                    let sense = if desktop { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), sense);
+                    if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some(pos) = resp.interact_pointer_pos().filter(|p| p.y < rect.top() - 12.) {
+                            ui.data_mut(|d| d.insert_temp(document_windows::drop_id(), pos));
+                            tab_click = Some(i);
+                        }
+                    }
+                    if resp.dragged_by(egui::PointerButton::Primary)
+                        && resp.interact_pointer_pos().is_some_and(|p| p.y >= rect.top() - 12.) {
+                        ui.scroll_with_delta(Vec2::new(resp.drag_delta().x, 0.));
+                    }
                     if active && reveal {
                         resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
                     }
@@ -8240,6 +8258,7 @@ app.open_canvas_dialog(d == "resolution")
             self.smoother = Stabilizer::with_level(self.stabilizer);
             let q = self.smoother.push(p);
             self.deform_stroke = Some(DeformStroke {
+                warp: Default::default(),
                 released: false,
                 path: self.selected.clone(),
                 originals: Default::default(),
@@ -8662,22 +8681,30 @@ app.open_canvas_dialog(d == "resolution")
                     let radius = (params.size * 0.5).max(2.0);
                     let mut dv = Vec2::new(q.x, q.y) - last;
                     let len = dv.length();
-                    if len > radius * 0.5 && len > 1e-3 {
-                        dv *= radius * 0.5 / len;
+                    // Keep the rest of a fast drag in the time-budgeted queue.
+                    // Split only finite, representable steps so draining terminates.
+                    if len > radius * 0.5 && len.is_finite() && q.pressure > 0. {
+                        let step = dv * (radius * 0.5 / len);
+                        let next = last + step;
+                        if (Vec2::new(q.x, q.y) - next).length() < len {
+                            self.pending_points.push_front(q);
+                            dv = step;
+                        }
                     }
                     (radius, params.density * q.pressure, dv)
                 };
-                d.last = Some(Vec2::new(q.x, q.y));
+                let center = last + dv;
+                d.last = Some(center);
                 if dv.length() > 1e-3 && strength > 0.0 {
                     let keys = match self.doc.layer_mut_with_selection(&d.path) {
-                        Some((layer, selection)) => paint_core::liquify::liquify_selected(
+                        Some((layer, selection)) => paint_core::liquify::warp_selected(
                             &mut layer.pixels,
-                            [q.x, q.y],
-                            [dv.x, dv.y],
+                            [center.x, center.y],
+                            [dv.x * strength, dv.y * strength],
                             radius,
-                            strength,
                             &mut d.originals,
                             (selection, layer.preserve_opacity),
+                            Some(&mut d.warp),
                         ),
                         None => Vec::new(),
                     };
@@ -11971,6 +11998,16 @@ app.open_canvas_dialog(d == "resolution")
                 self.mobile_shortcuts(ui);
             });
             self.mobile_extra(ui);
+        } else if ui.available_width() >= 320. && ui.ctx().screen_rect().width() >= 600. {
+            let width = 60. + 2. * ui.spacing().item_spacing.x;
+            let rect = Rect::from_min_size(ui.cursor().right_top() - Vec2::new(width, 0.), Vec2::new(width, 20.));
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() - width - ui.spacing().item_spacing.x);
+                self.quick_controls(ui, false);
+            });
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                self.window_controls(ui);
+            });
         } else {
             self.quick_controls(ui, false);
         }
@@ -15519,6 +15556,11 @@ app.open_canvas_dialog(d == "resolution")
             }
         } else if !panning {
             let (pressure, eraser_end) = self.pressure();
+            // A stale tablet feed falls back to mouse pressure (1.0). Never
+            // increase pressure on lift, even when the next hover is coalesced.
+            let pressure = if released && !pressed && self.live.is_some() {
+                self.raw_last.map_or(pressure, |(_, previous, _)| pressure.min(previous))
+            } else { pressure };
             // Диагностика касания: в момент опускания пальца печатает состояние всех гейтов старта
             // мазка (одна строка на касание — не спамит). На Android stdout/stderr → logcat:
             //   adb logcat | grep touch-dbg
@@ -15567,6 +15609,13 @@ app.open_canvas_dialog(d == "resolution")
                 self.raw_last = Some((pos, pressure, ui.input(|i| i.time)));
                 self.begin_stroke(point(pos, self.zoom, self.offset), er);
             } else if self.stroke_in_progress() && !self.stroke_released() {
+                // Some drivers report the tip position only in the up event.
+                if released && (self.live.is_some() || self.deform_stroke.is_some()) {
+                    let last = moves.last().copied().or_else(|| self.raw_last.map(|p| p.0));
+                    if let Some(end) = pointer.filter(|p| Some(*p) != last) {
+                        moves.push(end);
+                    }
+                }
                 // Сглаживание SAI — среднее последних N точек пера, а планшет шлёт их с постоянной
                 // частотой. Windows склеивает движения, пока кадр занят (тяжёлые кисти), — точек
                 // меньше, и то же N сглаживает сильнее. Поэтому точки кадра дополняются до 240 в
@@ -19258,8 +19307,7 @@ impl eframe::App for PaintApp {
             (tab_click, tab_close) = self.document_tabs(ui).inner;
         });
         if let Some(i) = tab_click {
-            self.windows.focus = None;
-            self.switch_view(i);
+            self.activate_document_tab(ctx, i);
         }
         if let Some(i) = tab_close {
             self.request_close_view(i);
@@ -21548,8 +21596,17 @@ mod input_tests {
     }
 
     #[test]
+    fn feedback_coalesced_lift_keeps_pressure_until_tip() {
+        let moves: Vec<_> = (1..=4).map(|i| Pos2::new(i as f32, 0.)).collect();
+        let pts = resample_moves((Pos2::ZERO, 0.8), &moves, 0., 2);
+        assert_eq!(pts.len(), 4);
+        assert!(pts[0].1 > pts[1].1 && pts[1].1 > pts[2].1 && pts[2].1 > 0.);
+        assert_eq!(pts[3], (moves[3], 0.));
+    }
+
+    #[test]
     fn hover_after_release_does_not_extend_a_stroke() {
-        let draw = |hover: bool| {
+        let draw = |hover: bool, moved: bool, lose_feed: bool, tablet: bool| {
             let mut app = PaintApp::new(None, pen::new_feed());
             app.doc = new_document(512, 512);
             app.selected = vec![0];
@@ -21559,6 +21616,13 @@ mod input_tests {
             app.zoom = 1.0;
             app.offset = Vec2::ZERO;
             let ctx = egui::Context::default();
+            let feed = app.pen.clone();
+            {
+                let mut sample = feed.lock().unwrap();
+                sample.api = "WinTab";
+                sample.at = tablet.then(Instant::now);
+                sample.pressure = 0.35;
+            }
             let mut frame = |events| {
                 let raw = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 780.))),
@@ -21576,15 +21640,22 @@ mod input_tests {
             frame(vec![egui::Event::PointerMoved(start)]);
             frame(vec![button(start, true)]);
             frame(vec![egui::Event::PointerMoved(Pos2::new(80., 50.))]);
-            let mut events = vec![egui::Event::PointerMoved(end), button(end, false)];
+            let mut events = Vec::new();
+            if moved { events.push(egui::Event::PointerMoved(end)); }
+            events.push(button(end, false));
             if hover {
                 events.push(egui::Event::PointerMoved(Pos2::new(440., 360.)));
             }
+            feed.lock().unwrap().at = (tablet && !lose_feed).then(Instant::now);
             frame(events);
             assert!(app.doc.can_undo());
             app.doc.layers.remove(0).pixels
         };
-        assert!(draw(false) == draw(true));
+        assert!(draw(false, true, false, false) == draw(true, true, false, false));
+        let baseline = draw(false, true, false, true);
+        assert!(baseline == draw(true, true, false, true));
+        assert!(baseline == draw(true, false, false, true));
+        assert!(baseline == draw(true, false, true, true), "mouse fallback must not thicken the tip");
     }
 
     #[test]
@@ -22098,6 +22169,26 @@ mod input_tests {
 
     /// #372: «Ликсеф» — штрих вытесняет пиксели слоя и пишет одну запись истории;
     /// отмена (Esc/жест) возвращает пиксели в исходное состояние.
+    #[test]
+    fn feedback_fast_liquify_drag_does_not_skip_the_start() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 256);
+        app.selected = vec![0];
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.brushes[app.brush].params.size = 48.;
+        app.brushes[app.brush].params.density = 1.;
+        let point = |x| InputPoint { x, y: 32.5, pressure: 1. };
+        let red = paint_core::pixel::from_rgba8([255,0,0,255]);
+        app.doc.layers[0].pixels.set(32,32,red);
+        app.begin_stroke(point(32.5),false);
+        app.pending_points.push_back(point(128.5));
+        app.drain_points(None);
+        assert_eq!(app.doc.layers[0].pixels.get(128,32),red);
+        app.cancel_palette_stroke();
+        assert_eq!(app.doc.layers[0].pixels.get(32,32),red);
+        assert_eq!(app.doc.layers[0].pixels.get(128,32),[0;4]);
+    }
+
     #[test]
     fn liquify_stroke_deforms_and_cancel_restores() {
         use paint_core::pixel::from_rgba8;

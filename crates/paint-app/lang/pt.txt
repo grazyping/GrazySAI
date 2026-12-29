@@ -1650,3 +1650,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 В палитре нет доступных цветов RGB = A paleta não contém cores RGB válidas
 Настольный интерфейс = Interface de computador
 Мобильный интерфейс = Interface móvel
+Свернуть холст = Minimizar tela
+Развернуть холст = Maximizar tela

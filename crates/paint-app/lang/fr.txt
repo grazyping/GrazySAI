@@ -1650,3 +1650,5 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 В палитре нет доступных цветов RGB = La palette ne contient aucune couleur RVB utilisable
 Настольный интерфейс = Interface de bureau
 Мобильный интерфейс = Interface mobile
+Свернуть холст = Réduire la toile
+Развернуть холст = Agrandir la toile

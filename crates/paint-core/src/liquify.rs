@@ -1,8 +1,8 @@
 //! «Ликсеф» (#372): вытеснение пикселей слоя кистью по образцу Krita/CSP Liquify.
 //! Обратное отображение с плавным спадом: каждый целевой пиксель берёт цвет из источника,
 //! сдвинутого на смещение с весом спада — внутри одного дубля нет ни дыр, ни наложений.
-//! Несколько дублей применяются последовательно (как в Krita: каждый деформирует
-//! результат предыдущего). Снимки плиток для отмены собирает вызывающая сторона
+//! Во время штриха накапливаем смещения, а цвет читаем из исходного слоя.
+//! Снимки плиток для отмены собирает вызывающая сторона
 //! (`originals` — первый снимок плитки за весь штрих).
 
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ fn falloff(t: f32) -> f32 {
 // Borrow only the tile pointers in the sampling footprint. No full canvas copy.
 struct Source<'a> {
     map: &'a ColorMap,
+    history: Option<&'a Originals>,
     first: Key,
     width: usize,
     height: usize,
@@ -34,7 +35,7 @@ impl Source<'_> {
         let col = (tx - self.first.0) as usize;
         let row = (ty - self.first.1) as usize;
         if col >= self.width || row >= self.height {
-            return self.map.tiles.get(&(tx, ty));
+            return original_tile(self.map, self.history, (tx, ty));
         }
         self.rows[row * self.width + col]
     }
@@ -112,6 +113,41 @@ fn scalar_samples([p00, p10, p01, p11]: [Px; 4], [wa, wb, wc, wd]: [f32; 4]) -> 
     out
 }
 
+type Originals = HashMap<Key, Option<Tile<Px>>>;
+
+fn original_tile<'a>(map: &'a ColorMap, history: Option<&'a Originals>, key: Key) -> Option<&'a Tile<Px>> {
+    match history.and_then(|h| h.get(&key)) {
+        Some(tile) => tile.as_ref(),
+        None => map.tiles.get(&key),
+    }
+}
+
+/// Inverse displacement relative to the start of one drag, only on visited tiles.
+#[derive(Default)]
+pub struct Warp(crate::tile::TileMap<[f32; 2]>);
+
+impl Warp {
+    fn offset(&self, x: f32, y: f32, key: Key, prior: Option<&Tile<[f32; 2]>>) -> [f32; 2] {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let (u, v) = (x - ix as f32, y - iy as f32);
+        let [a, b, c, d] = if ix.rem_euclid(TILE) < TILE - 1 && iy.rem_euclid(TILE) < TILE - 1 {
+            let at = key_of(ix, iy);
+            let tile = if at == key { prior } else { self.0.tiles.get(&at) };
+            let Some(tile) = tile else { return [0.; 2] };
+            let i = index_of(ix, iy);
+            let j = i + TILE as usize;
+            [tile.0[i], tile.0[i + 1], tile.0[j], tile.0[j + 1]]
+        } else {
+            [self.0.get(ix, iy), self.0.get(ix + 1, iy), self.0.get(ix, iy + 1), self.0.get(ix + 1, iy + 1)]
+        };
+        std::array::from_fn(|k| {
+            let top = a[k] + u * (b[k] - a[k]);
+            let bottom = c[k] + u * (d[k] - c[k]);
+            top + v * (bottom - top)
+        })
+    }
+}
+
 /// Смещает пиксели в радиусе `radius` вокруг `center` на `delta * strength` с плавным
 /// спадом. Плитки, задетые впервые, снимаются в `originals` (первый снимок за штрих —
 /// для одной записи отмены). Возвращает список тронутых плиток (отсортированный).
@@ -136,8 +172,19 @@ pub fn liquify_selected(
     originals: &mut HashMap<Key, Option<Tile<Px>>>,
     (selection, preserve): (&Selection, bool),
 ) -> Vec<Key> {
-    let dx = delta[0] * strength;
-    let dy = delta[1] * strength;
+    warp_selected(pixels, center, delta.map(|v| v * strength), radius, originals, (selection, preserve), None)
+}
+
+/// Apply a pressure-scaled displacement. Reuse the same warp and undo tiles for one stroke.
+pub fn warp_selected(
+    pixels: &mut ColorMap,
+    center: [f32; 2],
+    [dx, dy]: [f32; 2],
+    radius: f32,
+    originals: &mut Originals,
+    (selection, preserve): (&Selection, bool),
+    mut warp: Option<&mut Warp>,
+) -> Vec<Key> {
     if radius < 1.0 || dx * dx + dy * dy < 1e-4 {
         return Vec::new();
     }
@@ -154,14 +201,15 @@ pub fn liquify_selected(
     let first = key_of(cx - r - pad, cy - r - pad);
     let last = key_of(cx + r + pad, cy + r + pad);
     let width = (last.0 - first.0 + 1) as usize;
+    let history = warp.as_ref().map(|_| &*originals);
     let mut rows = Vec::with_capacity(width * (last.1 - first.1 + 1) as usize);
     for y in first.1..=last.1 {
         for x in first.0..=last.0 {
-            rows.push(pixels.tiles.get(&(x, y)));
+            rows.push(original_tile(pixels, history, (x, y)));
         }
     }
-    if rows.iter().all(Option::is_none) && dx.abs().max(dy.abs()) <= radius { return Vec::new(); }
-    let source = Source { map: pixels, first, width, height: rows.len() / width, rows };
+    if warp.is_none() && rows.iter().all(Option::is_none) && dx.abs().max(dy.abs()) <= radius { return Vec::new(); }
+    let source = Source { map: pixels, history, first, width, height: rows.len() / width, rows };
     // A destination can only read samples between its own coordinates and the
     // full inverse displacement, plus one pixel for bilinear interpolation.
     let tile_span = |d: f32| ((d.abs().ceil() as i32).min(r) + TILE) / TILE;
@@ -191,13 +239,14 @@ pub fn liquify_selected(
                     }
                 }
             }
-            jobs.push((key, mask, None));
+            jobs.push((key, mask, None, None));
         }
     }
     // Every worker sees the same immutable layer until the whole dab is ready.
-    type Job<'a> = (Key, Option<&'a Tile<u16>>, Option<Tile<Px>>);
+    type Job<'a> = (Key, Option<&'a Tile<u16>>, Option<Tile<Px>>, Option<Tile<[f32; 2]>>);
     let render = |jobs: &mut [Job<'_>]| {
-        for &mut (key, mask, ref mut output) in jobs {
+        for &mut (key, mask, ref mut output, ref mut next) in jobs {
+            let prior = warp.as_ref().and_then(|w| w.0.tiles.get(&key));
             let original = pixels.tiles.get(&key);
             let (left, top) = (key.0 * TILE, key.1 * TILE);
             for y in top.max(cy - r)..(top + TILE).min(cy + r + 1) {
@@ -217,7 +266,22 @@ pub fn liquify_selected(
                     if amount == 0 { continue; }
                     let old = original.map_or([0; 4], |t| t.0[index]);
                     // sample() indexes pixel centres by integer coordinates.
-                    let mut px = sample(&source, x as f32 - dx * w, y as f32 - dy * w);
+                    let (sx, sy) = (x as f32 - dx * w, y as f32 - dy * w);
+                    let mut px = if let Some(field) = &warp {
+                        if preserve && old[3] == 0 { continue; }
+                        let prev = field.offset(sx, sy, key, prior);
+                        let offset = [prev[0] - dx * w, prev[1] - dy * w];
+                        let color = sample(&source, x as f32 + offset[0], y as f32 + offset[1]);
+                        if preserve && color[3] == 0 { continue; }
+                        let tile = next.get_or_insert_with(|| prior.cloned().unwrap_or_else(|| Tile::filled([0.; 2])));
+                        let entry = &mut tile.0[index];
+                        for k in 0..2 {
+                            entry[k] += (offset[k] - entry[k]) * (amount as f32 / ONE as f32);
+                        }
+                        color
+                    } else {
+                        sample(&source, sx, sy)
+                    };
                     if preserve {
                         let alpha = px[3] as u32;
                         if old[3] == 0 || alpha == 0 { continue; }
@@ -253,7 +317,10 @@ pub fn liquify_selected(
     }
     // Jobs are ordered by key. Move the replaced tile directly into undo history.
     let mut touched = Vec::new();
-    for (key, _, output) in jobs {
+    for (key, _, output, next) in jobs {
+        if let (Some(field), Some(tile)) = (&mut warp, next) {
+            field.0.tiles.insert(key, tile);
+        }
         if let Some(tile) = output {
             let previous = pixels.tiles.insert(key, tile);
             originals.entry(key).or_insert(previous);
@@ -271,6 +338,21 @@ mod tests {
 
     fn opaque() -> Px {
         from_rgba8([255, 0, 0, 255])
+    }
+
+    #[test]
+    fn feedback_thin_line_keeps_contrast_across_tile_boundary() {
+        let mut pixels = ColorMap::new();
+        for x in 0..128 { pixels.set(x, 60, opaque()); }
+        let mut originals = HashMap::new();
+        let mut field = Warp::default();
+        for step in 1..=20 {
+            warp_selected(&mut pixels, [64.5, 60.5 + step as f32 * 0.5], [0., 0.5],
+                38.5, &mut originals, (&Selection::default(), false), Some(&mut field));
+        }
+        assert!(pixels.get(64, 70)[3] > 30000, "{:?}", pixels.get(64,70));
+        assert_eq!(pixels.get(0,60), opaque());
+        assert_eq!(originals[&(1,0)].as_ref().unwrap().0[index_of(64,60)], opaque());
     }
 
     #[test]
@@ -301,7 +383,7 @@ mod tests {
         // Include the uncached path on both sides of the borrowed grid.
         let rows = [-1, 0].into_iter().flat_map(|y| [(-1, y), (0, y)])
             .map(|key| map.tiles.get(&key)).collect();
-        let src = Source { map: &map, first: (-1, -1), width: 2, height: 2, rows };
+        let src = Source { map: &map, history: None, first: (-1, -1), width: 2, height: 2, rows };
         for x in -68..68 {
             for y in -68..68 {
                 let direct = [map.get(x, y), map.get(x + 1, y), map.get(x, y + 1), map.get(x + 1, y + 1)];

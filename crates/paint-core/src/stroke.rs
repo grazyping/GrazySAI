@@ -997,9 +997,17 @@ impl Stroke {
         }
         let mut pos = 0.0;
         let mut pressure = prev.pressure;
+        // A changing footprint needs intermediate pickups before the next
+        // full-size dab. Keep explicit spacing and constant-pressure strokes.
+        let changing_smudge = self.params.spacing <= 0. && self.params.size_by_pressure
+            && prev.pressure != p.pressure && self.params.mix.is_some_and(|m| m.smudge);
         loop {
             // шаг мог уменьшиться (нажим упал) — тогда следующий отпечаток сразу
-            let need = (fixed_step.unwrap_or_else(|| self.step_at(pressure)) - self.carry).max(0.0);
+            let mut step = fixed_step.unwrap_or_else(|| self.step_at(pressure));
+            if changing_smudge {
+                step = step.min((self.params.diameter_at(pressure) * 0.075).max(0.5));
+            }
+            let need = (step - self.carry).max(0.0);
             if pos + need > end {
                 self.carry += end - pos;
                 break;
@@ -2154,6 +2162,36 @@ enum SmudgeCarry {
 }
 
 impl SmudgeCarry {
+    // Keep the overlap at the last centre. Only the new border picks up paint.
+    fn resize(&mut self, pixels: &ColorMap, x: i32, y: i32, old_r: i32, r: i32) {
+        if let Self::Solid(px) = self {
+            if r < old_r || (*px == [0; 4] && smudge_empty(pixels, x, y, r)) {
+                return;
+            }
+        }
+        let n = (2 * r + 1) as usize;
+        let old_n = (2 * old_r + 1) as usize;
+        let overlap = r.min(old_r);
+        let width = (2 * overlap + 1) as usize;
+        let mut data = Vec::with_capacity(n * n);
+        for row in -r..=r {
+            if row.abs() > overlap {
+                data.extend(pixels.read_rect(x - r, y + row, n, 1).into_iter().map(|px| px.map(f32::from)));
+                continue;
+            }
+            data.extend((-r..-overlap).map(|i| pixels.get(x + i, y + row).map(f32::from)));
+            match self {
+                Self::Solid(px) => data.resize(data.len() + width, px.map(f32::from)),
+                Self::Dense(old) => {
+                    let start = (row + old_r) as usize * old_n + (old_r - overlap) as usize;
+                    data.extend_from_slice(&old[start..start + width]);
+                }
+            }
+            data.extend((overlap + 1..=r).map(|i| pixels.get(x + i, y + row).map(f32::from)));
+        }
+        *self = Self::Dense(data);
+    }
+
     fn pickup(pixels: &ColorMap, cx: i32, cy: i32, r: i32) -> Self {
         if smudge_empty(pixels, cx, cy, r) {
             return Self::Solid([0; 4]);
@@ -2211,18 +2249,23 @@ impl Stroke {
             let r = dab.outer().ceil() as i32 + 1;
             let n = (2 * r + 1) as usize;
             let (cx, cy) = (d.x.floor() as i32, d.y.floor() as i32);
-            // запас — заново, если кисть только началась или размер сменился
+            // Pick up once per copy. A pressure change must not discard the movement.
             // Keep only copies from the immediately preceding dab. Wrapped copies
             // can disappear and return, and a frame deadline can split a group.
             if d.first_copy {
                 self.previous_smudge.clear();
                 std::mem::swap(&mut self.smudge, &mut self.previous_smudge);
             }
-            let Some(state) = self.previous_smudge.remove(&d.copy).filter(|s| s.0 == r) else {
+            let Some(mut state) = self.previous_smudge.remove(&d.copy) else {
                 let carry = SmudgeCarry::pickup(pixels, cx, cy, r);
                 self.smudge.insert(d.copy, (r, carry, (d.x, d.y)));
                 continue;
             };
+            if state.0 != r {
+                let (x, y) = state.2;
+                state.1.resize(pixels, x.floor() as i32, y.floor() as i32, state.0, r);
+                state.0 = r;
+            }
             let (_, carry, last) = self.smudge.entry(d.copy).or_insert(state);
             let (mx, my) = (d.x - last.0, d.y - last.1);
             *last = (d.x, d.y);
@@ -3231,6 +3274,42 @@ mod mix_resume_tests {
         assert!(pixels == expected);
         assert!(originals == before);
         assert_eq!(stroke.touched, changed);
+    }
+
+    #[test]
+    fn feedback_soft_smudge_updates_before_release() {
+        let mut pixels = ColorMap::new();
+        for y in 0..64 { pixels.set(32, y, [32768, 0, 0, 32768]); }
+        let mut stroke = Stroke::new(BrushParams {
+            size: 51., min_size: 0., size_by_pressure: true, hardness: 0., density: 0.9,
+            mix: Some(crate::mix::MixParams { smudge: true, ..crate::mix::MixParams::new(0., 0., 0.5) }),
+            ..Default::default()
+        });
+        let mut originals = HashMap::new();
+        for (x, pressure) in [(32.5, 1.), (36.5, 0.9)] {
+            stroke.add_point(InputPoint { x, y: 32.5, pressure });
+            stroke.paint_mixed(&mut pixels, [0; 3], false, &Default::default(), &mut originals, false);
+        }
+        assert!(!originals.is_empty());
+        assert!(pixels.get(35, 32)[3] > 0);
+    }
+
+    #[test]
+    fn feedback_smudge_moves_during_pressure_change() {
+        let mut pixels = ColorMap::new();
+        for y in 0..64 { pixels.set(32, y, [32768,0,0,32768]); }
+        let mut stroke = Stroke::new(BrushParams {
+            size: 51., min_size: 0., size_by_pressure: true, density: 0.9,
+            mix: Some(crate::mix::MixParams {smudge: true, ..crate::mix::MixParams::new(0.,0.,0.5)}),
+            ..Default::default()
+        });
+        let mut originals = HashMap::new();
+        for (x,pressure) in [(32.5, 1.), (35.5, 0.6)] {
+            stroke.add_point(InputPoint {x, y:32.5, pressure});
+            stroke.paint_mixed(&mut pixels,[0;3],false,&Default::default(),&mut originals,false);
+        }
+        assert!(pixels.get(33,32)[3] > 0 || pixels.get(34,32)[3] > 0);
+        assert!(!originals.is_empty());
     }
 
     #[test]
