@@ -99,8 +99,8 @@ pub(super) fn drop_id() -> egui::Id {
 #[derive(Clone, Copy)]
 enum Action { Minimize, Toggle, Close }
 
-fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Action> {
-        let size = Vec2::splat(20.);
+fn buttons(ui: &mut egui::Ui, enabled: bool, side: f32) -> Option<Action> {
+        let size = Vec2::splat(side);
     if sai_ui::icon_button(ui, size, false, true, tr("Свернуть холст"), |p, r, c| {
         p.line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.5_f32, c));
     })
@@ -139,6 +139,10 @@ fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Action> {
 }
 
 impl PaintApp {
+    pub(super) fn handle_last_closed_window(&mut self) {
+        self.windows.focus = Some(self.canvas.id);
+        self.windows.minimized.insert(self.canvas.id);
+    }
     fn handle_window(&mut self, tab: usize, action: Action) {
         if self.live.is_some() || self.deform_stroke.is_some() { return; }
         let id = self.tabs[tab].as_ref().map_or(self.canvas.id, |t| t.canvas.id);
@@ -185,7 +189,7 @@ impl PaintApp {
     }
 
     pub(super) fn window_controls(&mut self, ui: &mut egui::Ui) {
-        if let Some(action) = buttons(ui, self.windows.enabled) {
+        if let Some(action) = buttons(ui, self.windows.enabled, 20.) {
             self.handle_window(self.active_tab, action);
         }
     }
@@ -251,13 +255,14 @@ impl PaintApp {
             }
             let response = window.show(&ctx, |ui| {
                     let (header, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.), egui::Sense::hover());
-                    let controls = 60. + ui.spacing().item_spacing.x * 2.;
-                    ui.painter().rect_filled(header, 0., if focused { sai_ui::select_bg() } else { sai_ui::panel() });
+                    let controls = 48. + ui.spacing().item_spacing.x * 2.;
+                    ui.painter().rect_filled(header, 0., if focused { Color32::from_rgb(175, 155, 224) } else { sai_ui::panel() });
                     sai_ui::fit_text(ui.painter(), header.left_center() + Vec2::new(3., 0.),
                         egui::Align2::LEFT_CENTER, &title, (header.width() - controls - 6.).max(1.), 12., sai_ui::ink());
                     let rect = Rect::from_min_size(header.right_top() - Vec2::new(controls, 0.), Vec2::new(controls, 22.));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                        if let Some(action) = buttons(ui, true) { command = Some((i, action)); }
+                        ui.spacing_mut().interact_size.y = 16.;
+                        if let Some(action) = buttons(ui, true, 16.) { command = Some((i, action)); }
                     });
                     if focused {
                         if let Some(old) = self.windows.sizes.insert(id, ui.available_size()) {
@@ -291,7 +296,10 @@ impl PaintApp {
                 if focused && raise {
                     ctx.move_to_top(r.response.layer_id);
                 }
-                if !focused && r.response.clicked() {
+                let pressed = ctx.input(|input| input.pointer.primary_pressed()
+                    .then(|| input.pointer.interact_pos()).flatten());
+                if !focused && pressed.is_some_and(|pos| r.response.rect.contains(pos)
+                    && ctx.layer_id_at(pos) == Some(r.response.layer_id)) {
                     select = Some(i);
                 }
             }
@@ -453,7 +461,11 @@ mod tests {
         let rect = |id| ctx.memory(|m| m.area_rect(window_id(id)).unwrap());
         let a = rect(first);
         let button = |index: f32| rect(second).right_top()
-            + Vec2::new(-21. - index * (20. + ctx.style().spacing.item_spacing.x), 22.);
+            + Vec2::new(-19. - index * (16. + ctx.style().spacing.item_spacing.x), 22.);
+        app.dirty = true;
+        click(&mut app, button(0.));
+        assert_eq!(app.close_ask, Some(1));
+        app.cancel_close_tab();
         click(&mut app, button(2.));
         assert!(app.windows.minimized.contains(&second));
         assert_eq!(app.canvas.id, first);
@@ -492,7 +504,7 @@ mod tests {
         frame(&mut app, vec![]);
         assert!(rect(second).width() < b.width() - 40.);
         assert!(!app.doc.can_undo());
-        let hit = a.left_center() + Vec2::new(16., 0.);
+        let hit = a.left_top() + Vec2::new(30., 22.);
         assert!(!b.contains(hit), "{a:?} {b:?}");
         click(&mut app, hit);
         assert_eq!(app.canvas.id, first);

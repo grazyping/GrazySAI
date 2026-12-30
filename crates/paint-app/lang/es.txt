@@ -1655,3 +1655,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Яркость интерфейса = Brillo de la interfaz
 Отделить панель = Separar panel
 Закрепить внизу = Acoplar abajo
+Ключевой кадр = Fotograma clave
+Промежуточный кадр = Intermedio
+Вставить кадры = Insertar fotogramas

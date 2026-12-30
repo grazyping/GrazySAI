@@ -192,7 +192,11 @@ impl FittedWindow for egui::Window<'_> {
     fn show_fitted<R>(self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui) -> R)
         -> Option<egui::InnerResponse<Option<R>>> {
         if !cfg!(target_os = "android") && layout_class(ctx) != LayoutClass::Phone {
-            return self.show(ctx, body);
+            return self.show(ctx, |ui| {
+                ui.set_min_width(fit_win_w(ctx, 400.));
+                ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(24.);
+                body(ui)
+            });
         }
         // Оставляем место под заголовок, рамку и системную навигацию.
         // Прокрутка снаружи страхует фиксированные сетки и длинные переводы.
@@ -298,6 +302,26 @@ fn filter_android_touch_events(
         }
     }
     (filtered, cancel_finger_stroke)
+}
+
+// Measure the translated action row, leaving narrow mobile layouts free to wrap.
+fn dialog_actions(ui: &mut egui::Ui, actions: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.next_auto_id().with("action_width");
+    let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.);
+    let free = ui.available_width();
+    ui.horizontal(|ui| {
+        if width > 0. && free > width {
+            ui.add_space(((free - width) * 0.5 - ui.spacing().item_spacing.x).max(0.));
+        }
+        ui.horizontal_wrapped(|ui| {
+            actions(ui);
+            let measured = ui.min_rect().width();
+            if (width - measured).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, measured));
+                ui.ctx().request_repaint();
+            }
+        });
+    });
 }
 
 /// Ширина окна, вписывающаяся в экран: десктопные `default_width(460..900)` на телефоне
@@ -1312,6 +1336,7 @@ impl GradientEdit {
 
 /// Диалог изменения холста.
 struct CanvasDialog {
+    dpi: f64,
     shift: Option<(i32, i32)>,
     resample: bool,
     size: [u32; 2],
@@ -2003,6 +2028,7 @@ struct PaintApp {
     /// Мазок в маске: штрих (его покрытие), маска до мазка, к какому значению ведёт мазок.
     mask_stroke: Option<MaskStroke>,
     /// Виды панели цвета: круг, ползунки RGB, ползунки HSV.
+    numeric_color: Option<String>,
     color_views: [bool; 6],
     /// Черновик панели цвета (Scratch Pad в SAI).
     scratch: ScratchPad,
@@ -2147,6 +2173,9 @@ struct PaintApp {
     safe_screen: Vec2,
     show_open: bool,
     show_new: bool,
+    new_dpi: f64,
+    new_bg: [u8; 3],
+    new_transparent: bool,
     new_size: [u32; 2],
     /// Заготовки размеров холста (SAI 2018+): имя, ширина, высота; выбранная — по номеру.
     canvas_presets: Vec<(String, u32, u32)>,
@@ -2253,6 +2282,7 @@ struct PaintApp {
     views: Vec<TabView>,
     active_view: usize,
     /// Закрыть вкладку с несохранёнными изменениями — спросить.
+    close_after_save: Option<usize>,
     close_ask: Option<usize>,
     /// Настройки меню «Окно».
     win: WindowOpts,
@@ -2487,6 +2517,7 @@ impl PaintApp {
             layer_drag: None,
             ruler: ruler::Ruler::default(),
             ruler_drag: None,
+            numeric_color: None,
             color_views: [true, false, true, false, false, false],
             scratch: ScratchPad::new(1.0),
             viewer: None,
@@ -2582,6 +2613,7 @@ impl PaintApp {
             safe_screen: Vec2::ZERO,
             show_open: false,
             show_new: false,
+            new_dpi: 96., new_bg: [255; 3], new_transparent: false,
             new_size: [1200, 900],
             canvas_presets: vec![
                 ("512 × 512".into(), 512, 512),
@@ -2664,6 +2696,7 @@ impl PaintApp {
             canvas: recovery::Canvas::default(),
             views: vec![TabView { canvas: 0, view: FloatView { zoom: 1.0, offset: Vec2::ZERO, angle: 0.0, flip: false } }],
             active_view: 0,
+            close_after_save: None,
             close_ask: None,
             tab_pressed: None,
             clip_own: None,
@@ -5363,7 +5396,7 @@ app.open_canvas_dialog(d == "resolution")
                                 }
                             }
                         }
-                        ui.horizontal(|ui| {
+                        crate::dialog_actions(ui, |ui| {
                             if ui.button(tr("ОК")).clicked() {
                                 go = Some((*pi, *ci, values.clone()));
                             }
@@ -6277,6 +6310,64 @@ app.open_canvas_dialog(d == "resolution")
         self.hsv = [hue, hsv[1], hsv[2]];
     }
 
+    fn open_numeric_color(&mut self) {
+        let c = self.color();
+        self.numeric_color = Some(format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+    }
+
+    fn parse_hex(text: &str) -> Option<[u8; 3]> {
+        let text = text.trim();
+        let hex = text.strip_prefix('#').unwrap_or(text);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        match hex.len() {
+            3 => Some([8, 4, 0].map(|shift| (((value >> shift) & 15u32) * 17) as u8)),
+            6 => Some([(value >> 16) as u8, (value >> 8) as u8, value as u8]),
+            _ => None,
+        }
+    }
+
+    fn numeric_color_window(&mut self, ctx: &egui::Context) {
+        let Some(mut hex) = self.numeric_color.take() else { return };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(tr("Ввод цвета по цифрам")).open(&mut open)
+            .collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("HEX");
+                    ui.add(egui::TextEdit::singleline(&mut hex).desired_width(135.).hint_text("#RRGGBB"));
+                });
+                let valid = Self::parse_hex(&hex);
+                if let Some(mut rgb) = valid {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, channel) in ["R", "G", "B"].into_iter().zip(rgb.iter_mut()) {
+                            ui.label(label);
+                            ui.add(egui::DragValue::new(channel));
+                        }
+                    });
+                    if Some(rgb) != valid { hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]); }
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 2., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                } else {
+                    ui.colored_label(ui.visuals().error_fg_color, "#RGB / #RRGGBB");
+                }
+                dialog_actions(ui, |ui| {
+                    apply = ui.add_enabled(valid.is_some(), egui::Button::new("OK")).clicked();
+                    cancel = ui.button(tr("Отмена")).clicked();
+                });
+            });
+        if apply {
+            if let Some([r,g,b]) = Self::parse_hex(&hex) {
+                self.set_color(Color32::from_rgb(r,g,b));
+                self.transparent = false;
+            }
+        } else if open && !cancel && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.numeric_color = Some(hex);
+        }
+    }
+
     /// Числовой ввод в панели цвета. Значения каналов всегда целые.
     fn rgb_fields(&mut self, ui: &mut egui::Ui) -> [Rect; 3] {
         let c = self.color();
@@ -6284,14 +6375,35 @@ app.open_canvas_dialog(d == "resolution")
         let mut changed = false;
         let fields = ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            std::array::from_fn(|i| {
+            let rects = std::array::from_fn(|i| {
                 let name = ["R", "G", "B"][i];
                 ui.label(egui::RichText::new(name).small().strong());
                 let field = ui.add(egui::DragValue::new(&mut rgb[i]).speed(1.0))
                     .on_hover_text(tr("Ввод цвета по цифрам"));
                 changed |= field.changed();
                 field.rect
-            })
+            });
+            let gap = ui.max_rect().right() - ui.cursor().left() - 74. - 8.;
+            if gap > 0. { ui.add_space(gap); }
+            let id = ui.id().with("inline_hex");
+            let mut text = ui.data(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+            let response = ui.add_sized([74., 20.], egui::TextEdit::singleline(&mut text)
+                .id(id).font(egui::TextStyle::Monospace).desired_width(64.))
+                .on_hover_text(tr("Ввод цвета по цифрам"));
+            if response.has_focus() {
+                ui.data_mut(|d| d.insert_temp(id, text));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+                if response.lost_focus() && !changed && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if let Some(value) = Self::parse_hex(&text) {
+                        changed = value != rgb;
+                        rgb = value;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+            rects
         }).inner;
         if changed {
             self.set_color(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -6727,7 +6839,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Both dialogs can outlive other tabs. Rebase their canvas indices
         // before removing a tab or replacing the last canvas in place.
-        for pending in [&mut self.close_ask, &mut self.exit_waiting] {
+        for pending in [&mut self.close_ask, &mut self.close_after_save, &mut self.exit_waiting] {
             if let Some(index) = *pending {
                 if index == i {
                     *pending = None;
@@ -6758,6 +6870,7 @@ app.open_canvas_dialog(d == "resolution")
             self.dirty = false;
             self.views.truncate(1);
             self.active_view = 0;
+            if self.windows.enabled { self.handle_last_closed_window(); }
             return;
         }
         self.stop_recording();
@@ -6841,6 +6954,8 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.prepare_document(false);
         self.new_canvas_in_place(w, h);
+        self.doc.resolution = (self.new_dpi * 65536. / 2.54).round() as u32;
+        self.doc.set_background(if self.new_transparent { 0 } else if self.new_bg == [255;3] { 1 } else { 0x21 }, self.new_bg);
         self.show_new = false;
     }
 
@@ -10252,13 +10367,22 @@ app.open_canvas_dialog(d == "resolution")
     /// «Изменить разрешение / размер…»: размер — холста, остальное — как в прошлый раз.
     fn open_canvas_dialog(&mut self, resample: bool) {
         let (keep_ratio, mode, anchor) = self.canvas_last;
-        self.canvas_dialog = Some(CanvasDialog { shift: None, resample, size: [self.doc.width, self.doc.height], keep_ratio, mode, anchor });
+        self.canvas_dialog = Some(CanvasDialog { dpi: self.doc.resolution as f64 * 2.54 / 65536., shift: None, resample, size: [self.doc.width, self.doc.height], keep_ratio, mode, anchor });
     }
 
     fn apply_canvas_dialog(&mut self) {
         let Some(d) = self.canvas_dialog.as_ref() else { return };
         let ([nw, nh], resample, mode, anchor, shift) = (d.size, d.resample, d.mode, d.anchor, d.shift);
-        if !d.changes(self.doc.width, self.doc.height) || !self.shows(nw, nh) {
+        let resolution = (d.dpi * 65536. / 2.54).round() as u32;
+        if !d.changes(self.doc.width, self.doc.height) {
+            if resample && resolution != self.doc.resolution {
+                self.doc.resolution = resolution;
+                self.dirty = true;
+                self.canvas_dialog = None;
+            }
+            return;
+        }
+        if !self.shows(nw, nh) {
             return;
         }
         let op = if resample {
@@ -10275,6 +10399,7 @@ app.open_canvas_dialog(d == "resolution")
             CanvasEdit::Frame(nw, nh, dx, dy)
         };
         if self.canvas_op(op) {
+            if resample { self.doc.resolution = resolution; }
             self.canvas_dialog = None;
             // Auto-fit can make consecutive proportional changes look identical.
             // Keep the artwork fixed if the centre still falls on the new canvas.
@@ -11784,6 +11909,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             ui.menu_button_scrolled(keys::hint(tr("Окно(W)")), |ui| {
+                if ui.button(tr("Ввод цвета по цифрам")).clicked() {
+                    self.open_numeric_color();
+                    ui.close_menu();
+                }
                 // Группировка в подменю (#386): короткий верхний уровень, панели и
                 // оформление — вложенно; «Показать»/«Отдельные панели»/«Язык» как были.
                 let has_lib = self.lib.as_ref().is_some_and(|l| !l.entries.is_empty());
@@ -12904,35 +13033,30 @@ app.open_canvas_dialog(d == "resolution")
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // пустые ячейки — до конца ряда, а если ряд полон — ещё ряд
                 let cells = (shown.len() / 4 + 1) * 4;
-                egui::ScrollArea::vertical().id_salt("tool_grid").max_height(self.win.brush_height).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("tool_grid").max_height(self.win.brush_height).min_scrolled_height(self.win.brush_height).auto_shrink([false, false]).show(ui, |ui| {
                     // ширина — внутри прокрутки: при больше чем трёх рядах полоса прокрутки занимает
                     // своё место, и ячейки, посчитанные по всей ширине, выталкивали панель за край
                     let w = (ui.available_width() / 4.0).floor();
                     for row in 0..cells / 4 {
                         ui.horizontal(|ui| {
                             for cell in row * 4..row * 4 + 4 {
-                                // Keep the same context-menu owner when an empty
-                                // slot becomes occupied during a batch.
                                 let key = ui.id().with(("add_brush", cell));
-                                let batch = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
-                                if cell >= shown.len() || batch {
-                                    let r = sai_ui::icon_button(ui, Vec2::new(w, 36.0), false, true, tr("Правый щелчок — новый инструмент"), |_, _, _| {});
-                                    let menu = r.context_menu(|ui| {
-                                        for k in ToolKind::ALL {
-                                            if icons::item(ui, k.new_brush().icon, tr(k.label())).clicked() {
-                                                grid_action = Some((0, GridAction::Add(k)));
-                                                if ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command) {
-                                                    ui.data_mut(|d| d.insert_temp(key, true));
-                                                } else {
-                                                    ui.close_menu();
+                                if cell >= shown.len() || ui.memory(|m| m.is_popup_open(key)) {
+                                    let r = sai_ui::icon_button(ui, Vec2::new(w, 36.), false, true, tr("Правый щелчок — новый инструмент"), |_, _, _| {});
+                                    if r.secondary_clicked() { ui.memory_mut(|m| m.open_popup(key)); }
+                                    egui::popup_below_widget(ui, key, &r, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                                        ui.set_min_width(160.);
+                                        egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.6).show(ui, |ui| {
+                                            for k in ToolKind::ALL {
+                                                if icons::item(ui, k.new_brush().icon, tr(k.label())).clicked() {
+                                                    grid_action = Some((0, GridAction::Add(k)));
+                                                    if !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command) {
+                                                        ui.memory_mut(|m| m.close_popup());
+                                                    }
                                                 }
                                             }
-                                        }
+                                        });
                                     });
-                                    if batch && menu.is_none() {
-                                        ui.data_mut(|d| d.remove::<bool>(key));
-                                        ui.ctx().request_repaint();
-                                    }
                                     continue;
                                 }
                                 let i = shown[cell];
@@ -12996,9 +13120,14 @@ app.open_canvas_dialog(d == "resolution")
         let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         ui.painter().hline(grip.center().x - 22. ..=grip.center().x + 22., grip.center().y,
             egui::Stroke::new(2.0_f32, if drag.hovered() { sai_ui::select_edge() } else { sai_ui::border() }));
-        if drag.dragged() {
-            let height = self.win.brush_height.min((shown.len() / 4 + 1) as f32 * 36.);
-            self.win.brush_height = (height + drag.drag_delta().y).clamp(36., 720.);
+        let anchor = drag.id.with("start_height");
+        if drag.drag_started() {
+            ui.data_mut(|d| d.insert_temp(anchor, self.win.brush_height));
+        }
+        if drag.dragged() || drag.drag_stopped() {
+            if let Some(height) = ui.data(|d| d.get_temp::<f32>(anchor)) {
+                self.win.brush_height = (height + ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) { (Some(a), Some(b)) => b.y - a.y, _ => self.win.brush_height - height })).clamp(36., 720.);
+            }
         }
         let lw = sai_ui::label_w(
             ui,
@@ -14366,7 +14495,11 @@ app.open_canvas_dialog(d == "resolution")
                         ui.spacing_mut().item_spacing.y = 1.0;
                         let mut path = Vec::new();
                         self.layer_rects.clear();
+                        let previous_layer = self.selected.clone();
                         self.layer_rows(ui, &mut path, 0, &mut changed);
+                        if self.selected != previous_layer && self.doc.timeline.enabled {
+                            self.follow_animation_layer();
+                        }
                         if let Some(end) = ui.data_mut(|d| d.remove_temp::<u64>(egui::Id::new("layer_range_end"))) {
                             let rows = &self.layer_rects;
                             let start = rows.iter().position(|(p, _, _)| *p == self.selected);
@@ -16318,6 +16451,7 @@ impl PaintApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.numeric_color_window(ctx);
         // Активное восстановление (#371): снимки штрихов и интервалы в любое время,
         // единое центрирование по безопасной области (#369).
         if self.recover_work {
@@ -16443,15 +16577,28 @@ impl PaintApp {
         if self.sel_poly.as_ref().is_some_and(|d| !(if d.fill { fill_poly } else { self.tool == Tool::Lasso && self.lasso_polygon })) {
             self.sel_poly = None;
         }
+        if self.file_dialog.is_none() && self.show_save_as.is_none() && self.confirm_write.is_none()
+            && !self.viewer.as_ref().is_some_and(|(_, v)| v.mode == file_viewer::Mode::Save) {
+            if let Some(i) = self.close_after_save.take() {
+                if i == self.active_tab && !self.active_dirty() {
+                    self.close_tab(i);
+                    self.close_all_step();
+                } else {
+                    self.closing_all = false;
+                }
+            }
+        }
         if let Some(i) = self.close_ask {
             let name = match self.tabs.get(i) {
                 Some(Some(t)) => t.title(),
                 _ => self.file_name(),
             };
             let mut choice = None;
+            let mut save = false;
             egui::Window::new(tr("Закрыть холст")).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
                 confirmation_details(ui, trf("В «{0}» есть несохранённые изменения.", &[&name]));
-                ui.horizontal_wrapped(|ui| {
+                crate::dialog_actions(ui, |ui| {
+                    save = ui.button(tr("Сохранить")).clicked();
                     if ui.button(tr("Закрыть без сохранения")).clicked() {
                         choice = Some(true);
                     }
@@ -16467,6 +16614,14 @@ impl PaintApp {
                     self.close_all_step();
                 }
                 Some(false) => self.cancel_close_tab(),
+                None if save => {
+                    if let Some(j) = self.views.iter().position(|v| v.canvas == i) { self.switch_view(j); }
+                    if self.active_tab == i {
+                        self.close_ask = None;
+                        self.close_after_save = Some(i);
+                        self.save();
+                    }
+                }
                 None => {}
             }
         }
@@ -16478,7 +16633,7 @@ impl PaintApp {
                 if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
                     *c = [col.r(), col.g(), col.b()];
                 }
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     if ui.button("OK").clicked() {
                         bg_done = Some(true);
                     }
@@ -16509,7 +16664,7 @@ impl PaintApp {
                         lp_done = Some(true);
                     }
                 });
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     if ui.button("OK").clicked() {
                         lp_done = Some(true);
                     }
@@ -16551,7 +16706,7 @@ impl PaintApp {
                     ui.end_row();
                 });
                 ui.label(egui::RichText::new(tr("Имя — до 8 знаков, как в SAI; вторая строка видна под ним.")).small().weak());
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     if ui.button("OK").clicked() {
                         props_done = Some(true);
                     }
@@ -16604,7 +16759,7 @@ impl PaintApp {
                     ui.radio_value(&mut d.position, 2, tr("Снаружи"));
                 });
                 ui.checkbox(&mut d.canvas_edges, tr("Также по краям холста"));
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     ui.checkbox(&mut d.preview, tr("Предпросмотр"));
                     if ui.button("OK").clicked() {
                         outline_finish = Some(true);
@@ -16641,7 +16796,7 @@ impl PaintApp {
                         ui.spacing_mut().slider_width = 220.0;
                         ui.add(egui::Slider::new(&mut d.n, 1..=25).suffix(" px"));
                     });
-                    ui.horizontal(|ui| {
+                    crate::dialog_actions(ui, |ui| {
                         ui.checkbox(&mut d.preview, tr("Предпросмотр"));
                         if ui.button("OK").clicked() {
                             grow_finish = Some(true);
@@ -17057,7 +17212,7 @@ impl PaintApp {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     ui.checkbox(&mut f.preview, tr("Предпросмотр"));
                     if ui.button("OK").clicked() {
                         finish = Some(true);
@@ -17111,6 +17266,8 @@ impl PaintApp {
                 .resizable(false)
                 .show_fitted(ctx, |ui| {
                     ui.label(trf("Сейчас: {0}×{1} px", &[&w, &h]));
+                    if d.resample { ui.add(egui::DragValue::new(&mut d.dpi).range(1.0..=9600.).suffix(" DPI")); }
+                    let dpi_changed = d.resample && (d.dpi * 65536. / 2.54).round() as u32 != self.doc.resolution;
                     let before = d.size;
                     egui::Grid::new("canvasdlg").num_columns(2).show(ui, |ui| {
                         ui.label(tr("Ширина:"));
@@ -17139,7 +17296,7 @@ impl PaintApp {
                     });
                     let compact = ctx.screen_rect().height() < 500.;
                     let mut actions = |ui: &mut egui::Ui, changed: bool| {
-                        ui.horizontal(|ui| {
+                        crate::dialog_actions(ui, |ui| {
                             if ui.add_enabled(changed, egui::Button::new("OK")).clicked()
                                 || (changed && !ctx.wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                 apply = true;
@@ -17150,7 +17307,7 @@ impl PaintApp {
                         });
                     };
                     if compact {
-                        actions(ui, d.changes(w, h));
+                        actions(ui, dpi_changed || d.changes(w, h));
                     }
                     if d.resample {
                         use paint_core::resample::Mode;
@@ -17184,7 +17341,7 @@ impl PaintApp {
                         });
                     }
                     if !compact {
-                        actions(ui, d.changes(w, h));
+                        actions(ui, dpi_changed || d.changes(w, h));
                     }
                 });
             if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -17269,14 +17426,14 @@ impl PaintApp {
         }
         if self.show_new {
             let mut open = true;
-            egui::Window::new(tr("Новый холст")).default_width(fit_win_w(ctx, 760.0))
+            egui::Window::new(tr("Новый холст")).default_width(fit_win_w(ctx, 820.0))
                 .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show_fitted(ctx, |ui| {
                     if layout_class(ctx) != LayoutClass::Phone {
-                        ui.set_min_width(fit_win_w(ctx, 760.));
+                        ui.set_min_width(fit_win_w(ctx, 820.));
                         ui.spacing_mut().interact_size.y = 26.;
                         ui.spacing_mut().item_spacing.y = 7.;
                     }
@@ -17353,7 +17510,13 @@ impl PaintApp {
                             }
                         });
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.new_dpi).range(1.0..=9600.).suffix(" DPI"));
+                        ui.label(tr("Цвет фона холста"));
+                        if ui.color_edit_button_srgb(&mut self.new_bg).changed() { self.new_transparent = false; }
+                        ui.checkbox(&mut self.new_transparent, tr("Прозрачный (светлая шашка)"));
+                    });
+                    crate::dialog_actions(ui, |ui| {
                         if ui.button("OK").clicked() {
                             self.confirm_new_canvas();
                         }
@@ -17969,7 +18132,7 @@ impl PaintApp {
             if phone {
                 ui.spacing_mut().interact_size = Vec2::new(48.0, 36.0);
             }
-            ui.horizontal_wrapped(|ui| {
+            crate::dialog_actions(ui, |ui| {
                 ok = ui.button("OK").clicked();
                 cancel = ui.button(tr("Отмена")).clicked();
                 if ui.button(tr("По умолчанию")).clicked() {
@@ -19993,6 +20156,32 @@ fn absolute_drag_is_independent_of_previous_brush() {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn numeric_color_parses_pasted_codes() {
+        assert_eq!(PaintApp::parse_hex(" #aB0 "), Some([170,187,0]));
+        assert_eq!(PaintApp::parse_hex("00ff10"), Some([0,255,16]));
+        for bad in ["", "##abc", "+12", "#ff0011ff", "йцукен"] {
+            assert_eq!(PaintApp::parse_hex(bad), None);
+        }
+    }
+
+    #[test]
+    fn print_settings_without_resampling() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.new_size = [60, 40];
+        app.new_dpi = 300.;
+        app.new_bg = [20, 80, 120];
+        app.confirm_new_canvas();
+        assert_eq!(app.doc.background, Some(app.new_bg));
+        assert_eq!(app.doc.resolution, (300_f64 * 65536. / 2.54).round() as u32);
+        app.open_canvas_dialog(true);
+        app.canvas_dialog.as_mut().unwrap().dpi = 150.;
+        app.apply_canvas_dialog();
+        assert_eq!((app.doc.width, app.doc.height), (60, 40));
+        assert_eq!(app.doc.resolution, (150_f64 * 65536. / 2.54).round() as u32);
+        assert!(app.dirty);
+    }
 
     #[test]
     fn feedback_panel_scratch_fits_scrolled_tools() {

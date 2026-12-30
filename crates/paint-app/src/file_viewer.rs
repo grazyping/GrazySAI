@@ -1081,7 +1081,7 @@ impl FileViewer {
             egui::Window::new(tr("Новая папка")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if !leaf_name(name.trim()) {
                             self.status = std::io::ErrorKind::InvalidInput.to_string();
@@ -1106,7 +1106,7 @@ impl FileViewer {
             let mut keep = true;
             egui::Window::new(tr("Переименовать")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show_fitted(ctx, |ui| {
                 ui.text_edit_singleline(&mut name).request_focus();
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if !leaf_name(name.trim()) {
                             self.status = std::io::ErrorKind::InvalidInput.to_string();

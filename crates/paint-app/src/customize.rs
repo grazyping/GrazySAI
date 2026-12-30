@@ -382,7 +382,7 @@ impl PaintApp {
             egui::Window::new(tr("Сохранить рабочее пространство")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
-                ui.horizontal(|ui| {
+                crate::dialog_actions(ui, |ui| {
                     ok = ui.button("OK").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if ui.button(tr("Отмена")).clicked() {
                         keep = false;

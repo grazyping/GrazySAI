@@ -1420,11 +1420,11 @@ pub fn recent_row(ui: &mut Ui, colors: &[Color32], cell: f32) -> Option<Color32>
 }
 
 pub fn swatches(ui: &mut Ui, cells: &[Option<Color32>], selected: &mut usize, labels: [&str; 2], cell: f32) -> Option<SwatchAction> {
-    let cols = ((ui.available_width() - 2.0) / cell).floor().max(1.0) as usize;
-    let rows = cells.len().div_ceil(cols);
     let mut action = None;
     egui::Frame::none().stroke(Stroke::new(1.0_f32, border())).inner_margin(1.0).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("swatches").max_height(cell * 2.0).min_scrolled_height(cell * 2.0).show(ui, |ui| {
+            let cols = (ui.available_width() / cell).floor().max(1.) as usize;
+            let rows = cells.len().div_ceil(cols);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(cols as f32 * cell, rows as f32 * cell), Sense::hover());
             for (i, c) in cells.iter().enumerate() {
                 let r = Rect::from_min_size(

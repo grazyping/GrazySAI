@@ -1656,3 +1656,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Яркость интерфейса = Interface brightness
 Отделить панель = Detach panel
 Закрепить внизу = Dock at bottom
+Ключевой кадр = Keyframe
+Промежуточный кадр = In-between
+Вставить кадры = Insert frames

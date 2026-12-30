@@ -46,8 +46,15 @@ impl Source<'_> {
     }
 }
 
-/// Билинейная проба; вне плиток — прозрачно.
+// Slightly favour the nearest texel for stroke warps. Keep the midpoint
+// and integer centres fixed, with positive weights for premultiplied RGBA.
 #[inline]
+fn sharpen_coord(x: f32) -> f32 {
+    let t = x - x.floor();
+    x + 0.5 * t * (1. - t) * (2. * t - 1.)
+}
+
+/// Билинейная проба, вне плиток прозрачно.
 fn sample(pixels: &Source, fx: f32, fy: f32) -> Px {
     let x0 = fx.floor() as i32;
     let y0 = fy.floor() as i32;
@@ -271,7 +278,7 @@ pub fn warp_selected(
                         if preserve && old[3] == 0 { continue; }
                         let prev = field.offset(sx, sy, key, prior);
                         let offset = [prev[0] - dx * w, prev[1] - dy * w];
-                        let color = sample(&source, x as f32 + offset[0], y as f32 + offset[1]);
+                        let color = sample(&source, sharpen_coord(x as f32 + offset[0]), sharpen_coord(y as f32 + offset[1]));
                         if preserve && color[3] == 0 { continue; }
                         let tile = next.get_or_insert_with(|| prior.cloned().unwrap_or_else(|| Tile::filled([0.; 2])));
                         let entry = &mut tile.0[index];
@@ -338,6 +345,13 @@ mod tests {
 
     fn opaque() -> Px {
         from_rgba8([255, 0, 0, 255])
+    }
+
+    #[test]
+    fn warp_sampling_preserves_centres_and_sharpens_edges() {
+        for x in [-1., -0.5, 0., 0.5, 1.] { assert_eq!(sharpen_coord(x), x); }
+        assert!(sharpen_coord(0.25) < 0.25);
+        assert_eq!(sharpen_coord(-0.25), -sharpen_coord(0.25));
     }
 
     #[test]

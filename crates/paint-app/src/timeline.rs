@@ -15,6 +15,7 @@ use std::time::Instant;
 pub struct TimelineUi {
     pub show: bool,
     pub floating: bool,
+    span: Option<(u64, u64, u32, u32)>,
     /// Идёт проигрывание: с какого мгновения и с какого кадра.
     pub playing: Option<(Instant, u32)>,
     pub onion_settings: bool,
@@ -34,7 +35,7 @@ struct CopiedCel {
 enum TrackCmd {
     /// Метка cel: кадр, cel (`Some("")` — пустой кадр) или убрать (`None`).
     Key(Vec<usize>, u32, Option<String>),
-    NewCel,
+
     /// Перенести метку папки анимации из кадра в кадр (`true` — копировать).
     MoveKey(Vec<usize>, u32, u32, bool),
     /// Копия cel как новый слой в кадр.
@@ -174,6 +175,45 @@ impl PaintApp {
 
     /// Занятый ключ сохраняется. Явно выбранный пустой кадр можно заполнить.
     pub(crate) fn new_cel(&mut self) {
+        self.add_exposure(0, false);
+    }
+
+    pub(super) fn follow_animation_layer(&mut self) {
+        let Some((_, parent)) = self.selected.split_last() else { return };
+        let Some(layer) = self.doc.layer(&self.selected) else { return };
+        let Some(track) = self.doc.layer(parent).and_then(|l| l.anim.as_deref()) else { return };
+        if track.cel_at(self.doc.timeline.frame) == Some(layer.name.as_str()) { return; }
+        if let Some((&f, _)) = track.keys.iter().find(|(_, name)| !name.is_empty() && **name == layer.name) {
+            self.timeline.playing = None;
+            self.set_frame(f);
+        }
+    }
+
+    fn extend_exposure(&mut self) {
+        let Some((canvas, uid, a, b)) = self.timeline.span.take() else { return };
+        let Some(path) = self.current_anim_folder() else { return };
+        let Some(l) = self.doc.layer(&path) else { return };
+        if canvas != self.canvas.id || uid != l.uid || b >= self.doc.timeline.frames { return; }
+        let Some(mut track) = l.anim.as_deref().cloned() else { return };
+        let Some((&start, _)) = track.keys.range(..=a).rev().find(|(_, name)| !name.is_empty()) else { return };
+        if track.keys.range(start+1..=b).any(|(_, v)| !v.is_empty()) { return; }
+        let after = track.cel_at(b+1).unwrap_or_default().to_owned();
+        track.keys.retain(|f, _| *f <= start || *f > b);
+        if b+1 < self.doc.timeline.frames { track.keys.entry(b+1).or_insert(after); }
+        self.apply_track_edit(&path, track, a);
+    }
+
+    fn cel_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button(tr("Новый кадр (cel)")).clicked() { self.add_exposure(3, false); }
+        if ui.button("∞").on_hover_text(tr("Новый кадр (cel)")).clicked() { self.new_cel(); }
+        if ui.button(tr("Ключевой кадр")).clicked() { self.add_exposure(1, false); }
+        if ui.button(tr("Промежуточный кадр")).clicked() { self.add_exposure(1, true); }
+        if ui.add_enabled(self.timeline.span.is_some(), egui::Button::new(tr("Вставить кадры"))).clicked() {
+            self.extend_exposure();
+        }
+    }
+
+    fn add_exposure(&mut self, duration: u32, between: bool) {
         let Some(folder) = self.current_anim_folder() else {
             self.status = tr("Сначала создайте папку анимации («Анимация → Новая папка анимации»)").to_string();
             return;
@@ -181,8 +221,14 @@ impl PaintApp {
         let Some(l) = self.doc.layer(&folder) else { return };
         let Some(mut track) = l.anim.as_deref().cloned() else { return };
         let current = self.doc.timeline.frame;
-        let target = (current..self.doc.timeline.frames).find(|f| {
-            track.keys.get(f).is_none_or(|name| *f == current && name.is_empty())
+        let start = if duration != 0 && track.keys.get(&current).is_some_and(|v| !v.is_empty()) {
+            track.keys.range(current+1..).next().filter(|(_, v)| v.is_empty())
+                .map_or(current+1, |(&f, _)| f)
+        } else { current };
+        let target = (start..self.doc.timeline.frames).find(|f| {
+            track.keys.get(f).is_none_or(|name| (*f == current || duration != 0) && name.is_empty())
+                && (duration == 0 || (*f + duration <= self.doc.timeline.frames
+                    && !track.keys.range(*f+1..*f+duration).any(|(_, name)| !name.is_empty())))
         });
         let Some(f) = target else {
             self.status = tr("Нет свободного кадра. Увеличьте число кадров на таймлайне.").to_string();
@@ -190,16 +236,23 @@ impl PaintApp {
         };
         let names: Vec<String> = l.children.as_deref().unwrap_or(&[]).iter().map(|c| c.name.clone()).collect();
         let mut n = names.len() + 1;
-        while names.contains(&n.to_string()) {
+        let prefix = if between { "◇" } else { "" };
+        while names.contains(&format!("{prefix}{n}")) {
             n += 1;
         }
-        let name = n.to_string();
+        let name = format!("{prefix}{n}");
         let count = names.len();
         self.doc.begin_history_group();
         let mark = self.doc.history_mark();
         let mut at = folder.clone();
         at.push(count);
         let mut keys = self.doc.insert_layer(&at, Layer::new(&name));
+        if duration > 0 {
+            track.keys.retain(|k, _| *k <= f || *k >= f + duration);
+            if f + duration < self.doc.timeline.frames {
+                track.keys.entry(f + duration).or_default();
+            }
+        }
         track.keys.insert(f, name);
         keys.extend(self.doc.set_cel_track(&folder, track, f));
         // новый слой и метка — одна отмена
@@ -342,7 +395,7 @@ impl PaintApp {
                 ui.close_menu();
             }
             if ui.add(menu_icons::button("Новый кадр (cel)")).clicked() {
-                self.new_cel();
+                self.add_exposure(3, false);
                 ui.close_menu();
             }
             ui.separator();
@@ -463,13 +516,15 @@ impl PaintApp {
         egui::TopBottomPanel::bottom("timeline_bottom")
             .resizable(true).height_range(80. ..=max).default_height(190_f32.min(max))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tr("Таймлайн"));
+                ui.set_min_height(ui.available_height());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Таймлайн")).on_hover_text(tr("Правый щелчок по клетке — меню кадра; метку можно перетащить, с Alt — копия"));
+                    self.cel_buttons(ui);
                     if ui.button(tr("Отделить панель")).clicked() { self.timeline.floating = true; }
                     if ui.button("×").on_hover_text(tr("Закрыть")).clicked() { self.timeline.show = false; }
                 });
                 if !self.timeline.show || self.timeline.floating { return; }
-                egui::ScrollArea::vertical().id_salt("timeline_tracks").show(ui, |ui| self.timeline_panel(ui));
+                egui::ScrollArea::vertical().id_salt("timeline_tracks").auto_shrink([false, false]).show(ui, |ui| self.timeline_body(ui));
             });
     }
 
@@ -522,6 +577,11 @@ impl PaintApp {
 
     /// Содержимое таймлайна: в своём окне или во вкладке.
     pub(crate) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| self.cel_buttons(ui));
+        self.timeline_body(ui);
+    }
+
+    fn timeline_body(&mut self, ui: &mut egui::Ui) {
         let mut folders = Vec::new();
         anim_folders(&self.doc.layers, &mut Vec::new(), &mut folders);
         let mut go: Option<u32> = None;
@@ -668,13 +728,21 @@ impl PaintApp {
                         let key = track.keys.get(&f);
                         let shown = track.cel_at(f);
                         let fill = match (key, shown) {
+                            (Some(n), Some(_)) if n.starts_with('◇') => Color32::from_rgb(152, 225, 176),
                             (Some(_), Some(_)) => Color32::from_rgb(250, 220, 150),
                             (None, Some(_)) => Color32::from_rgb(252, 238, 205),
                             _ => sai_ui::gray(245),
                         };
                         p.rect_filled(r, 2.0, fill);
-                        if f == cur {
-                            p.rect_stroke(r, 2.0, egui::Stroke::new(1.5_f32, Color32::from_rgb(60, 90, 200)));
+                        let selected = self.selected.starts_with(path);
+                        if selected {
+                            p.rect_stroke(r, 1., egui::Stroke::new(1_f32, Color32::from_rgb(108, 190, 250)));
+                        }
+                        if self.timeline.span.is_some_and(|(id, uid, a, b)| id == self.canvas.id && uid == layer.uid && (a..=b).contains(&f)) {
+                            p.rect_filled(r, 1., Color32::from_rgba_unmultiplied(50, 130, 230, 75));
+                        }
+                        if f == cur && selected {
+                            p.rect_stroke(r, 2.0, egui::Stroke::new(2_f32, Color32::from_rgb(60, 90, 200)));
                         }
                         match key {
                             Some(c) if !c.is_empty() => {
@@ -683,11 +751,19 @@ impl PaintApp {
                             Some(_) => {
                                 p.text(r.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(11.0), Color32::from_gray(120));
                             }
+                            None if shown.is_some() => {
+                                p.hline(r.x_range().shrink(3.), r.center().y, egui::Stroke::new(1_f32, Color32::from_gray(110)));
+                            }
                             None => {}
                         }
                     }
                     match clicked {
-                        Some(Some(f)) => go = Some(f),
+                        Some(Some(f)) => {
+                            self.timeline.span = ui.input(|i| i.modifiers.shift)
+                                .then_some((self.canvas.id, layer.uid, cur.min(f), cur.max(f)));
+                            select = Some(path.clone());
+                            go = Some(f);
+                        },
                         Some(None) => select = Some(path.clone()),
                         None => {}
                     }
@@ -782,12 +858,6 @@ impl PaintApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                if ui.button(tr("Новый кадр (cel)")).clicked() {
-                    cmd = Some(TrackCmd::NewCel);
-                }
-                ui.label(egui::RichText::new(tr("Правый щелчок по клетке — меню кадра; метку можно перетащить, с Alt — копия")).small());
-            });
         };
         body(ui);
         if play_toggle {
@@ -818,7 +888,7 @@ impl PaintApp {
             self.timeline.copied_pose = copy_pose;
         }
         match cmd {
-            Some(TrackCmd::NewCel) => self.new_cel(),
+
             Some(TrackCmd::Key(path, f, cel)) => self.set_key(&path, f, cel),
             Some(TrackCmd::MoveKey(path, a, b, copy)) => self.move_key(&path, a, b, copy),
             Some(TrackCmd::PasteCel(path, f)) => self.paste_cel(&path, f),
@@ -1123,4 +1193,27 @@ fn pointer_regression_floating_timeline_moves_by_title() {
     frame(vec![button(end, false)]);
     let after = frame(vec![]);
     assert!(after.left() > before.left() + 50., "{before:?} -> {after:?}");
+}
+
+#[test]
+fn exposure_duration_layer_sync_and_extension() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.doc.layers.clear();
+    app.selected.clear();
+    app.new_anim_folder();
+    app.add_exposure(3, false);
+    app.add_exposure(1, true);
+    assert_eq!(app.doc.timeline.frame, 4);
+    let track = app.doc.layers[0].anim.as_ref().unwrap();
+    for f in 1..=3 { assert_eq!(track.cel_at(f), Some("2")); }
+    assert_eq!(track.cel_at(4), Some("◇3"));
+    assert_eq!(track.cel_at(5), None);
+    app.timeline.span = Some((app.canvas.id, app.doc.layers[0].uid, 5, 7));
+    app.extend_exposure();
+    let track = app.doc.layers[0].anim.as_ref().unwrap();
+    assert_eq!(track.cel_at(7), Some("◇3"));
+    assert_eq!(track.cel_at(8), None);
+    app.selected = vec![0, 1];
+    app.follow_animation_layer();
+    assert_eq!(app.doc.timeline.frame, 1);
 }

@@ -1655,3 +1655,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Яркость интерфейса = Helligkeit der Oberfläche
 Отделить панель = Bedienfeld lösen
 Закрепить внизу = Unten andocken
+Ключевой кадр = Schlüsselbild
+Промежуточный кадр = Zwischenbild
+Вставить кадры = Frames einfügen
