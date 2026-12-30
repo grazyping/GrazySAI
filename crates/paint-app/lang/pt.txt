@@ -1652,3 +1652,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Мобильный интерфейс = Interface móvel
 Свернуть холст = Minimizar tela
 Развернуть холст = Maximizar tela
+Яркость интерфейса = Brilho da interface
+Отделить панель = Desacoplar painel
+Закрепить внизу = Acoplar na parte inferior

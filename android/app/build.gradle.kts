@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.grazyping.grazysai"
         minSdk = 29
         targetSdk = 36
-        versionCode = 16843792
-        versionName = "1.5.6"
+        versionCode = 16843793
+        versionName = "1.5.7"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

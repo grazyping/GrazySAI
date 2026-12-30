@@ -14,6 +14,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct TimelineUi {
     pub show: bool,
+    pub floating: bool,
     /// Идёт проигрывание: с какого мгновения и с какого кадра.
     pub playing: Option<(Instant, u32)>,
     pub onion_settings: bool,
@@ -451,6 +452,27 @@ impl PaintApp {
     }
 
     /// Окно «Таймлайн» и настройки Onion skin.
+    fn timeline_at_bottom(&self, ctx: &egui::Context) -> bool {
+        !self.timeline.floating && !self.win.dock && !self.win.panels_hidden
+            && crate::layout_class(ctx) != crate::LayoutClass::Phone
+    }
+
+    pub(crate) fn timeline_bottom(&mut self, ctx: &egui::Context) {
+        if !self.timeline.show || !self.timeline_at_bottom(ctx) { return; }
+        let max = (ctx.available_rect().height() * 0.5).max(80.);
+        egui::TopBottomPanel::bottom("timeline_bottom")
+            .resizable(true).height_range(80. ..=max).default_height(190_f32.min(max))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Таймлайн"));
+                    if ui.button(tr("Отделить панель")).clicked() { self.timeline.floating = true; }
+                    if ui.button("×").on_hover_text(tr("Закрыть")).clicked() { self.timeline.show = false; }
+                });
+                if !self.timeline.show || self.timeline.floating { return; }
+                egui::ScrollArea::vertical().id_salt("timeline_tracks").show(ui, |ui| self.timeline_panel(ui));
+            });
+    }
+
     pub(crate) fn timeline_window(&mut self, ctx: &egui::Context) {
         self.timeline_tick(ctx);
         if self.timeline.onion_settings {
@@ -478,7 +500,7 @@ impl PaintApp {
                 self.dirty = true;
             }
         }
-        if !self.timeline.show {
+        if !self.timeline.show || self.timeline_at_bottom(ctx) {
             return;
         }
         // во вкладке стыкуемых панелей — там и рисуется
@@ -486,7 +508,13 @@ impl PaintApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(crate::safe_ui_rect(ctx).center()).resizable(true).show_fitted(ctx, |ui| self.timeline_panel(ui));
+        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(fit_win_w(ctx, 640.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(crate::safe_ui_rect(ctx).center()).resizable(true).show_fitted(ctx, |ui| {
+            if !self.win.dock && !self.win.panels_hidden && crate::layout_class(ctx) != crate::LayoutClass::Phone
+                && ui.button(tr("Закрепить внизу")).clicked() {
+                self.timeline.floating = false;
+            }
+            self.timeline_panel(ui);
+        });
         if !open {
             self.timeline.show = false;
         }
@@ -1048,9 +1076,29 @@ fn long_timeline_paints_only_viewport_cells() {
 }
 
 #[test]
+fn feedback_bottom_timeline_releases_space_when_detached() {
+    let mut app = PaintApp::new(None, crate::pen::new_feed());
+    app.win.dock = false;
+    app.timeline.show = true;
+    let ctx = egui::Context::default();
+    for floating in [false, true, false] {
+        app.timeline.floating = floating;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            app.timeline_bottom(ctx);
+            assert_eq!(ctx.available_rect().bottom() == 800., floating);
+        });
+    }
+}
+
+#[test]
 fn pointer_regression_floating_timeline_moves_by_title() {
     let mut app = PaintApp::new(None, crate::pen::new_feed());
     app.win.dock = false;
+    app.timeline.floating = true;
     app.timeline.show = true;
     let ctx = egui::Context::default();
     let mut frame = |events| {

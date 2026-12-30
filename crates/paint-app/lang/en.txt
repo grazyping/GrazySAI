@@ -1653,3 +1653,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Мобильный интерфейс = Mobile interface
 Свернуть холст = Minimize Canvas
 Развернуть холст = Maximize Canvas
+Яркость интерфейса = Interface brightness
+Отделить панель = Detach panel
+Закрепить внизу = Dock at bottom

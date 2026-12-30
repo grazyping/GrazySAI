@@ -6,6 +6,7 @@ pub(super) struct Workspace {
     pub enabled: bool,
     pub(super) drop_at: Option<Pos2>,
     pub(super) focus: Option<u64>,
+    minimized: HashSet<u64>,
     sizes: HashMap<u64, Vec2>,
     previews: HashMap<u64, Preview>,
 }
@@ -95,12 +96,88 @@ pub(super) fn drop_id() -> egui::Id {
     egui::Id::new("canvas_tab_drop")
 }
 
+#[derive(Clone, Copy)]
+enum Action { Minimize, Toggle, Close }
+
+fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Action> {
+        let size = Vec2::splat(20.);
+    if sai_ui::icon_button(ui, size, false, true, tr("Свернуть холст"), |p, r, c| {
+        p.line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.5_f32, c));
+    })
+    .clicked()
+    {
+        return Some(Action::Minimize);
+    }
+    let hint = if enabled {
+        tr("Развернуть холст")
+    } else {
+        tr("Холсты в отдельных окнах")
+    };
+    if sai_ui::icon_button(ui, size, false, true, hint, |p, r, c| {
+        let stroke = egui::Stroke::new(1.0_f32, c);
+        if enabled {
+            p.rect_stroke(r, 0., stroke);
+        } else {
+            p.rect_stroke(Rect::from_min_max(r.min, r.max - Vec2::splat(3.)), 0., stroke);
+            p.rect_stroke(Rect::from_min_max(r.min + Vec2::splat(3.), r.max), 0., stroke);
+        }
+    })
+    .clicked()
+    {
+        return Some(Action::Toggle);
+    }
+    if sai_ui::icon_button(ui, size, false, true, tr("Закрыть холст"), |p, r, c| {
+        let stroke = egui::Stroke::new(1.5_f32, c);
+        p.line_segment([r.left_top(), r.right_bottom()], stroke);
+        p.line_segment([r.left_bottom(), r.right_top()], stroke);
+    })
+    .clicked()
+    {
+        return Some(Action::Close);
+    }
+    None
+}
+
 impl PaintApp {
+    fn handle_window(&mut self, tab: usize, action: Action) {
+        if self.live.is_some() || self.deform_stroke.is_some() { return; }
+        let id = self.tabs[tab].as_ref().map_or(self.canvas.id, |t| t.canvas.id);
+        match action {
+            Action::Minimize => {
+                self.windows.enabled = true;
+                self.windows.minimized.insert(id);
+                self.windows.focus = Some(self.canvas.id);
+                if tab == self.active_tab {
+                    if let Some(i) = self.views.iter().position(|v| self.tabs[v.canvas].as_ref()
+                        .is_some_and(|t| !self.windows.minimized.contains(&t.canvas.id))) {
+                        self.switch_view(i);
+                    }
+                }
+            }
+            Action::Toggle => {
+                if let Some(i) = self.views.iter().position(|v| v.canvas == tab) {
+                    if tab != self.active_tab { self.switch_view(i); }
+                }
+                self.windows.enabled = !self.windows.enabled;
+                self.windows.focus = None;
+                self.fit_pending = true;
+            }
+            Action::Close => self.request_close_tab(tab),
+        }
+    }
+
     pub(super) fn activate_document_tab(&mut self, ctx: &egui::Context, i: usize) {
-        self.windows.focus = None;
+        let drop = ctx.data_mut(|d| d.remove_temp::<Pos2>(drop_id()));
+        if drop.is_none() && self.windows.enabled && i == self.active_view
+            && !self.windows.minimized.contains(&self.canvas.id) {
+            self.handle_window(self.active_tab, Action::Minimize);
+            return;
+        }
         self.switch_view(i);
-        if let Some(pos) = ctx.data_mut(|d| d.remove_temp::<Pos2>(drop_id())) {
-            if self.active_view == i {
+        if self.active_view == i {
+            self.windows.focus = None;
+            self.windows.minimized.remove(&self.canvas.id);
+            if let Some(pos) = drop {
                 self.windows.enabled = true;
                 self.windows.drop_at = Some(pos);
             }
@@ -108,48 +185,8 @@ impl PaintApp {
     }
 
     pub(super) fn window_controls(&mut self, ui: &mut egui::Ui) {
-        let size = Vec2::splat(20.);
-        let id = window_id(self.canvas.id).with("collapsing");
-        if sai_ui::icon_button(ui, size, false, true, tr("Свернуть холст"), |p, r, c| {
-            p.line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(1.5_f32, c));
-        })
-        .clicked()
-        {
-            self.windows.enabled = true;
-            self.windows.focus = Some(self.canvas.id);
-            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-            state.set_open(false);
-            state.store(ui.ctx());
-        }
-        let enabled = self.windows.enabled;
-        let hint = if enabled {
-            tr("Развернуть холст")
-        } else {
-            tr("Холсты в отдельных окнах")
-        };
-        if sai_ui::icon_button(ui, size, false, true, hint, |p, r, c| {
-            let stroke = egui::Stroke::new(1.0_f32, c);
-            if enabled {
-                p.rect_stroke(r, 0., stroke);
-            } else {
-                p.rect_stroke(Rect::from_min_max(r.min, r.max - Vec2::splat(3.)), 0., stroke);
-                p.rect_stroke(Rect::from_min_max(r.min + Vec2::splat(3.), r.max), 0., stroke);
-            }
-        })
-        .clicked()
-        {
-            self.windows.enabled = !enabled;
-            self.windows.focus = None;
-            self.fit_pending = true;
-        }
-        if sai_ui::icon_button(ui, size, false, true, tr("Закрыть холст"), |p, r, c| {
-            let stroke = egui::Stroke::new(1.5_f32, c);
-            p.line_segment([r.left_top(), r.right_bottom()], stroke);
-            p.line_segment([r.left_bottom(), r.right_top()], stroke);
-        })
-        .clicked()
-        {
-            self.request_close_tab(self.active_tab);
+        if let Some(action) = buttons(ui, self.windows.enabled) {
+            self.handle_window(self.active_tab, action);
         }
     }
 
@@ -172,10 +209,12 @@ impl PaintApp {
         self.windows.previews.retain(|id, _| ids.contains(id));
         ids.insert(active);
         self.windows.sizes.retain(|id, _| ids.contains(id));
+        self.windows.minimized.retain(|id| ids.contains(id));
+        let mut command = None;
         let raise = self.windows.focus != Some(active);
         self.windows.focus = Some(active);
         let deadline = Instant::now() + Duration::from_millis(4);
-        let (mut select, mut close) = (None, None);
+        let mut select = None;
         for i in 0..self.tabs.len() {
             let (id, name, dirty) = if let Some(t) = &self.tabs[i] {
                 (t.canvas.id, t.title(), t.dirty)
@@ -185,12 +224,9 @@ impl PaintApp {
             let wid = window_id(id);
             let focused = id == active;
             if focused && (raise || self.live.is_some() || self.deform_stroke.is_some()) {
-                let mut state =
-                    egui::collapsing_header::CollapsingState::load_with_default_open(&ctx, wid.with("collapsing"), true);
-                state.set_open(true);
-                state.store(&ctx);
+                self.windows.minimized.remove(&id);
             }
-            let mut open = true;
+            if self.windows.minimized.contains(&id) { continue; }
             let name = if name.chars().count() > 24 {
                 format!("{}…", name.chars().take(23).collect::<String>())
             } else {
@@ -199,9 +235,9 @@ impl PaintApp {
             let title = format!("{}{}{}", if focused { "● " } else { "" }, name, if dirty { " *" } else { "" });
             let size = (bounds.size() * 0.68).max(Vec2::new(165., 108.));
             let pos = bounds.min + Vec2::splat(8. + (i % 6) as f32 * 24.);
-            let mut window = egui::Window::new(title)
+            let mut window = egui::Window::new(&title)
                 .id(wid)
-                .open(&mut open)
+                .title_bar(false).collapsible(false)
                 .constrain_to(bounds)
                 .default_pos(pos)
                 .default_size(size)
@@ -214,6 +250,15 @@ impl PaintApp {
                 }
             }
             let response = window.show(&ctx, |ui| {
+                    let (header, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.), egui::Sense::hover());
+                    let controls = 60. + ui.spacing().item_spacing.x * 2.;
+                    ui.painter().rect_filled(header, 0., if focused { sai_ui::select_bg() } else { sai_ui::panel() });
+                    sai_ui::fit_text(ui.painter(), header.left_center() + Vec2::new(3., 0.),
+                        egui::Align2::LEFT_CENTER, &title, (header.width() - controls - 6.).max(1.), 12., sai_ui::ink());
+                    let rect = Rect::from_min_size(header.right_top() - Vec2::new(controls, 0.), Vec2::new(controls, 22.));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                        if let Some(action) = buttons(ui, true) { command = Some((i, action)); }
+                    });
                     if focused {
                         if let Some(old) = self.windows.sizes.insert(id, ui.available_size()) {
                             self.view = Rect::from_min_size(self.view.min, old);
@@ -242,9 +287,6 @@ impl PaintApp {
                         }
                     }
                 });
-            if !open {
-                close = Some(i);
-            }
             if let Some(r) = response {
                 if focused && raise {
                     ctx.move_to_top(r.response.layer_id);
@@ -254,8 +296,9 @@ impl PaintApp {
                 }
             }
         }
-        if let Some(i) = close {
-            self.request_close_tab(i);
+        if let Some((tab, action)) = command {
+            self.handle_window(tab, action);
+            ctx.request_repaint();
         } else if let Some(i) = select {
             if let Some(j) = self.views.iter().position(|v| v.canvas == i) {
                 self.switch_view(j);
@@ -351,13 +394,16 @@ mod tests {
         };
         click(&mut app, 2.);
         assert!(app.windows.enabled);
-        let id = window_id(app.canvas.id).with("collapsing");
-        assert!(!egui::collapsing_header::CollapsingState::load(&ctx, id).unwrap().is_open());
+        assert!(app.windows.minimized.contains(&app.canvas.id));
+        app.activate_document_tab(&ctx, app.active_view);
+        assert!(app.windows.minimized.is_empty());
+        app.activate_document_tab(&ctx, app.active_view);
+        assert!(app.windows.minimized.contains(&app.canvas.id));
         click(&mut app, 1.);
         assert!(!app.windows.enabled);
         click(&mut app, 1.);
         assert!(app.windows.enabled);
-        assert!(egui::collapsing_header::CollapsingState::load(&ctx, id).unwrap().is_open());
+        assert!(app.windows.minimized.is_empty());
         click(&mut app, 0.);
         assert_eq!(app.close_ask, Some(app.active_tab));
     }
@@ -406,6 +452,19 @@ mod tests {
         }
         let rect = |id| ctx.memory(|m| m.area_rect(window_id(id)).unwrap());
         let a = rect(first);
+        let button = |index: f32| rect(second).right_top()
+            + Vec2::new(-21. - index * (20. + ctx.style().spacing.item_spacing.x), 22.);
+        click(&mut app, button(2.));
+        assert!(app.windows.minimized.contains(&second));
+        assert_eq!(app.canvas.id, first);
+        app.activate_document_tab(&ctx, 1);
+        for _ in 0..4 { frame(&mut app, vec![]); }
+        assert_eq!(app.canvas.id, second);
+        assert!(app.windows.minimized.is_empty());
+        click(&mut app, button(1.));
+        assert!(!app.windows.enabled);
+        app.windows.enabled = true;
+        for _ in 0..4 { frame(&mut app, vec![]); }
         let b = rect(second);
         let corner = b.max - Vec2::splat(5.);
         assert!(!app.view.contains(corner));

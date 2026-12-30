@@ -1184,6 +1184,9 @@ fn layout_class(ctx: &egui::Context) -> LayoutClass {
 struct WindowOpts {
     ui_scale: f32,
     menu_size: f32,
+    brush_height: f32,
+    liquify_strength: f32,
+    brightness: i8,
     /// Цвет и инструменты справа (по умолчанию слева).
     tools_right: bool,
     /// Навигатор и слои справа (по умолчанию справа).
@@ -1212,7 +1215,7 @@ struct WindowOpts {
 
 impl Default for WindowOpts {
     fn default() -> Self {
-        Self { ui_scale: 1.0, menu_size: 12.0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
+        Self { ui_scale: 1.0, menu_size: 12.0, brush_height: 108., liquify_strength: 50., brightness: 0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
     }
 }
 
@@ -3022,6 +3025,11 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.bool("key_hints") {
             keys::set_hints(v);
         }
+        self.win.brightness = s.f32("ui_brightness").unwrap_or(0.).clamp(-20., 15.) as i8;
+        sai_ui::set_brightness(self.win.brightness);
+        s.read_bool("timeline_floating", &mut self.timeline.floating);
+        self.win.brush_height = s.f32("brush_height").filter(|v| v.is_finite()).unwrap_or(108.).clamp(36., 720.);
+        self.win.liquify_strength = s.f32("liquify_strength").filter(|v| v.is_finite()).unwrap_or(50.).clamp(1., 100.);
         self.win.menu_size = s.f32("menu_size").filter(|v| v.is_finite()).unwrap_or(12.0).clamp(12.0, 18.0);
         if let Some(v) = s.f32("ui_scale") {
             self.win.ui_scale = v.clamp(1.0, 2.0);
@@ -3485,6 +3493,10 @@ app.open_canvas_dialog(d == "resolution")
         s.set("grid_blend", self.grid_blend as u8);
         let w = &self.win;
         s.set("menu_size", w.menu_size);
+        s.set("brush_height", w.brush_height);
+        s.set("ui_brightness", w.brightness);
+        s.set("timeline_floating", self.timeline.floating as u8);
+        s.set("liquify_strength", w.liquify_strength);
         s.set("ui_scale", w.ui_scale);
         s.set("opt.stages", self.stages_enabled as u8);
         if let Some(desktop) = self.android_desktop {
@@ -8691,7 +8703,7 @@ app.open_canvas_dialog(d == "resolution")
                             dv = step;
                         }
                     }
-                    (radius, params.density * q.pressure, dv)
+                    (radius, params.density * q.pressure * (self.win.liquify_strength / 100.), dv)
                 };
                 let center = last + dv;
                 d.last = Some(center);
@@ -11078,64 +11090,60 @@ app.open_canvas_dialog(d == "resolution")
                     self.show_new = true;
                     ui.close_menu();
                 }
-                ui.menu_button_scrolled(menu_icons::label("Открыть"), |ui| {
-                    if ui.add(menu_item("Открыть…", "Ctrl+O")).clicked() {
-                        self.ask_open();
-                        ui.close_menu();
-                    }
-                    if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
-                        self.open_viewer(file_viewer::Mode::Open);
-                        ui.close_menu();
-                    }
-                    let mut pick = None;
-                    let mut clear_recent = false;
-                    ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
-                        ui.menu_button_scrolled(menu_icons::label("Недавние"), |ui| {
-                            for p in &self.recent {
-                                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-                                if ui.add(egui::Button::new(menu_icons::with_icon(Some(egui_phosphor::regular::FILE_IMAGE), &name))).on_hover_text(p.display().to_string()).clicked() {
-                                    pick = Some(p.clone());
-                                    ui.close_menu();
-                                }
-                            }
-                            ui.separator();
-                            if ui.add(menu_icons::button("Очистить список")).clicked() {
-                                clear_recent = true;
+                if ui.add(menu_item("Открыть…", "Ctrl+O")).clicked() {
+                    self.ask_open();
+                    ui.close_menu();
+                }
+                if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
+                    self.open_viewer(file_viewer::Mode::Open);
+                    ui.close_menu();
+                }
+                let mut pick = None;
+                let mut clear_recent = false;
+                ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                    ui.menu_button_scrolled(menu_icons::label("Недавние"), |ui| {
+                        for p in &self.recent {
+                            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.add(egui::Button::new(menu_icons::with_icon(Some(egui_phosphor::regular::FILE_IMAGE), &name))).on_hover_text(p.display().to_string()).clicked() {
+                                pick = Some(p.clone());
                                 ui.close_menu();
                             }
-                        });
-                    });
-                    if clear_recent {
-                        self.recent.clear();
-                        self.save_settings();
-                    }
-                    if let Some(p) = pick {
-                        if p.exists() {
-                            self.open(p);
-                        } else {
-                            self.status = trf("Файла больше нет: {0}", &[&p.display()]);
-                            self.recent.retain(|r| *r != p);
                         }
-                    }
+                        ui.separator();
+                        if ui.add(menu_icons::button("Очистить список")).clicked() {
+                            clear_recent = true;
+                            ui.close_menu();
+                        }
+                    });
                 });
-                ui.menu_button_scrolled(menu_icons::label("Сохранить"), |ui| {
-                    if ui.add(menu_item("Сохранить", "Ctrl+S")).clicked() {
-                        self.save();
-                        ui.close_menu();
+                if clear_recent {
+                    self.recent.clear();
+                    self.save_settings();
+                }
+                if let Some(p) = pick {
+                    if p.exists() {
+                        self.open(p);
+                    } else {
+                        self.status = trf("Файла больше нет: {0}", &[&p.display()]);
+                        self.recent.retain(|r| *r != p);
                     }
-                    if ui.add(menu_item("Сохранить как…", "Shift+Ctrl+S")).clicked() {
-                        self.ask_save_as();
-                        ui.close_menu();
-                    }
-                    if ui.add(menu_item("Сохранить с номером", "")).clicked() {
-                        self.save_numbered();
-                        ui.close_menu();
-                    }
-                    if ui.add(menu_icons::button("Сохранить через обозреватель…")).clicked() {
-                        self.open_viewer(file_viewer::Mode::Save);
-                        ui.close_menu();
-                    }
-                });
+                }
+                if ui.add(menu_item("Сохранить", "Ctrl+S")).clicked() {
+                    self.save();
+                    ui.close_menu();
+                }
+                if ui.add(menu_item("Сохранить как…", "Shift+Ctrl+S")).clicked() {
+                    self.ask_save_as();
+                    ui.close_menu();
+                }
+                if ui.add(menu_item("Сохранить с номером", "")).clicked() {
+                    self.save_numbered();
+                    ui.close_menu();
+                }
+                if ui.add(menu_icons::button("Сохранить через обозреватель…")).clicked() {
+                    self.open_viewer(file_viewer::Mode::Save);
+                    ui.close_menu();
+                }
                 if ui.button(tr("Конвертер 3D…")).clicked() {
                     self.convert_3d.open_file(ui.ctx());
                     ui.close_menu();
@@ -11733,19 +11741,19 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
+                    self.new_view();
+                    ui.close_menu();
+                }
+                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
+                    self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
+                    ui.close_menu();
+                }
+                if sai_ui::menu_checkbox(ui, &mut self.windows.enabled, tr("Холсты в отдельных окнах")).clicked() {
+                    self.fit_pending = true;
+                    ui.close_menu();
+                }
                 ui.menu_button_scrolled(menu_icons::label("Виды"), |ui| {
-                    if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
-                        self.new_view();
-                        ui.close_menu();
-                    }
-                    if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
-                        self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
-                        ui.close_menu();
-                    }
-                    if sai_ui::menu_checkbox(ui, &mut self.windows.enabled, tr("Холсты в отдельных окнах")).clicked() {
-                        self.fit_pending = true;
-                        ui.close_menu();
-                    }
                     let many = self.views.len() > 1;
                     if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
                         self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
@@ -11859,6 +11867,10 @@ app.open_canvas_dialog(d == "resolution")
                         sai_ui::set_dark(self.dark_theme);
                         sai_ui::apply_style(ui.ctx());
                         self.save_settings();
+                    }
+                    if ui.add(egui::Slider::new(&mut self.win.brightness, -20..=15).text(tr("Яркость интерфейса"))).changed() {
+                        sai_ui::set_brightness(self.win.brightness);
+                        sai_ui::apply_style(ui.ctx());
                     }
                     let mut on = keys::hints();
                     if ui
@@ -12892,26 +12904,39 @@ app.open_canvas_dialog(d == "resolution")
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 // пустые ячейки — до конца ряда, а если ряд полон — ещё ряд
                 let cells = (shown.len() / 4 + 1) * 4;
-                egui::ScrollArea::vertical().id_salt("tool_grid").max_height(36.0 * 3.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("tool_grid").max_height(self.win.brush_height).auto_shrink([false, true]).show(ui, |ui| {
                     // ширина — внутри прокрутки: при больше чем трёх рядах полоса прокрутки занимает
                     // своё место, и ячейки, посчитанные по всей ширине, выталкивали панель за край
                     let w = (ui.available_width() / 4.0).floor();
                     for row in 0..cells / 4 {
                         ui.horizontal(|ui| {
                             for cell in row * 4..row * 4 + 4 {
-                                let Some((i, tool)) = shown.get(cell).map(|&i| (i, &self.brushes[i])) else {
+                                // Keep the same context-menu owner when an empty
+                                // slot becomes occupied during a batch.
+                                let key = ui.id().with(("add_brush", cell));
+                                let batch = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+                                if cell >= shown.len() || batch {
                                     let r = sai_ui::icon_button(ui, Vec2::new(w, 36.0), false, true, tr("Правый щелчок — новый инструмент"), |_, _, _| {});
-                                    r.context_menu(|ui| {
+                                    let menu = r.context_menu(|ui| {
                                         for k in ToolKind::ALL {
-                                            let k_icon = k.new_brush().icon;
-                                            if icons::item(ui, k_icon, tr(k.label())).clicked() {
+                                            if icons::item(ui, k.new_brush().icon, tr(k.label())).clicked() {
                                                 grid_action = Some((0, GridAction::Add(k)));
-                                                ui.close_menu();
+                                                if ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command) {
+                                                    ui.data_mut(|d| d.insert_temp(key, true));
+                                                } else {
+                                                    ui.close_menu();
+                                                }
                                             }
                                         }
                                     });
+                                    if batch && menu.is_none() {
+                                        ui.data_mut(|d| d.remove::<bool>(key));
+                                        ui.ctx().request_repaint();
+                                    }
                                     continue;
-                                };
+                                }
+                                let i = shown[cell];
+                                let tool = &self.brushes[i];
                                 let (title, extra, icon, enabled) = (tool.title(), tool.extra.clone(), tool.icon, tool.enabled);
                                 let selected = self.tool == Tool::Brush && self.brush == i;
                                 let tip = match tool.key.filter(|_| keys::hints()) {
@@ -12967,7 +12992,14 @@ app.open_canvas_dialog(d == "resolution")
         if let Some((i, act)) = grid_action {
             self.grid_action(i, act);
         }
-        ui.add_space(4.0);
+        let (grip, drag) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.), egui::Sense::drag());
+        let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        ui.painter().hline(grip.center().x - 22. ..=grip.center().x + 22., grip.center().y,
+            egui::Stroke::new(2.0_f32, if drag.hovered() { sai_ui::select_edge() } else { sai_ui::border() }));
+        if drag.dragged() {
+            let height = self.win.brush_height.min((shown.len() / 4 + 1) as f32 * 36.);
+            self.win.brush_height = (height + drag.drag_delta().y).clamp(36., 720.);
+        }
         let lw = sai_ui::label_w(
             ui,
             64.0,
@@ -13270,6 +13302,15 @@ app.open_canvas_dialog(d == "resolution")
                 }
             },
         );
+        if tool.kind == ToolKind::Liquify {
+            sai_ui::row(ui, tr("Сила"), lw, true, |ui| {
+                let value = &mut self.win.liquify_strength;
+                let text = format!("{value:.0}");
+                if sai_ui::bar(ui, value, 1., 100., text, w, true).changed() {
+                    *value = value.round().clamp(1., 100.);
+                }
+            });
+        }
         sai_ui::row(ui, tr("Плотн."), lw, true, |ui| {
             let mut v = brush.density * 100.0;
             let text = format!("{:.0}", v);
@@ -13942,10 +13983,13 @@ app.open_canvas_dialog(d == "resolution")
                     sai_ui::dashed_rect(p, rect.shrink(1.0), egui::Stroke::new(1.0_f32, sai_ui::select_edge()));
                 }
             }
-            if response.double_clicked() && is_folder {
+            let plain_double = response.double_clicked()
+                && ui.input(|i| !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.shift)
+                && response.interact_pointer_pos().is_some_and(|p| !eye.contains(p));
+            if plain_double && is_folder {
                 open = !open;
                 ui.data_mut(|d| d.insert_persisted(fid, open));
-            } else if response.double_clicked() && self.opts.dbl_props {
+            } else if plain_double && self.opts.dbl_props && self.picked_layers.len() <= 1 {
                 // двойной щелчок по слою — «Свойства слоя» (имя), как в SAI
                 self.layer_props = self.doc.layer(path).map(|l| (l.uid, path.clone(), l.name.clone()));
             }
@@ -17225,12 +17269,17 @@ impl PaintApp {
         }
         if self.show_new {
             let mut open = true;
-            egui::Window::new(tr("Новый холст"))
+            egui::Window::new(tr("Новый холст")).default_width(fit_win_w(ctx, 760.0))
                 .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show_fitted(ctx, |ui| {
+                    if layout_class(ctx) != LayoutClass::Phone {
+                        ui.set_min_width(fit_win_w(ctx, 760.));
+                        ui.spacing_mut().interact_size.y = 26.;
+                        ui.spacing_mut().item_spacing.y = 7.;
+                    }
                     egui::Grid::new("newcanvas").num_columns(2).show(ui, |ui| {
                         ui.label(tr("Ширина:"));
                         ui.add(
@@ -17258,7 +17307,7 @@ impl PaintApp {
                                 let mark = if self.new_size == [*w, *h] { "" } else { "* " };
                                 format!("{mark}{name} — {w}×{h}")
                             });
-                        egui::ComboBox::from_id_salt("canvas_preset").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("canvas_preset").selected_text(shown).width(ui.available_width().clamp(120., 540.)).show_ui(ui, |ui| {
                             for (i, (n, w, h)) in self.canvas_presets.iter().enumerate() {
                                 if ui.selectable_label(self.preset_sel == Some(i), format!("{n} — {w}×{h}")).clicked() {
                                     self.preset_sel = Some(i);
@@ -17428,8 +17477,11 @@ impl PaintApp {
         if (self.scratch.scale - ppp).abs() > 0.01 && self.scratch.live.is_none() {
             self.scratch = ScratchPad::new(ppp);
         }
-        let k = self.scratch.scale;
-        let size = Vec2::new(ScratchPad::W as f32, ScratchPad::H as f32);
+        // The scrollbar takes space inside the fixed-width panel. Scale both
+        // drawing and picking to the same rectangle as the texture.
+        let scale = (ui.available_width() / ScratchPad::W as f32).clamp(0.001, 1.);
+        let size = Vec2::new(ScratchPad::W as f32, ScratchPad::H as f32) * scale;
+        let k = Vec2::new(self.scratch.doc.width as f32, self.scratch.doc.height as f32) / size;
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         // точка экрана → пиксель черновика
         let local = |p: Pos2| ((p - rect.min) * k).to_pos2();
@@ -17805,7 +17857,7 @@ impl PaintApp {
         let phone = layout_class(ctx) == LayoutClass::Phone;
         let screen_h = if phone { safe_ui_rect(ctx).height() } else { ctx.screen_rect().height() };
         let scroll_h = (screen_h - 150.0).max(96.0);
-        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 460.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
+        egui::Window::new(tr("Настройки")).collapsible(false).resizable(false).default_width(fit_win_w(ctx, 660.0)).pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center()).show_fitted(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
@@ -19301,6 +19353,7 @@ impl eframe::App for PaintApp {
                 egui::TopBottomPanel::top("quick").show(ctx, |ui| self.quick_bar(ui));
             }
         }
+        self.timeline_bottom(ctx);
         let mut tab_click = None;
         let mut tab_close = None;
         egui::TopBottomPanel::bottom("tabs").frame(tabs_frame).show_animated(ctx, !self.win.panels_hidden && self.win.show[5], |ui| {
@@ -19940,6 +19993,30 @@ fn absolute_drag_is_independent_of_previous_brush() {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn feedback_panel_scratch_fits_scrolled_tools() {
+        let ctx = egui::Context::default();
+        sai_ui::apply_style(&ctx);
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.color_views = [true; 6];
+        let mut right = 0.;
+        for _ in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 940.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let panel = egui::SidePanel::left("tools").exact_width(236.).resizable(false).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false,true]).show(ui, |ui| {
+                        app.left_panel(ui,true,true);
+                    });
+                });
+                right = panel.response.rect.right();
+            });
+        }
+        assert!(right <= 236.5, "tools overflowed to {right}");
+    }
 
     #[test]
     fn rgb_keyboard_entry_matches_issue_193() {
@@ -22170,11 +22247,33 @@ mod input_tests {
     /// #372: «Ликсеф» — штрих вытесняет пиксели слоя и пишет одну запись истории;
     /// отмена (Esc/жест) возвращает пиксели в исходное состояние.
     #[test]
+    fn feedback_liquify_strength_scales_motion() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(256, 256);
+        app.selected = vec![0];
+        app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+
+        app.brushes[app.brush].params.size = 48.;
+        app.brushes[app.brush].params.density = 1.;
+        let point = |x| InputPoint { x, y: 32.5, pressure: 1. };
+        let red = paint_core::pixel::from_rgba8([255,0,0,255]);
+        app.doc.layers[0].pixels.set(32,32,red);
+        for (strength, x) in [(100.,42), (50.,37), (1.,32)] {
+            app.win.liquify_strength = strength;
+            app.begin_stroke(point(32.5),false);
+            app.deform_point(point(42.5));
+            assert!(app.doc.layers[0].pixels.get(x,32)[3] > red[3] / 2, "{strength}");
+            app.cancel_palette_stroke();
+        }
+    }
+
+    #[test]
     fn feedback_fast_liquify_drag_does_not_skip_the_start() {
         let mut app = PaintApp::new(None, pen::new_feed());
         app.doc = Document::new(256, 256);
         app.selected = vec![0];
         app.brush = app.brushes.iter().position(|t| t.kind == ToolKind::Liquify).unwrap();
+        app.win.liquify_strength = 100.;
         app.brushes[app.brush].params.size = 48.;
         app.brushes[app.brush].params.density = 1.;
         let point = |x| InputPoint { x, y: 32.5, pressure: 1. };

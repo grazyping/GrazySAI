@@ -5,6 +5,12 @@
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 use std::f32::consts::{PI, TAU};
 
+static BRIGHTNESS: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
+
+pub fn set_brightness(value: i8) {
+    BRIGHTNESS.store(value.clamp(-20, 15), std::sync::atomic::Ordering::Relaxed);
+}
+
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Тёмная тема интерфейса (холст и цвета рисунка не меняются).
@@ -19,11 +25,9 @@ pub fn is_dark() -> bool {
 /// Серый интерфейса в текущей теме: в светлой — как есть, в тёмной — зеркально в тёмный
 /// диапазон (белое поле 32, панель 43, рамка 102, текст 206), разница оттенков сохраняется.
 pub fn gray(g: u8) -> Color32 {
-    if is_dark() {
-        Color32::from_gray((32.0 + f32::from(255 - g) * 0.74).round() as u8)
-    } else {
-        Color32::from_gray(g)
-    }
+    let base = if is_dark() { (32.0 + f32::from(255 - g) * 0.74).round() as u8 } else { g };
+    let shift = BRIGHTNESS.load(std::sync::atomic::Ordering::Relaxed);
+    Color32::from_gray(if g >= 120 { base.saturating_add_signed(shift) } else { base })
 }
 
 fn pick(light: Color32, dark: Color32) -> Color32 {
