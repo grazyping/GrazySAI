@@ -204,6 +204,9 @@ impl PaintApp {
     }
 
     fn cel_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button("+").on_hover_text(tr("Новая папка анимации")).clicked() {
+            self.new_anim_folder();
+        }
         if ui.button(tr("Новый кадр (cel)")).clicked() { self.add_exposure(3, false); }
         if ui.button("∞").on_hover_text(tr("Новый кадр (cel)")).clicked() { self.new_cel(); }
         if ui.button(tr("Ключевой кадр")).clicked() { self.add_exposure(1, false); }

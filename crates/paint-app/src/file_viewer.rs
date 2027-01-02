@@ -1357,7 +1357,7 @@ fn human_size(n: u64) -> String {
 }
 
 /// Дата UTC: ГГГГ-ММ-ДД ЧЧ:ММ:СС (без сторонних библиотек).
-fn date(secs: u64) -> String {
+pub(super) fn date(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let (y, m, d) = civil(days);
     let s = secs % 86400;

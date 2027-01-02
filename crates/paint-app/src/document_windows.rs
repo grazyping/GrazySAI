@@ -239,6 +239,9 @@ impl PaintApp {
             let title = format!("{}{}{}", if focused { "● " } else { "" }, name, if dirty { " *" } else { "" });
             let size = (bounds.size() * 0.68).max(Vec2::new(165., 108.));
             let pos = bounds.min + Vec2::splat(8. + (i % 6) as f32 * 24.);
+            let accent = if sai_ui::is_dark() { Color32::from_rgb(85, 67, 121) } else { Color32::from_rgb(204, 192, 240) };
+            let mut frame = egui::Frame::window(&ctx.style()).inner_margin(11.);
+            if focused { frame.stroke.color = sai_ui::select_edge(); }
             let mut window = egui::Window::new(&title)
                 .id(wid)
                 .title_bar(false).collapsible(false)
@@ -247,7 +250,7 @@ impl PaintApp {
                 .default_size(size)
                 .min_size(Vec2::new(150., 92.))
                 .max_size(bounds.size() - Vec2::new(28., 60.))
-                .frame(egui::Frame::window(&ctx.style()).inner_margin(11.));
+                .frame(frame);
             if focused {
                 if let Some(pos) = self.windows.drop_at.take() {
                     window = window.current_pos(pos - Vec2::new(size.x * 0.5, 15.));
@@ -256,7 +259,7 @@ impl PaintApp {
             let response = window.show(&ctx, |ui| {
                     let (header, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.), egui::Sense::hover());
                     let controls = 48. + ui.spacing().item_spacing.x * 2.;
-                    ui.painter().rect_filled(header, 0., if focused { Color32::from_rgb(175, 155, 224) } else { sai_ui::panel() });
+                    ui.painter().rect_filled(header.expand2(Vec2::new(9., 2.)), 2., if focused { accent } else { sai_ui::panel() });
                     sai_ui::fit_text(ui.painter(), header.left_center() + Vec2::new(3., 0.),
                         egui::Align2::LEFT_CENTER, &title, (header.width() - controls - 6.).max(1.), 12., sai_ui::ink());
                     let rect = Rect::from_min_size(header.right_top() - Vec2::new(controls, 0.), Vec2::new(controls, 22.));
@@ -408,10 +411,17 @@ mod tests {
         app.activate_document_tab(&ctx, app.active_view);
         assert!(app.windows.minimized.contains(&app.canvas.id));
         click(&mut app, 1.);
+        assert!(app.windows.enabled, "no duplicate toolbar controls");
+        app.activate_document_tab(&ctx, app.active_view);
+        app.handle_window(app.active_tab, Action::Toggle);
         assert!(!app.windows.enabled);
         click(&mut app, 1.);
         assert!(app.windows.enabled);
         assert!(app.windows.minimized.is_empty());
+        click(&mut app, 0.);
+        assert_eq!(app.close_ask, None);
+        app.handle_window(app.active_tab, Action::Toggle);
+        frame(&mut app, vec![]);
         click(&mut app, 0.);
         assert_eq!(app.close_ask, Some(app.active_tab));
     }

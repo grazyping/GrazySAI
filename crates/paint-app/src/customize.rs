@@ -98,6 +98,7 @@ pub struct CustomUi {
     pub workspaces: Vec<(String, String)>,
     /// Имя для «Сохранить рабочее пространство…».
     pub ws_name: Option<String>,
+    pub include_tools: bool,
     /// Команда клавиши: сработает в следующем кадре, как нажатие (запуск из быстрого доступа).
     pub forced: Option<keys::Action>,
 }
@@ -111,6 +112,7 @@ impl Default for CustomUi {
             show_quick: false,
             workspaces: Vec::new(),
             ws_name: None,
+            include_tools: false,
             forced: None,
         }
     }
@@ -246,6 +248,53 @@ impl PaintApp {
     }
 
     /// Раскладка панелей одной строкой (для рабочего пространства).
+    fn workspace_snapshot(&self) -> String {
+        let mut data = crate::settings::Settings::default();
+        self.store_grid(&mut data);
+        for (a, id, _, _) in keys::ALL {
+            let binding = self.keymap.get(&a).copied().flatten();
+            data.set(&format!("key.{id}"), binding.map_or_else(|| "none".to_string(), |b| b.text()));
+        }
+        format!("ws2:{}", serde_json::json!([self.layout_text(), data.to_text(),
+            self.win.brush_height, self.win.brightness, self.win.system_cursor]))
+    }
+
+    fn apply_workspace(&mut self, text: &str) -> bool {
+        let Some(json) = text.strip_prefix("ws2:") else { return self.apply_layout(text) };
+        let Ok((layout, grid, height, brightness, cursor)) =
+            serde_json::from_str::<(String,String,f32,i8,bool)>(json) else { return false };
+        if !(36. ..=720.).contains(&height) || !(-20..=15).contains(&brightness)
+            || self.live.is_some() || self.deform_stroke.is_some() { return false; }
+        let data = crate::settings::Settings::from_text(&grid);
+        let index = |name: &str| data.str(name).and_then(|s| s.parse::<usize>().ok());
+        let (Some(count), Some(groups), Some(brush), Some(group)) =
+            (index("tools.count"), index("tool_groups.count"), index("brush"), index("tool_group")) else { return false };
+        if brush >= count || group >= groups
+            || (0..groups).any(|i| data.str(&format!("tool_groups.{i}")).is_none())
+            || (0..count).any(|i| {
+                data.str(&format!("tool.{i}.kind")).and_then(crate::ToolKind::from_key).is_none()
+                    || index(&format!("tool.{i}.group")).is_none_or(|g| g >= groups)
+                    || data.str(&format!("tool.{i}.key")).is_none_or(|k| !k.is_empty() && keys::Binding::parse(k).is_none())
+            }) { return false; }
+        let mut map = keys::defaults();
+        for (a, id, _, _) in keys::ALL {
+            let Some(v) = data.str(&format!("key.{id}")) else { continue };
+            let value = if v == "none" { None } else if let Some(b) = keys::Binding::parse(v) { Some(b) } else { return false };
+            map.insert(a, value);
+        }
+        if !self.apply_layout(&layout) { return false; }
+        self.restore_grid(&data);
+        self.brush = brush;
+        self.remap_brush_indices(|_| None);
+        self.group_rename = None;
+        self.keymap = map;
+        self.win.brush_height = height;
+        self.win.brightness = brightness;
+        self.win.system_cursor = cursor;
+        crate::sai_ui::set_brightness(brightness);
+        true
+    }
+
     fn layout_text(&self) -> String {
         let w = &self.win;
         let b = |v: bool| if v { '1' } else { '0' };
@@ -343,7 +392,7 @@ impl PaintApp {
             }
             if let Some(i) = apply {
                 let t = self.custom.workspaces[i].1.clone();
-                if self.apply_layout(&t) {
+                if self.apply_workspace(&t) {
                     self.save_settings();
                 } else {
                     self.status = format!("✖ {} — {}", tr("Рабочее пространство"), self.custom.workspaces[i].0);
@@ -380,6 +429,7 @@ impl PaintApp {
             let mut keep = true;
             let mut ok = false;
             egui::Window::new(tr("Сохранить рабочее пространство")).collapsible(false).resizable(false).show_fitted(ctx, |ui| {
+                ui.checkbox(&mut self.custom.include_tools, tr("Сохранять кисти и сочетания клавиш"));
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 crate::dialog_actions(ui, |ui| {
@@ -390,7 +440,7 @@ impl PaintApp {
                 });
             });
             if ok && !name.trim().is_empty() {
-                let data = self.layout_text();
+                let data = if self.custom.include_tools { self.workspace_snapshot() } else { self.layout_text() };
                 let n = name.trim().to_string();
                 match self.custom.workspaces.iter_mut().find(|w| w.0 == n) {
                     Some(w) => w.1 = data,
@@ -514,6 +564,31 @@ impl PaintApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_grid_and_keys_survive_restart() {
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        let mut kv = crate::settings::Settings::default();
+        app.brushes[0].params.size = 77.;
+        app.tool_groups[0] = "Тест 1".into();
+        app.keymap.insert(keys::Action::NewFolder, None);
+        let a = app.workspace_snapshot();
+        app.custom.workspaces.push(("A".into(), a.clone()));
+        app.custom.save(&mut kv);
+        let mut app = PaintApp::new(None, crate::pen::new_feed());
+        app.custom.load(&crate::settings::Settings::from_text(&kv.to_text()));
+        let b = app.workspace_snapshot();
+        let restored = app.custom.workspaces[0].1.clone();
+        assert!(app.apply_workspace(&restored));
+        assert_eq!(app.brushes[0].params.size, 77.);
+        assert_eq!(app.tool_groups[0], "Тест 1");
+        assert_eq!(app.keymap[&keys::Action::NewFolder], None);
+        assert!(app.apply_workspace(&b));
+        assert!(!app.apply_workspace(&a.replace("tools.count=", "invalid=")));
+        assert_eq!(app.workspace_snapshot(), b);
+        assert!(app.apply_workspace(&a));
+        assert_eq!(app.workspace_snapshot(), a);
+    }
 
     #[test]
     fn invalid_workspace_does_not_partially_replace_live_layout() {

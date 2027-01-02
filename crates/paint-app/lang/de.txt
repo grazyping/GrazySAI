@@ -1658,3 +1658,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Ключевой кадр = Schlüsselbild
 Промежуточный кадр = Zwischenbild
 Вставить кадры = Frames einfügen
+Системный курсор на холсте = Systemcursor auf der Leinwand
+Нет сохранённых версий = Keine gespeicherten Versionen
+Сохранять кисти и сочетания клавиш = Pinsel und Tastenkürzel speichern

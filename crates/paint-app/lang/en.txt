@@ -1659,3 +1659,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Ключевой кадр = Keyframe
 Промежуточный кадр = In-between
 Вставить кадры = Insert frames
+Системный курсор на холсте = System cursor on canvas
+Нет сохранённых версий = No saved versions
+Сохранять кисти и сочетания клавиш = Save brushes and keyboard shortcuts

@@ -1658,3 +1658,6 @@ SOsai → GrazySAI: скачать новую версию… = SOsai → GrazyS
 Ключевой кадр = Image clé
 Промежуточный кадр = Intermédiaire
 Вставить кадры = Insérer des images
+Системный курсор на холсте = Curseur système sur la toile
+Нет сохранённых версий = Aucune version enregistrée
+Сохранять кисти и сочетания клавиш = Enregistrer les pinceaux et les raccourcis clavier

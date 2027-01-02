@@ -99,6 +99,10 @@ pub enum Action {
     ScrollRight,
     ZoomInCursor,
     ZoomOutCursor,
+    NewLayer,
+    NewFolder,
+    PreserveAlpha,
+    ClipLayer,
     LayerAbove,
     LayerBelow,
     LayerFront,
@@ -131,7 +135,7 @@ pub enum Action {
 
 /// Действие, имя для настроек, подпись в окне, клавиша по умолчанию.
 /// Пустая клавиша — по умолчанию не назначена (в SAI её нет).
-pub const ALL: [(Action, &str, &str, &str); 97] = [
+pub const ALL: [(Action, &str, &str, &str); 101] = [
     (Action::Undo, "undo", "Отменить", "Ctrl+Z"),
     (Action::Redo, "redo", "Повторить", "Ctrl+Y"),
     (Action::Open, "open", "Открыть", "Ctrl+O"),
@@ -202,6 +206,10 @@ pub const ALL: [(Action, &str, &str, &str); 97] = [
     (Action::ZoomInCursor, "zoom_in_cursor", "Приблизить у курсора", ""),
     (Action::ZoomOutCursor, "zoom_out_cursor", "Отдалить у курсора", ""),
     // клавиши слоёв — как в SAI 2017
+    (Action::NewLayer, "new_layer", "Новый слой", "Ctrl+Shift+N"),
+    (Action::NewFolder, "new_folder", "Новая папка", "Ctrl+G"),
+    (Action::PreserveAlpha, "preserve_alpha", "Сохранять непрозрачность", "Shift+Slash"),
+    (Action::ClipLayer, "clip_layer", "Прикрепление", "Ctrl+Alt+G"),
     (Action::LayerAbove, "layer_above", "Выбрать слой выше", "Alt+OpenBracket"),
     (Action::LayerBelow, "layer_below", "Выбрать слой ниже", "Alt+CloseBracket"),
     (Action::LayerFront, "layer_front", "Слой на передний план", "Ctrl+Shift+OpenBracket"),
@@ -242,6 +250,10 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn normalized(key: Key, shift: bool) -> Key {
+        if shift && key == Key::Questionmark { Key::Slash } else { key }
+    }
+
     /// Разобрать строку вида `Ctrl+Shift+S`.
     pub fn parse(s: &str) -> Option<Binding> {
         let mut b = Binding { key: Key::A, ctrl: false, shift: false, alt: false };
@@ -296,7 +308,7 @@ impl Binding {
         // A busy frame can contain both the shortcut and the modifier release.
         i.events.iter().any(|event| matches!(event,
             eframe::egui::Event::Key { key, pressed: true, modifiers: m, .. }
-                if *key == self.key && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
+                if Self::normalized(*key, m.shift) == Self::normalized(self.key, self.shift) && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
         ))
     }
 }
@@ -332,6 +344,19 @@ mod tests {
                 assert_eq!(Binding::parse("Z").unwrap().pressed(i), !undo);
             }));
         }
+    }
+
+    #[test]
+    fn shifted_slash_matches_layer_lock() {
+        use eframe::egui::{Context, Event, Modifiers, RawInput};
+        let input = RawInput {
+            events: vec![Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash),
+                pressed: true, repeat: false, modifiers: Modifiers::SHIFT }],
+            ..Default::default()
+        };
+        let _ = Context::default().run(input, |ctx| ctx.input(|i| {
+            assert!(defaults()[&Action::PreserveAlpha].unwrap().pressed(i));
+        }));
     }
 
     #[test]

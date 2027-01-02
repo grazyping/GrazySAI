@@ -134,3 +134,60 @@ fn versions_roundtrip_and_retain_unrelated_files() {
     assert!(dir.join("other.sai2").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[derive(Default)]
+pub(super) struct Panel {
+    entries: Option<Vec<(PathBuf, String)>>,
+    selected: usize,
+    preview: Option<(usize, Option<eframe::egui::TextureHandle>)>,
+    pending: Option<(usize, std::thread::JoinHandle<Option<eframe::egui::ColorImage>>)>,
+}
+
+impl Panel {
+    pub(super) fn show(&mut self, ui: &mut eframe::egui::Ui) -> Option<PathBuf> {
+        use crate::i18n::tr;
+        use eframe::egui;
+        let paths = self.entries.get_or_insert_with(|| crate::settings::dir()
+            .map(|d| list(&d.join("stroke-versions"))).unwrap_or_default().into_iter().enumerate().map(|(i, path)| {
+                let label = crate::PaintApp::stage_entry_label(i+1, &path);
+                (path, label)
+            }).collect());
+        if paths.is_empty() {
+            ui.weak(tr("Нет сохранённых версий"));
+            return None;
+        }
+        let mut accept = false;
+        egui::ScrollArea::vertical().max_height((ui.ctx().screen_rect().height() * 0.32).min(280.)).show(ui, |ui| {
+            for (i, (_, label)) in paths.iter().enumerate() {
+                let r = ui.selectable_label(i == self.selected, label);
+                if r.clicked() { self.selected = i; }
+                accept |= r.double_clicked();
+            }
+        });
+        let path = &paths[self.selected].0;
+        if self.pending.as_ref().is_some_and(|(_, worker)| worker.is_finished()) {
+            let (i, worker) = self.pending.take().unwrap();
+            let tex = worker.join().ok().flatten().map(|image| ui.ctx().load_texture("restore", image, Default::default()));
+            self.preview = Some((i, tex));
+        }
+        ui.separator();
+        ui.vertical_centered(|ui| {
+            if let Some((_, tex)) = self.preview.as_ref().filter(|(i, _)| *i == self.selected) {
+                if let Some(tex) = tex {
+                    ui.add(egui::Image::new(tex).max_height(150.).max_width(ui.available_width()));
+                } else { ui.weak("—"); }
+            } else {
+                if self.pending.is_none() {
+                    let file = path.clone();
+                    self.pending = Some((self.selected, std::thread::spawn(move || {
+                        let (w,h,rgba) = paint_formats::preview::thumbnail(&file, 256)?;
+                        Some(egui::ColorImage::from_rgba_unmultiplied([w as usize,h as usize], &rgba))
+                    })));
+                }
+                ui.spinner();
+            }
+        });
+        crate::dialog_actions(ui, |ui| { accept |= ui.button(tr("Восстановить")).clicked(); });
+        accept.then(|| path.clone())
+    }
+}

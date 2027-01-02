@@ -307,6 +307,7 @@ fn filter_android_touch_events(
 // Measure the translated action row, leaving narrow mobile layouts free to wrap.
 fn dialog_actions(ui: &mut egui::Ui, actions: impl FnOnce(&mut egui::Ui)) {
     let id = ui.next_auto_id().with("action_width");
+    let roomy = ui.available_width() >= 300.;
     let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.);
     let free = ui.available_width();
     ui.horizontal(|ui| {
@@ -314,6 +315,10 @@ fn dialog_actions(ui: &mut egui::Ui, actions: impl FnOnce(&mut egui::Ui)) {
             ui.add_space(((free - width) * 0.5 - ui.spacing().item_spacing.x).max(0.));
         }
         ui.horizontal_wrapped(|ui| {
+            if roomy {
+                ui.spacing_mut().button_padding.x = 22.;
+                ui.spacing_mut().interact_size.y = 32.;
+            }
             actions(ui);
             let measured = ui.min_rect().width();
             if (width - measured).abs() > 0.5 {
@@ -1218,6 +1223,7 @@ struct WindowOpts {
     fullscreen: bool,
     /// Tab: спрятать панели, оставить холст.
     panels_hidden: bool,
+    system_cursor: bool,
     dot_cursor: bool,
     brush_circle: bool,
     /// Список размеров кисти: только числа (без кружков) и над настройками кисти (SAI 2).
@@ -1239,7 +1245,7 @@ struct WindowOpts {
 
 impl Default for WindowOpts {
     fn default() -> Self {
-        Self { ui_scale: 1.0, menu_size: 12.0, brush_height: 108., liquify_strength: 50., brightness: 0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
+        Self { ui_scale: 1.0, menu_size: 12.0, brush_height: 108., liquify_strength: 50., brightness: 0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, system_cursor: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
     }
 }
 
@@ -2381,6 +2387,7 @@ struct PaintApp {
     stages_enabled: bool,
     stages: stages::Writer,
     /// Активное окно «Восстановить работу» (#371): снимки штрихов в любое время.
+    restore_panel: stages::Panel,
     recover_work: bool,
     /// Время последнего снимка (штрихового или интервального); интервал дросселируется им.
     last_stage_at: Option<Instant>,
@@ -2748,6 +2755,7 @@ impl PaintApp {
             key_capture: None,
             stages_enabled: true,
             stages: Default::default(),
+            restore_panel: stages::Panel::default(),
             recover_work: false,
             last_stage_at: None,
             stage_interval: std::time::Duration::from_secs(
@@ -2944,7 +2952,14 @@ app.open_canvas_dialog(d == "resolution")
         self.apply_settings(settings::Settings::load());
     }
 
-    fn apply_settings(&mut self, s: settings::Settings) {
+    fn stored_indices(s: &settings::Settings, prefix: &str, count: usize) -> std::collections::BTreeSet<usize> {
+            s.prefixed(prefix).into_iter().filter_map(|(key, _)| {
+                let index = key.split_once('.').map_or(key.as_str(), |(i, _)| i);
+                index.parse::<usize>().ok().filter(|&i| i < count)
+            }).collect::<std::collections::BTreeSet<_>>()
+    }
+
+    fn restore_grid(&mut self, s: &settings::Settings) {
         // свой список инструментов сетки (без него — сетка по умолчанию)
         if let Some(n) = s.str("tools.count").and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
             // Stop at the first missing entry. Never allocate from a file count alone.
@@ -2965,15 +2980,8 @@ app.open_canvas_dialog(d == "resolution")
                 self.tool_groups = vec![String::from(tr("Основные"))];
             }
         }
-        // Sparse lists may have gaps and stale keys past their saved length.
-        let stored_indices = |prefix: &str, count: usize| {
-            s.prefixed(prefix).into_iter().filter_map(|(key, _)| {
-                let index = key.split_once('.').map_or(key.as_str(), |(i, _)| i);
-                index.parse::<usize>().ok().filter(|&i| i < count)
-            }).collect::<std::collections::BTreeSet<_>>()
-        };
         let groups = s.str("tool_groups.count").and_then(|v| v.parse().ok())
-            .map(|n| stored_indices("tool_groups.", n)).unwrap_or_default();
+            .map(|n| Self::stored_indices(s, "tool_groups.", n)).unwrap_or_default();
         let indices: Vec<_> = groups.into_iter().collect();
         if !indices.is_empty() {
             self.tool_groups = indices.iter().map(|g| s.str(&format!("tool_groups.{g}")).unwrap_or("").to_string()).collect();
@@ -2987,10 +2995,10 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.tool_group = group_index(s.str("tool_group").and_then(|v| v.parse().ok()).unwrap_or(0));
         for (i, b) in self.brushes.iter_mut().enumerate() {
-            read_tool(b, &s, &format!("brush.{i}."));
+            read_tool(b, s, &format!("brush.{i}."));
             if s.bool(&format!("brush.{i}.has_reserved")) == Some(true) {
                 let mut r = b.kind.new_brush();
-                paint_brush::read(&mut r, &s, &format!("brush.{i}.reserved."));
+                paint_brush::read(&mut r, s, &format!("brush.{i}.reserved."));
                 b.reserved = Some(r);
             }
         }
@@ -2999,6 +3007,10 @@ app.open_canvas_dialog(d == "resolution")
                 self.brush = i;
             }
         }
+    }
+
+    fn apply_settings(&mut self, s: settings::Settings) {
+        self.restore_grid(&s);
         for (c, channel) in self.hsv.iter_mut().enumerate() {
             s.read_f32(&format!("color.{c}"), channel);
         }
@@ -3133,6 +3145,7 @@ app.open_canvas_dialog(d == "resolution")
         self.dock_saved = self.dock_text();
         s.read_bool("size_from_min", &mut self.size_from_min);
         s.read_bool("dot_cursor", &mut self.win.dot_cursor);
+        s.read_bool("system_cursor", &mut self.win.system_cursor);
         s.read_bool("brush_circle", &mut self.win.brush_circle);
         s.read_bool("size_numbers", &mut self.win.size_numbers);
         if let Some(v) = s.f32("lib.card") {
@@ -3149,7 +3162,7 @@ app.open_canvas_dialog(d == "resolution")
             self.win.swatch_size = (v as u8).min(2);
         }
         if let Some(n) = s.str("canvas_preset.count").and_then(|v| v.parse().ok()) {
-            self.canvas_presets = stored_indices("canvas_preset.", n).into_iter()
+            self.canvas_presets = Self::stored_indices(&s, "canvas_preset.", n).into_iter()
                 .filter_map(|i| {
                     let v = s.str(&format!("canvas_preset.{i}"))?;
                     let mut it = v.rsplitn(3, '|');
@@ -3218,7 +3231,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.phone_swatches_pending = self.swatches.iter().all(Option::is_none);
         if let Some(n) = s.str("swatch_set.count").and_then(|v| v.parse().ok()) {
-            let stored = stored_indices("swatch_set.", n);
+            let stored = Self::stored_indices(&s, "swatch_set.", n);
             if !stored.is_empty() {
                 self.phone_swatches_pending = false;
                 let selected = s.str("swatch_set.cur").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -3403,10 +3416,14 @@ app.open_canvas_dialog(d == "resolution")
     /// «Версии рисунков» и окна «Восстановить работу» (#371).
     fn stage_entry_label(i: usize, path: &std::path::Path) -> String {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let seconds = path.metadata().and_then(|m| m.modified()).ok()
-            .and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+        let stamp = name.split('-').nth(1).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
         let title = name.splitn(4, '-').nth(3).unwrap_or(&name);
-        format!("#{}  {}  (−{}:{:02}:{:02})", i, title, seconds / 3600, seconds / 60 % 60, seconds % 60)
+        let date = file_viewer::date(stamp / 1_000_000_000);
+        let mut head = [0u8; 28];
+        let dims = if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() {
+            format!("{}×{} px", u32::from_le_bytes(head[20..24].try_into().unwrap()), u32::from_le_bytes(head[24..28].try_into().unwrap()))
+        } else { String::from("—") };
+        format!("#{i}   {title}   {dims}   {date} UTC")
     }
 
     fn restore_stage(&mut self, path: &std::path::Path) {
@@ -3485,7 +3502,7 @@ app.open_canvas_dialog(d == "resolution")
         self.settings_error.replace(error);
     }
 
-    fn collect_settings(&self, mut s: settings::Settings) -> settings::Settings {
+    fn store_grid(&self, s: &mut settings::Settings) {
         s.set("tools.count", self.brushes.len());
         for (i, b) in self.brushes.iter().enumerate() {
             s.set(&format!("tool.{i}.kind"), b.kind.key());
@@ -3496,10 +3513,10 @@ app.open_canvas_dialog(d == "resolution")
             s.set(&format!("tool.{i}.lib"), b.lib_id.as_deref().unwrap_or(""));
         }
         for (i, b) in self.brushes.iter().enumerate() {
-            write_tool(b, &mut s, &format!("brush.{i}."));
+            write_tool(b, s, &format!("brush.{i}."));
             s.set(&format!("brush.{i}.has_reserved"), b.reserved.is_some() as u8);
             if let Some(r) = &b.reserved {
-                paint_brush::write(r, &mut s, &format!("brush.{i}.reserved."));
+                paint_brush::write(r, s, &format!("brush.{i}.reserved."));
             }
         }
         s.set("brush", self.brush);
@@ -3508,6 +3525,10 @@ app.open_canvas_dialog(d == "resolution")
             s.set(&format!("tool_groups.{g}"), n);
         }
         s.set("tool_group", self.tool_group);
+    }
+
+    fn collect_settings(&self, mut s: settings::Settings) -> settings::Settings {
+        self.store_grid(&mut s);
         for (c, channel) in self.hsv.iter().enumerate() {
             s.set(&format!("color.{c}"), *channel);
         }
@@ -3573,6 +3594,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("dock_layout", self.dock_text());
         s.set("size_from_min", self.size_from_min as u8);
         s.set("dot_cursor", w.dot_cursor as u8);
+        s.set("system_cursor", w.system_cursor as u8);
         s.set("brush_circle", w.brush_circle as u8);
         s.set("size_numbers", w.size_numbers as u8);
         s.set("lib.card", self.lib_win.card);
@@ -11207,10 +11229,6 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
-                if ui.add(menu_icons::button("Восстановить работу…")).clicked() {
-                    self.recover_work = true;
-                    ui.close_menu();
-                }
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
                     ui.close_menu();
@@ -11221,6 +11239,11 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui.add(menu_icons::button("Открыть через обозреватель…")).clicked() {
                     self.open_viewer(file_viewer::Mode::Open);
+                    ui.close_menu();
+                }
+                if ui.add(menu_icons::button("Восстановить работу…")).clicked() {
+                    self.restore_panel = stages::Panel::default();
+                    self.recover_work = true;
                     ui.close_menu();
                 }
                 let mut pick = None;
@@ -12043,6 +12066,8 @@ app.open_canvas_dialog(d == "resolution")
                             }
                         }
                     });
+                    #[cfg(not(target_os = "android"))]
+                    sai_ui::menu_checkbox(ui, &mut w.system_cursor, tr("Системный курсор на холсте"));
                     sai_ui::menu_checkbox(ui, &mut w.dot_cursor, tr("Курсор-точка у кистей"));
                     sai_ui::menu_checkbox(ui, &mut w.brush_circle, tr("Кружок размера кисти"));
                     sai_ui::menu_checkbox(ui, &mut self.size_from_min, tr("Ctrl+Alt: размер кисти от 0,1 пикселя"));
@@ -12139,7 +12164,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.mobile_shortcuts(ui);
             });
             self.mobile_extra(ui);
-        } else if ui.available_width() >= 320. && ui.ctx().screen_rect().width() >= 600. {
+        } else if !self.windows.enabled && ui.available_width() >= 320. && ui.ctx().screen_rect().width() >= 600. {
             let width = 60. + 2. * ui.spacing().item_spacing.x;
             let rect = Rect::from_min_size(ui.cursor().right_top() - Vec2::new(width, 0.), Vec2::new(width, 20.));
             ui.scope(|ui| {
@@ -16297,6 +16322,12 @@ app.open_canvas_dialog(d == "resolution")
         // Кружок размера кисти показываем только когда указатель действительно над холстом,
         // а не над открытым меню, которое перекрывает холст.
         let pointer_in_canvas = pointer.filter(|p| rect.contains(*p) && response.contains_pointer());
+        // The OS can move the pointer independently of the canvas redraw.
+        #[cfg(not(target_os = "android"))]
+        if self.win.system_cursor && pointer_in_canvas.is_some() && self.tool == Tool::Brush {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            return;
+        }
         let ring_pos = {
             #[cfg(target_os = "android")]
             {
@@ -16459,19 +16490,9 @@ impl PaintApp {
             egui::Window::new(tr("Восстановить работу…"))
                 .pivot(egui::Align2::CENTER_CENTER).default_pos(safe_ui_rect(ctx).center())
                 .open(&mut self.recover_work)
-                .collapsible(false).resizable(false)
+                .collapsible(false).resizable(true).default_width(fit_win_w(ctx, 600.))
                 .show_fitted(ctx, |ui| {
-                    let paths = settings::dir()
-                        .map(|d| stages::list(&d.join("stroke-versions")))
-                        .unwrap_or_default();
-                    if paths.is_empty() {
-                        ui.weak("—");
-                    }
-                    for (i, path) in paths.iter().enumerate() {
-                        if ui.button(Self::stage_entry_label(i + 1, path)).clicked() {
-                            restore = Some(path.clone());
-                        }
-                    }
+                    restore = self.restore_panel.show(ui);
                 });
             if let Some(p) = restore {
                 self.restore_stage(&p);
@@ -17798,14 +17819,14 @@ impl PaintApp {
         let phone = layout_class(ctx) == LayoutClass::Phone;
         let safe = safe_ui_rect(ctx);
         let wide = phone && safe.width() > safe.height() && safe.width() >= 530.0;
-        let width = if phone { (safe.width() - 28.0).min(if wide { 606.0 } else { 300.0 }) } else { 204.0 };
+        let width = if phone { (safe.width() - 28.0).min(if wide { 606.0 } else { 300.0 }) } else { (safe.width() - 28.).clamp(128., 300.) };
         let height = (safe.height() - 24.0).max(48.0);
         let area = egui::Area::new(egui::Id::new("popup_palette")).order(egui::Order::Foreground);
         let area = if phone {
             area.anchor(egui::Align2::CENTER_CENTER, safe.center() - ctx.screen_rect().center())
                 .constrain_to(safe)
         } else {
-            area.fixed_pos(at)
+            area.fixed_pos(at).constrain_to(safe)
         };
         let area = area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -17816,7 +17837,7 @@ impl PaintApp {
                     ui.set_max_height(height);
                 }
                 let mut colors = |ui: &mut egui::Ui| {
-                    let wheel: f32 = if wide { 148.0 } else { 168.0 };
+                    let wheel: f32 = if wide { 148.0 } else if phone { 168.0 } else { 218.0 };
                     ui.vertical_centered(|ui| {
                         if sai_ui::color_wheel(ui, &mut self.hsv, wheel.min(ui.available_width())) {
                             self.transparent = false;
@@ -17824,7 +17845,7 @@ impl PaintApp {
                     });
                     let cols = if phone { 8 } else { 12 };
                     let cell = ((ui.available_width() - 3.0) / cols as f32)
-                        .min(if wide { 25.0 } else if phone { 32.0 } else { 16.0 });
+                        .min(if wide { 25.0 } else if phone { 32.0 } else { 22.0 });
                     for row in [&self.recent_colors[..], &swatches[..]] {
                         if !row.is_empty() {
                             for chunk in row.chunks(cols) {
@@ -18870,7 +18891,7 @@ impl eframe::App for PaintApp {
             let got = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Key { key, pressed: true, modifiers, .. } if *key != egui::Key::Escape => {
-                        Some(keys::Binding { key: *key, ctrl: modifiers.command, shift: modifiers.shift, alt: modifiers.alt })
+                        Some(keys::Binding { key: keys::Binding::normalized(*key, modifiers.shift), ctrl: modifiers.command, shift: modifiers.shift, alt: modifiers.alt })
                     }
                     _ => None,
                 })
@@ -18890,7 +18911,7 @@ impl eframe::App for PaintApp {
             let got = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Key { key, pressed: true, modifiers, .. } if *key != egui::Key::Escape => {
-                        Some(keys::Binding { key: *key, ctrl: modifiers.command, shift: modifiers.shift, alt: modifiers.alt })
+                        Some(keys::Binding { key: keys::Binding::normalized(*key, modifiers.shift), ctrl: modifiers.command, shift: modifiers.shift, alt: modifiers.alt })
                     }
                     _ => None,
                 })
@@ -19124,6 +19145,21 @@ impl eframe::App for PaintApp {
                             self.offset += anchor - now;
                         }
                         _ => self.set_zoom(self.zoom * k),
+                    }
+                }
+            }
+            if hit(A::NewLayer) || hit(A::NewFolder) {
+                self.add_layer(hit(A::NewFolder));
+            }
+            if hit(A::PreserveAlpha) || hit(A::ClipLayer) {
+                let path = self.selected.clone();
+                if let Some(layer) = self.doc.layer_mut(&path) {
+                    if hit(A::ClipLayer) {
+                        layer.clipping = !layer.clipping;
+                        self.refresh_clipping(&path);
+                    } else {
+                        layer.preserve_opacity = !layer.preserve_opacity;
+                        self.dirty = true;
                     }
                 }
             }

@@ -280,7 +280,9 @@ impl PaintApp {
         let Some(d) = self.rec_export.as_mut() else { return };
         let mut open = true;
         let mut go = false;
-        egui::Window::new(tr("Выгрузить запись процесса")).open(&mut open).resizable(false).show_fitted(ctx, |ui| {
+        let mut cancel = false;
+        egui::Window::new(tr("Выгрузить запись процесса")).open(&mut open).default_width(crate::fit_win_w(ctx, 560.)).resizable(true).show_fitted(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.;
             let secs = d.info.last_ms.saturating_sub(d.info.first_ms) / 1000;
             ui.label(trf("Шагов: {0}, время записи: {1}, файл: {2}", &[&d.info.frames, &format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), &size_text(d.info.bytes)]));
             ui.separator();
@@ -315,10 +317,13 @@ impl PaintApp {
                 tr("С паролем — zip с шифрованием AES-256; открыть: 7-Zip, WinRAR, Keka (проводник Windows такой zip не откроет).")
             });
             ui.weak(tr("Сам файл записи (.gsrec) хранит все слои — передавайте только выгрузку."));
-            if ui.button(tr("Выгрузить…")).clicked() {
-                go = true;
-            }
+            ui.separator();
+            crate::dialog_actions(ui, |ui| {
+                go = ui.button(tr("Выгрузить…")).clicked();
+                cancel = ui.button(tr("Отмена")).clicked();
+            });
         });
+        if cancel { open = false; }
         if !open {
             self.rec_export = None;
         }
